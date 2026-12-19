@@ -70,3 +70,10 @@ target_link_libraries(test_op_silu_glu PRIVATE libamiom amiom_test_main)
 
 amiom_add_test(NAME host_op_silu_glu COMMAND test_op_silu_glu --test-suite=host LABEL host)
 amiom_add_test(NAME device_op_silu_glu COMMAND test_op_silu_glu --test-suite=device LABEL device GPUS 1)
+
+add_executable(test_op_compressor_pool test_compressor_pool.cpp)
+target_include_directories(test_op_compressor_pool PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test_op_compressor_pool PRIVATE libamiom amiom_test_main)
+
+amiom_add_test(NAME host_op_compressor_pool COMMAND test_op_compressor_pool --test-suite=host LABEL host)
+amiom_add_test(NAME device_op_compressor_pool COMMAND test_op_compressor_pool --test-suite=device LABEL device GPUS 1)
