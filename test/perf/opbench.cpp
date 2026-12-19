@@ -15,6 +15,7 @@
 #include "amiom/event.hpp"
 #include "amiom/graph.hpp"
 #include "amiom/ops/add.hpp"
+#include "amiom/ops/linear.hpp"
 #include "amiom/ops/matmul.hpp"
 #include "amiom/ops/mhc.hpp"
 #include "amiom/ops/rounding.hpp"
@@ -123,6 +124,131 @@ void add_matmul_benches(Table& out) {
                         },
                 });
         }
+    }
+}
+
+void add_linear_benches(Table& out) {
+    struct LinearShape {
+        std::size_t m;
+        std::size_t n;
+        std::size_t k;
+        const char* tag;
+        int reps;
+    };
+    constexpr LinearShape kPrefillShapes[] = {
+        {512, 5120, 5120, "512x5120x5120", 10},
+        {2048, 2304, 5120, "2048x2304x5120", 10},
+        {2048, 5120, 8192, "2048x5120x8192", 2},
+    };
+    constexpr LinearShape kDecodeShapes[] = {
+        {1, 5120, 5120, "1x5120x5120", 50},
+        {1, 5120, 8192, "1x5120x8192", 50},
+        {1, 2304, 5120, "1x2304x5120", 50},
+    };
+
+    for (const LinearShape& s : kPrefillShapes) {
+        const double flops = 2.0 * static_cast<double>(s.m) * static_cast<double>(s.n) * static_cast<double>(s.k);
+        out.push_back(
+            Bench{
+                .name = std::string("linear/bf16-") + s.tag,
+                .reps = s.reps,
+                .bytes = 0.0,
+                .flops = flops,
+                .make =
+                    [m = s.m, n = s.n, k = s.k](amiom::Device& dev) {
+                        amiom::Tensor a = amiom::zeros(amiom::Shape{m, k}, amiom::DataType::BF16, dev);
+                        amiom::Tensor w = amiom::zeros(amiom::Shape{n, k}, amiom::DataType::BF16, dev);
+                        amiom::Tensor c = amiom::zeros(amiom::Shape{m, n}, amiom::DataType::BF16, dev);
+                        const std::size_t ws_bytes = amiom::ops::linear_workspace_bytes(m, n, k, amiom::DataType::BF16);
+                        amiom::Tensor ws = amiom::create_device_tensor(
+                            amiom::Shape{ws_bytes > 0u ? ws_bytes : 64u}, amiom::DataType::U8, dev);
+                        return Case{
+                            .run =
+                                [a, w, c, ws, ws_bytes, &dev]() mutable {
+                                    amiom::ops::linear(a, w, c, &dev.compute_stream(), ws_bytes > 0u ? &ws : nullptr);
+                                },
+                        };
+                    },
+            });
+    }
+
+    for (const LinearShape& s : kDecodeShapes) {
+        const double bytes = 2.0 * static_cast<double>(s.m * s.k + s.n * s.k + s.m * s.n);
+        out.push_back(
+            Bench{
+                .name = std::string("linear/bf16-") + s.tag,
+                .reps = s.reps,
+                .bytes = bytes,
+                .flops = 0.0,
+                .make =
+                    [m = s.m, n = s.n, k = s.k](amiom::Device& dev) {
+                        amiom::Tensor a = amiom::zeros(amiom::Shape{m, k}, amiom::DataType::BF16, dev);
+                        amiom::Tensor w = amiom::zeros(amiom::Shape{n, k}, amiom::DataType::BF16, dev);
+                        amiom::Tensor c = amiom::zeros(amiom::Shape{m, n}, amiom::DataType::BF16, dev);
+                        return Case{
+                            .run =
+                                [a, w, c, &dev]() mutable {
+                                    amiom::ops::linear(a, w, c, &dev.compute_stream(), nullptr);
+                                },
+                        };
+                    },
+            });
+    }
+
+    for (const LinearShape& s : kPrefillShapes) {
+        const double flops = 2.0 * static_cast<double>(s.m) * static_cast<double>(s.n) * static_cast<double>(s.k);
+        out.push_back(
+            Bench{
+                .name = std::string("linear/fp8-") + s.tag,
+                .reps = s.reps,
+                .bytes = 0.0,
+                .flops = flops,
+                .make =
+                    [m = s.m, n = s.n, k = s.k](amiom::Device& dev) {
+                        const std::size_t kb = k / 32u;
+                        const std::size_t nb = (n + 31u) / 32u;
+                        amiom::Tensor a = amiom::zeros(amiom::Shape{m, k}, amiom::DataType::F8_E4M3, dev);
+                        amiom::Tensor as = amiom::zeros(amiom::Shape{m, kb}, amiom::DataType::U8, dev);
+                        amiom::Tensor w = amiom::zeros(amiom::Shape{n, k}, amiom::DataType::F8_E4M3, dev);
+                        amiom::Tensor ws = amiom::zeros(amiom::Shape{nb, kb}, amiom::DataType::U8, dev);
+                        amiom::Tensor c = amiom::zeros(amiom::Shape{m, n}, amiom::DataType::BF16, dev);
+                        return Case{
+                            .run =
+                                [a, as, w, ws, c, &dev]() mutable {
+                                    amiom::ops::linear_fp8(a, as, w, ws, c, &dev.compute_stream());
+                                },
+                        };
+                    },
+            });
+    }
+
+    for (const LinearShape& s : kDecodeShapes) {
+        const std::size_t kb = s.k / 32u;
+        const std::size_t nb = (s.n + 31u) / 32u;
+        const double bytes = static_cast<double>(s.m * s.k + s.m * kb + s.n * s.k + nb * kb + 2u * s.m * s.n);
+        out.push_back(
+            Bench{
+                .name = std::string("linear/fp8-") + s.tag,
+                .reps = s.reps,
+                .bytes = bytes,
+                .flops = 0.0,
+                .make =
+                    [m = s.m, n = s.n, k = s.k](amiom::Device& dev) {
+                        const std::size_t kb_i = k / 32u;
+                        const std::size_t nb_i = (n + 31u) / 32u;
+                        amiom::Tensor a = amiom::zeros(amiom::Shape{m, k}, amiom::DataType::F8_E4M3, dev);
+                        amiom::Tensor as = amiom::zeros(amiom::Shape{m, kb_i}, amiom::DataType::U8, dev);
+                        amiom::Tensor w = amiom::zeros(amiom::Shape{n, k}, amiom::DataType::F8_E4M3, dev);
+                        amiom::Tensor ws = amiom::zeros(amiom::Shape{nb_i, kb_i}, amiom::DataType::U8, dev);
+                        amiom::Tensor c = amiom::zeros(amiom::Shape{m, n}, amiom::DataType::BF16, dev);
+                        return Case{
+                            .run =
+                                [a, as, w, ws, c, &dev]() mutable {
+                                    amiom::ops::linear_fp8(a, as, w, ws, c, &dev.compute_stream());
+                                },
+                        };
+                    },
+            });
     }
 }
 
@@ -433,6 +559,7 @@ Table build_benches() {
     Table table;
     add_add_benches(table);
     add_matmul_benches(table);
+    add_linear_benches(table);
     add_mhc_benches(table);
     add_rounding_benches(table);
     return table;

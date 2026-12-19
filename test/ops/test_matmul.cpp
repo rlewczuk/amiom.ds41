@@ -481,23 +481,39 @@ void verify_matmul_u16_float(
     check_matrix_close(got_pre, ref, atol, rtol, max_rel_l2);
 }
 
+std::vector<MatmulCase> default_matmul_cases() {
+    return {
+        MatmulCase{1, 1, 1},
+        MatmulCase{17, 35, 19},
+        MatmulCase{64, 256, 48},
+        MatmulCase{0, 8, 5},
+        MatmulCase{5, 8, 0},
+        MatmulCase{17, 0, 19},
+    };
+}
+
 }  // namespace
 
 TEST_SUITE("device") {
-    TEST_CASE("amiom::ops::matmul matches fp64 reference across F32, BF16, F16 and shapes") {
+    // Note: first hipBLASLt dispatch per dtype in a process causes ROCm 10.2 amd_comgr to unpack
+    // its Tensile .co fatbin into $TMPDIR (8-64 MiB transient scratch per dtype, immediately unlinked).
+    TEST_CASE("amiom::ops::matmul matches fp64 reference across shapes for F32") {
         amiom::Device dev(0);
-        const std::vector<MatmulCase> cases = {
-            MatmulCase{1, 1, 1},
-            MatmulCase{17, 35, 19},
-            MatmulCase{64, 256, 48},
-            MatmulCase{0, 8, 5},
-            MatmulCase{5, 8, 0},
-            MatmulCase{17, 0, 19},
-        };
-
-        for (const MatmulCase& mc : cases) {
+        for (const MatmulCase& mc : default_matmul_cases()) {
             verify_matmul_f32(dev, mc);
+        }
+    }
+
+    TEST_CASE("amiom::ops::matmul matches fp64 reference across shapes for BF16") {
+        amiom::Device dev(0);
+        for (const MatmulCase& mc : default_matmul_cases()) {
             verify_matmul_u16_float(dev, mc, DataType::BF16, float_to_bf16_bits, bf16_bits_to_double, 2e-2, 1e-2, 1e-2);
+        }
+    }
+
+    TEST_CASE("amiom::ops::matmul matches fp64 reference across shapes for F16") {
+        amiom::Device dev(0);
+        for (const MatmulCase& mc : default_matmul_cases()) {
             verify_matmul_u16_float(dev, mc, DataType::F16, float_to_f16_bits, f16_bits_to_double, 5e-3, 2e-3, 2e-3);
         }
     }

@@ -48,6 +48,9 @@ public:
     void synchronize() const;
 
     [[nodiscard]] hipblasLtHandle_t hipblaslt_handle();
+    [[nodiscard]] bool has_hipblaslt_handle() const noexcept {
+        return hipblaslt_ready_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] ::rocblas_handle rocblas_handle();
 
     [[nodiscard]] bool enable_peer_access(const Device& peer);
@@ -70,6 +73,7 @@ private:
     std::unique_ptr<Stream> transfer_stream_;
 
     std::once_flag hipblaslt_once_;
+    std::atomic<bool> hipblaslt_ready_{false};
     hipblasLtHandle_t hipblaslt_handle_ = nullptr;
 
     std::once_flag rocblas_once_;

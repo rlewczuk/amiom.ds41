@@ -35,3 +35,17 @@ amiom_add_test(
     GPUS 1
     NEEDS AMIOM_DATA_DIR
 )
+
+add_executable(test_op_linear test_linear.cpp)
+target_include_directories(test_op_linear PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test_op_linear PRIVATE libamiom amiom_test_main)
+
+amiom_add_test(NAME host_op_linear COMMAND test_op_linear --test-suite=host LABEL host)
+amiom_add_test(NAME device_op_linear COMMAND test_op_linear --test-suite=device LABEL device GPUS 1)
+amiom_add_test(
+    NAME device_op_linear_golden
+    COMMAND test_op_linear --test-suite=golden
+    LABEL device
+    GPUS 1
+    NEEDS AMIOM_DATA_DIR
+)

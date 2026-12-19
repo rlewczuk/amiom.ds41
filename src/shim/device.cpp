@@ -76,6 +76,7 @@ hipblasLtHandle_t Device::hipblaslt_handle() {
             throw std::runtime_error("hipblasLtCreate failed with status " + std::to_string(static_cast<int>(st)));
         }
         hipblaslt_handle_ = handle;
+        hipblaslt_ready_.store(true, std::memory_order_release);
     });
     return hipblaslt_handle_;
 }

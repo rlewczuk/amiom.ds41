@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "ops/linear/linear_detail.hpp"
 #include "ops/matmul/matmul_detail.hpp"
 #include "shim/scoped_device.hpp"
 
@@ -167,10 +168,28 @@ Tensor matmul(const Tensor& a, const Tensor& b, Stream* stream) {
         return out;
     }
 
-    const detail::MatmulLaunchConfig config = detail::compute_matmul_launch_config(m, n);
     Stream& target_stream = (stream != nullptr) ? *stream : a.device().compute_stream();
     amiom::detail::ScopedDevice guard(a.device().ordinal());
-    detail::launch_matmul_kernel(a.data(), b.data(), out.data(), m, n, k, a.dtype(), config, target_stream.raw());
+    detail::execute_dense_gemm(
+        a.device(),
+        a.data(),
+        b.data(),
+        out.data(),
+        m,
+        n,
+        k,
+        1u,
+        k,
+        0u,
+        n,
+        0u,
+        n,
+        0u,
+        false,
+        a.dtype(),
+        nullptr,
+        0u,
+        target_stream.raw());
     return out;
 }
 
@@ -188,10 +207,28 @@ void matmul(const Tensor& a, const Tensor& b, Tensor& out, Stream* stream) {
         return;
     }
 
-    const detail::MatmulLaunchConfig config = detail::compute_matmul_launch_config(m, n);
     Stream& target_stream = (stream != nullptr) ? *stream : a.device().compute_stream();
     amiom::detail::ScopedDevice guard(a.device().ordinal());
-    detail::launch_matmul_kernel(a.data(), b.data(), out.data(), m, n, k, a.dtype(), config, target_stream.raw());
+    detail::execute_dense_gemm(
+        a.device(),
+        a.data(),
+        b.data(),
+        out.data(),
+        m,
+        n,
+        k,
+        1u,
+        k,
+        0u,
+        n,
+        0u,
+        n,
+        0u,
+        false,
+        a.dtype(),
+        nullptr,
+        0u,
+        target_stream.raw());
 }
 
 }  // namespace amiom::ops
