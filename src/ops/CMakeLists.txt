@@ -3,6 +3,7 @@
 add_subdirectory(add)
 add_subdirectory(argmax)
 add_subdirectory(compressor_pool)
+add_subdirectory(engram_add)
 add_subdirectory(linear)
 add_subdirectory(matmul)
 add_subdirectory(mhc)
