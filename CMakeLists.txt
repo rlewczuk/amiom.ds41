@@ -79,6 +79,7 @@ add_library(libamiom STATIC
     include/amiom/graph.hpp
     include/amiom/layout.hpp
     include/amiom/ops/add.hpp
+    include/amiom/ops/matmul.hpp
     include/amiom/shape.hpp
     include/amiom/stream.hpp
     include/amiom/tensor.hpp
