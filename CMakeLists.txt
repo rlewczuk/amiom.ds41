@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: Apache-2.0
+
+cmake_minimum_required(VERSION 3.22)
+
+if(NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
+    set(CMAKE_HIP_ARCHITECTURES "gfx1201" CACHE STRING "AMD GPU target architectures")
+endif()
+
+project(amiom
+    VERSION 0.0.1
+    DESCRIPTION "Inference engine for DeepSeek-V4.1-Flash on AMD RDNA4 GPUs"
+    LANGUAGES CXX C
+)
+
+# Host sanitizer linker flags (e.g. -fsanitize=address,undefined) and CMAKE_LINKER_TYPE=MOLD
+# break amdclang++'s CMakeTestHIPCompiler try-compile (duplicate libclang_rt symbols / unsupported
+# HIP linker type). Strip them only during enable_language(HIP) so host-only ASan/TSan presets and
+# configure_build's mold linker configure cleanly.
+set(_amiom_saved_exe_linker_flags "${CMAKE_EXE_LINKER_FLAGS}")
+set(_amiom_saved_linker_type "${CMAKE_LINKER_TYPE}")
+string(REGEX REPLACE "-fsanitize=[^ ]+" "" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
+set(CMAKE_LINKER_TYPE "")
+enable_language(HIP)
+set(CMAKE_EXE_LINKER_FLAGS "${_amiom_saved_exe_linker_flags}")
+set(CMAKE_LINKER_TYPE "${_amiom_saved_linker_type}")
+unset(_amiom_saved_exe_linker_flags)
+unset(_amiom_saved_linker_type)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_HIP_STANDARD 20)
+set(CMAKE_HIP_STANDARD_REQUIRED ON)
+set(CMAKE_HIP_EXTENSIONS OFF)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(DEFINED ENV{ROCM_PATH} AND NOT "$ENV{ROCM_PATH}" STREQUAL "")
+    list(APPEND CMAKE_PREFIX_PATH "$ENV{ROCM_PATH}")
+endif()
+list(APPEND CMAKE_PREFIX_PATH "/opt/rocm")
+
+include(${PROJECT_SOURCE_DIR}/cmake/AmiomOptions.cmake)
+include(${PROJECT_SOURCE_DIR}/cmake/AmiomTest.cmake)
+
+find_package(hip CONFIG REQUIRED)
+find_package(nlohmann_json 3.11 CONFIG REQUIRED)
+
+set(_amiom_build_info_cpp "${CMAKE_BINARY_DIR}/generated/build_info.cpp")
+set_source_files_properties("${_amiom_build_info_cpp}" PROPERTIES GENERATED TRUE)
+
+add_custom_target(amiom_build_info ALL
+    COMMAND ${CMAKE_COMMAND}
+        -DSOURCE_DIR=${PROJECT_SOURCE_DIR}
+        -DOUT=${_amiom_build_info_cpp}
+        -DVERSION=${PROJECT_VERSION}
+        -P ${PROJECT_SOURCE_DIR}/cmake/AmiomBuildInfo.cmake
+    BYPRODUCTS "${_amiom_build_info_cpp}"
+    COMMENT "Recording the build info"
+    VERBATIM
+)
+
+add_library(libamiom STATIC
+    include/amiom/amiom.hpp
+    src/amiom.cpp
+    "${_amiom_build_info_cpp}"
+)
+
+add_dependencies(libamiom amiom_build_info)
+
+set_target_properties(libamiom PROPERTIES
+    OUTPUT_NAME amiom
+)
+
+target_include_directories(libamiom
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/include
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(libamiom
+    PUBLIC
+        hip::host
+        nlohmann_json::nlohmann_json
+)
+
+include(CTest)
+if(BUILD_TESTING)
+    find_package(doctest CONFIG QUIET)
+    if(NOT doctest_FOUND)
+        message(FATAL_ERROR
+            "doctest was not found. On Ubuntu, install it with:\n"
+            "  sudo apt update && sudo apt install doctest-dev\n"
+            "Then rerun CMake."
+        )
+    endif()
+
+    add_subdirectory(test/support)
+    add_subdirectory(test)
+endif()

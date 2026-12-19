@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+# ROCm HSA runtime leaks init-time signal and event state on process exit.
+leak:libhsa-runtime64.so

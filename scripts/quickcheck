@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Quickcheck: scripts/check-style, configure (first time only) and build, then the
+# `host` tests in parallel and the `device` tests under scripts/device-run --gpus 1.
+# Stops at the first failing step. Target: under 10 minutes (600 s).
+#
+#   scripts/quickcheck [--build-dir DIR] [-R REGEX] [--timeout SECONDS]
+#
+# --timeout: the limit of each test step (default 900). -R applies to both labels:
+# a label with no matching test is skipped, but no match in either fails.
+# The host tests run in parallel, ctest -j ${AMIOM_QUICKCHECK_JOBS:-4}.
+#
+# Exit: 0 pass, 1 tests failed (or none matched), 2 configure/build failed,
+# 3 style, 64 usage or environment, 75 GPU lock busy (device-run's wait:
+# $TTIOM_DEVICE_WAIT, default 600 s), 124 timeout.
+#
+# Full log: <build>/quickcheck.log.
+# Per-case times: <build>/quickcheck-times.tsv (cases > 10 s listed on pass).
+# Per-case and per-entry writes: <build>/quickcheck-writes.tsv (reported via scripts/test-writes).
+
+set -uo pipefail
+here=$(dirname "$(realpath "$0")")
+# shellcheck source=lib/machine.sh
+. "$here/lib/machine.sh"
+
+usage() { die "usage: scripts/quickcheck [--build-dir DIR] [-R REGEX] [--timeout SECONDS]"; }
+build=$top/build regex= limit=900
+while [ $# -gt 0 ]; do
+    case $1 in
+        --build-dir) [ $# -ge 2 ] || usage; build=$(realpath -m "$2"); shift 2 ;;
+        -R) [ $# -ge 2 ] || usage; regex=$2; shift 2 ;;
+        --timeout) [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || usage; limit=$2; shift 2 ;;
+        -h | --help) sed -n '4,/^[^#]/s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        *) usage ;;
+    esac
+done
+mkdir -p "$build" || die "cannot create $build"
+jobs=${AMIOM_QUICKCHECK_JOBS:-4}
+[[ $jobs =~ ^[1-9][0-9]*$ ]] || die "AMIOM_QUICKCHECK_JOBS=$jobs is not a positive integer"
+
+log=$build/quickcheck.log times=$build/quickcheck-times.tsv writes=$build/quickcheck-writes.tsv
+: > "$log"
+load0=$(load1) io0=$(io_full60)
+echo "== $(date +%T) start: load $load0, io full avg60 $io0" >> "$log"
+loads() { echo "load $load0 at start, $(load1) now; io full avg60 $io0 at start, $(io_full60) now"; }
+rm -f "$build"/quickcheck-{host,device}.log "$times" "$writes"
+export AMIOM_TEST_TIMES=$times AMIOM_TEST_WRITES=$writes
+start=$SECONDS
+show_tail() { echo "--- last $1 lines of $log ---"; tail -n "$1" "$log"; }
+
+log_step "$log" style "$here/check-style"
+if ! "$here/check-style" >> "$log" 2>&1; then
+    show_tail 40; echo "quickcheck: FAIL style"; exit 3
+fi
+
+t0=$SECONDS
+if ! configure_build "$build" "$log"; then
+    show_tail 40; echo "quickcheck: FAIL build"; exit 2
+fi
+t_build=$((SECONDS - t0))
+
+filter=()
+[ -z "$regex" ] || filter=(-R "$regex")
+count() { ctest --test-dir "$build" -N -L "$1" "${filter[@]}" | sed -n 's/^Total Tests: //p'; }
+n_host=$(count host) n_device=$(count device)
+if ! [[ $n_host =~ ^[0-9]+$ && $n_device =~ ^[0-9]+$ ]]; then
+    echo "quickcheck: FAIL cannot list the tests of $build"; exit 2
+fi
+if [ $((n_host + n_device)) -eq 0 ]; then
+    echo "quickcheck: FAIL no tests match -L host or -L device${regex:+ with -R $regex}"; exit 1
+fi
+
+t_host=0 t_wait=0 t_device=0
+phase_times() { echo "build ${t_build}s, host tests ${t_host}s, device lock wait ${t_wait}s, device tests ${t_device}s, total $((SECONDS - start))s; $(loads)"; }
+
+run_tests() {
+    local label=$1 n_jobs=$2; shift 2
+    local cmd=("$here/device-run" "$@" --timeout "$limit" --
+        ctest --test-dir "$build" -L "$label" -j "$n_jobs" --output-on-failure --no-tests=error "${filter[@]}")
+    log_step "$log" "$label" "${cmd[@]}"
+    "${cmd[@]}" > "$build/quickcheck-$label.log" 2>&1
+    local st=$?
+    cat "$build/quickcheck-$label.log" >> "$log"
+    return $st
+}
+
+fail() {
+    local label=$1 st=$2 failed w
+    show_tail 60
+    case $st in
+        124 | 137) echo "quickcheck: FAIL timeout after ${limit}s in the $label tests ($(phase_times))"; exit 124 ;;
+        75)
+            w=$(sed -nE 's/^device-run: .* busy for ([0-9]+) s; job not run$/\1/p' "$build/quickcheck-$label.log")
+            echo "quickcheck: FAIL GPU lock busy for ${w:-?} s ($TTIOM_LOCK_DIR; $(phase_times))"; exit 75 ;;
+        64) echo "quickcheck: FAIL $label tests: usage or environment (see the device-run: line)"; exit 64 ;;
+        127) echo "quickcheck: FAIL $label tests: cannot run ctest"; exit 64 ;;
+    esac
+    failed=$(sed -n '/tests FAILED:/,$p' "$build/quickcheck-$label.log" |
+        sed -nE 's/^[[:space:]]+[0-9]+ - ([^[:space:]]+ \([^)]*\)).*/\1/p' | paste -sd ';' -)
+    echo "quickcheck: FAIL tests: ${failed:-see log} ($(phase_times))"
+    exit 1
+}
+
+if [ "$n_host" -gt 0 ]; then
+    t0=$SECONDS
+    run_tests host "$jobs"; st=$?
+    t_host=$((SECONDS - t0))
+    [ $st -eq 0 ] || fail host $st
+else
+    echo "== $(date +%T) host: skipped, no matching test" >> "$log"
+fi
+
+if [ "$n_device" -gt 0 ]; then
+    t0=$SECONDS
+    run_tests device 1 --gpus 1; st=$?
+    t_wait=$(sed -nE 's/^device-run: acquired gpu\([^)]*\) after ([0-9]+) s$/\1/p' "$build/quickcheck-device.log")
+    [ $st -ne 75 ] || t_wait=$((SECONDS - t0))
+    t_wait=${t_wait:-0} t_device=$((SECONDS - t0 - ${t_wait:-0}))
+    [ $st -eq 0 ] || fail device $st
+else
+    echo "== $(date +%T) device: skipped, no matching test" >> "$log"
+fi
+
+slow=$(awk -F'\t' '$1 > 10' "$times" 2>/dev/null | sort -rn)
+[ -z "$slow" ] || { echo "quickcheck: test cases over 10 s ($times; $(loads)):"; echo "$slow"; } | tee -a "$log"
+"$here/test-writes" "$writes" | tee -a "$log"
+echo "quickcheck: PASS ($((n_host + n_device)) tests; $(phase_times))"

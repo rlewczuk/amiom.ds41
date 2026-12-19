@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Fullcheck: the slow checks that are run by hand, not by every Verification.
+#
+#   scripts/fullcheck [--list] [STEP...]      (no STEP: all of them, in this order)
+#
+# Steps: static asan tsan memcheck full. Each step builds in its own directory under
+# build-fullcheck/ (static uses build/), runs its tests through scripts/device-run
+# (full: each test takes its own locks via cmake/amiom-test-guard.sh), and logs to
+# build-fullcheck/<step>.log. Ends with a summary table; exits non-zero if any step failed.
+
+set -uo pipefail
+here=$(dirname "$(realpath "$0")")
+# shellcheck source=lib/machine.sh
+. "$here/lib/machine.sh"
+
+all_steps=(static asan tsan memcheck full)
+declare -A about=(
+    [static]="cppcheck + clang-tidy-20 on src, include, test"
+    [asan]="ASan + UBSan (host) build, host + device tests except model and long"
+    [tsan]="TSan (host) build, host + device tests except model and long"
+    [memcheck]="valgrind memcheck on host test executables except model and long"
+    [full]="every test including labels model and long, each taking its own GPU/RAM locks"
+)
+if [ "${1:-}" = --list ]; then
+    for s in "${all_steps[@]}"; do printf '%-9s %s\n' "$s" "${about[$s]}"; done
+    exit 0
+fi
+steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=("${all_steps[@]}")
+for s in "${steps[@]}"; do [ -n "${about[$s]:-}" ] || die "unknown step '$s' (see --list)"; done
+
+out=$top/build-fullcheck
+supp=$here/sanitizers
+mkdir -p "$out"
+
+run() {
+    local log=$1; shift
+    log_step "$log" tests "$@"
+    "$@" >> "$log" 2>&1
+}
+
+# tests BUILD LOG [ctest args...]: run host tests in one job, then each device test in its
+# own --gpus 1 job so no slow tool holds a GPU across the entire suite.
+tests() {
+    local build=$1 log=$2; shift 2
+    local ctest=(ctest --test-dir "$build" --output-on-failure --no-tests=error) rc=0 name
+    local writes=${log%.log}-writes.tsv
+    rm -f "$writes"
+    export AMIOM_TEST_WRITES=$writes
+    run "$log" "$here/device-run" --timeout 2700 -- "${ctest[@]}" -L host "$@" || rc=1
+    for name in $("${ctest[@]}" -N -L device "$@" | sed -nE 's/^ *Test +#[0-9]+: //p'); do
+        run "$log" "$here/device-run" --gpus 1 --timeout 1350 -- "${ctest[@]}" -R "^$name\$" "$@" || rc=1
+    done
+    unset AMIOM_TEST_WRITES
+    "$here/test-writes" "$writes" >> "$log"
+    return $rc
+}
+
+step_static() {
+    local log=$1
+    configure_build "$top/build" "$log" || return 2
+    cppcheck --project="$top/build/compile_commands.json" --enable=warning,performance,portability --inline-suppr \
+        --suppress=missingIncludeSystem --suppress='*:/usr/*' --suppress='*:/opt/rocm/*' \
+        --error-exitcode=1 --quiet >> "$log" 2>&1
+    local rc=$?
+    run-clang-tidy-20 -p "$top/build" -quiet -warnings-as-errors='*' \
+        -checks='-*,bugprone-*,performance-*,clang-analyzer-*,-bugprone-easily-swappable-parameters' \
+        -header-filter="^$top/(src|include|test)/" "^$top/(src|test)/.*\.cpp\$" >> "$log" 2>&1 || rc=1
+    return $rc
+}
+
+step_asan() {
+    local log=$1 b=$out/asan
+    configure_build "$b" "$log" \
+        "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
+        -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined \
+        -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=address,undefined || return 2
+    LSAN_OPTIONS="suppressions=$supp/lsan.supp" UBSAN_OPTIONS=print_stacktrace=1 tests "$b" "$log" -LE 'model|long'
+}
+
+step_tsan() {
+    local log=$1 b=$out/tsan
+    if [ -f "$b/CMakeCache.txt" ] && ! grep -qx 'AMIOM_TEST_TIMEOUT_FACTOR:STRING=3' "$b/CMakeCache.txt"; then
+        local cmd=(cmake -S "$top" -B "$b" -DAMIOM_TEST_TIMEOUT_FACTOR=3)
+        log_step "$log" reconfigure "${cmd[@]}"
+        "${cmd[@]}" >> "$log" 2>&1 || return 2
+    fi
+    configure_build "$b" "$log" \
+        "-DCMAKE_CXX_FLAGS=-fsanitize=thread -fno-omit-frame-pointer" \
+        -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread \
+        -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread \
+        -DAMIOM_TEST_TIMEOUT_FACTOR=3 || return 2
+    TSAN_OPTIONS="suppressions=$supp/tsan.supp halt_on_error=0" tests "$b" "$log" -LE 'model|long'
+}
+
+step_memcheck() {
+    local log=$1 b=$out/memcheck
+    grep -qx 'AMIOM_TEST_TIMEOUT_FACTOR:STRING=20' "$b/CMakeCache.txt" 2>/dev/null || rm -rf "$b"
+    configure_build "$b" "$log" -DAMIOM_TEST_TIMEOUT_FACTOR=20 || return 2
+    rm -f "$b"/valgrind.*.log
+    local wrapper="valgrind --tool=memcheck --leak-check=full --errors-for-leak-kinds=definite --track-origins=yes"
+    wrapper+=" --error-exitcode=99 --suppressions=$supp/valgrind.supp --log-file=$b/valgrind.%p.log"
+    local writes=${log%.log}-writes.tsv rc=0
+    rm -f "$writes"
+    AMIOM_TEST_WRAPPER=$wrapper AMIOM_TEST_WRITES=$writes \
+        run "$log" "$here/device-run" --timeout 2700 -- \
+        ctest --test-dir "$b" --output-on-failure --no-tests=error -L host -LE 'model|long' || rc=1
+    "$here/test-writes" "$writes" >> "$log"
+    local vlogs=("$b"/valgrind.*.log)
+    [ -e "${vlogs[0]}" ] || { echo "== no valgrind log in $b: no test ran under valgrind" >> "$log"; return 1; }
+    grep -H -E '^==[0-9]+== (Command:|ERROR SUMMARY:)' "${vlogs[@]}" >> "$log"
+    grep -l 'ERROR SUMMARY: [1-9]' "${vlogs[@]}" >> "$log" && rc=1
+    return $rc
+}
+
+step_full() {
+    local log=$1 b=$out/full
+    configure_build "$b" "$log" -DAMIOM_TEST_TAKE_LOCKS=ON || return 2
+    local writes=$out/full-writes.tsv rc
+    rm -f "$writes"
+    AMIOM_TEST_WRITES=$writes run "$log" timeout -k 60 28800 ctest --test-dir "$b" --output-on-failure \
+        --no-tests=error --test-output-size-passed 1048576 --output-junit "$out/full.junit.xml"
+    rc=$?
+    "$here/test-writes" "$writes" >> "$log"
+    return $rc
+}
+
+failed=0 rows=()
+for s in "${steps[@]}"; do
+    log=$out/$s.log
+    : > "$log"
+    echo "fullcheck: $s: ${about[$s]}"
+    t0=$SECONDS
+    "step_$s" "$log"
+    rc=$?
+    result=PASS; [ $rc -eq 0 ] || { result="FAIL ($rc)"; failed=1; }
+    rows+=("$(printf '%-9s %-10s %6ss  %s' "$s" "$result" $((SECONDS - t0)) "$log")")
+done
+printf '%-9s %-10s %7s  %s\n' step result time log
+printf '%s\n' "${rows[@]}"
+exit $failed
