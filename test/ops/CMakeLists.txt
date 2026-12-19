@@ -49,3 +49,10 @@ amiom_add_test(
     GPUS 1
     NEEDS AMIOM_DATA_DIR
 )
+
+add_executable(test_op_row_write test_row_write.cpp)
+target_include_directories(test_op_row_write PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test_op_row_write PRIVATE libamiom amiom_test_main)
+
+amiom_add_test(NAME host_op_row_write COMMAND test_op_row_write --test-suite=host LABEL host)
+amiom_add_test(NAME device_op_row_write COMMAND test_op_row_write --test-suite=device LABEL device GPUS 1)
