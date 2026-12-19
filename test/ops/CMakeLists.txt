@@ -84,3 +84,10 @@ target_link_libraries(test_op_rope PRIVATE libamiom amiom_test_main)
 
 amiom_add_test(NAME host_op_rope COMMAND test_op_rope --test-suite=host LABEL host)
 amiom_add_test(NAME device_op_rope COMMAND test_op_rope --test-suite=device LABEL device GPUS 1)
+
+add_executable(test_op_router_act test_router_act.cpp)
+target_include_directories(test_op_router_act PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test_op_router_act PRIVATE libamiom amiom_test_main)
+
+amiom_add_test(NAME host_op_router_act COMMAND test_op_router_act --test-suite=host LABEL host)
+amiom_add_test(NAME device_op_router_act COMMAND test_op_router_act --test-suite=device LABEL device GPUS 1)
