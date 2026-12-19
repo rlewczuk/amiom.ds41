@@ -30,6 +30,7 @@ amiom_add_test(NAME test_runtime_multigpu COMMAND test_runtime_multigpu LABEL de
 
 add_subdirectory(chat)
 add_subdirectory(dense)
+add_subdirectory(engine)
 add_subdirectory(engram)
 add_subdirectory(grammar)
 add_subdirectory(host)

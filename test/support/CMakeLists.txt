@@ -4,6 +4,7 @@
 # CPU time bounds (time_bound.hpp), and per-case TempDir (temp_dir.hpp).
 add_library(amiom_test_main STATIC
     main.cpp
+    subprocess.hpp
     test_times.hpp
     time_bound.hpp
     temp_dir.hpp

@@ -292,3 +292,17 @@ TEST_CASE("ScopedCallerCpus: -1 and CPU_SETSIZE throw and leave the caller's mas
     CHECK_THROWS_AS(detail::ScopedCallerCpus(std::vector<int>{0, CPU_SETSIZE}), std::invalid_argument);
     CHECK(caller_cpus() == mine);
 }
+
+TEST_CASE("parse_cpu_list parses empty, single, comma, and range CPU lists and rejects invalid inputs") {
+    CHECK(amiom::dense::parse_cpu_list("").empty());
+    CHECK(amiom::dense::parse_cpu_list(" \t\r\n ").empty());
+    CHECK(amiom::dense::parse_cpu_list("3") == std::vector<int>{3});
+    CHECK(amiom::dense::parse_cpu_list(" 0,2-4,7 ") == std::vector<int>{0, 2, 3, 4, 7});
+    CHECK(amiom::dense::parse_cpu_list("5-5") == std::vector<int>{5});
+
+    CHECK_THROWS_AS(amiom::dense::parse_cpu_list("4-2"), std::invalid_argument);
+    CHECK_THROWS_AS(amiom::dense::parse_cpu_list("-1"), std::invalid_argument);
+    CHECK_THROWS_AS(amiom::dense::parse_cpu_list("0,"), std::invalid_argument);
+    CHECK_THROWS_AS(amiom::dense::parse_cpu_list("abc"), std::invalid_argument);
+    CHECK_THROWS_AS(amiom::dense::parse_cpu_list(std::to_string(CPU_SETSIZE)), std::invalid_argument);
+}

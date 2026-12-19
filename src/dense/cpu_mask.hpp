@@ -8,10 +8,15 @@
 #include <sys/types.h>
 
 #include <span>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 namespace amiom::dense {
+
+// Parses a Linux CPU list ("0,2-4,7") into logical CPU numbers, validating range [0, CPU_SETSIZE).
+// Throws std::invalid_argument on malformed input, descending range, or out-of-range CPU.
+std::vector<int> parse_cpu_list(std::string_view list);
 
 // Sets the CPU mask of every thread of the process except the caller.
 void move_other_threads(std::span<const int> cpus);

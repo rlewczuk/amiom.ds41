@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Pure-host amiom_engine static library: zero libamiom, HIP/ROCm, TTNN, or Python dependencies.
+add_library(amiom_engine STATIC
+    backend.cpp
+    cache_break.cpp
+    cache_break.hpp
+    cache_commands.cpp
+    cache_commands.hpp
+    cache_dump.cpp
+    cache_dump.hpp
+    cache_lookup.cpp
+    cache_lookup.hpp
+    cache_reads.cpp
+    cache_reads.hpp
+    codec.cpp
+    config.cpp
+    engine.cpp
+    events.cpp
+    events.hpp
+    fake_backend.cpp
+    foreign_output.cpp
+    foreign_output.hpp
+    generate.cpp
+    hardware_defaults.cpp
+    memory_ledger.cpp
+    memory_ledger.hpp
+    prompt_cache.cpp
+    prompt_cache.hpp
+    prompt_check.cpp
+    prompt_check.hpp
+    render_check.cpp
+    render_check.hpp
+    request.hpp
+    scheduler.cpp
+    scheduler.hpp
+    score.cpp
+    score.hpp
+    watchdog.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/deepseek/model.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/deepseek/model.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engine/backend.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engine/codec.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engine/config.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engine/engine.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engine/fake_backend.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engine/hardware_defaults.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engine/reports.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engine/watchdog.hpp
+)
+
+target_include_directories(amiom_engine
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/include
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(amiom_engine
+    PUBLIC
+        amiom_build_info_lib
+        amiom_protocol
+        amiom_grammar
+        amiom_prompt_cache
+        amiom_placement
+        amiom_dense_host
+        amiom_tokenizer
+        amiom_loader
+        amiom_reader
+        amiom_engram
+        amiom_deepseek_host
+        nlohmann_json::nlohmann_json
+        Threads::Threads
+)

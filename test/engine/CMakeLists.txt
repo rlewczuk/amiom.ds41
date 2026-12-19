@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Pure-host amiom_engine test executable: links zero libamiom, HIP/ROCm, TTNN, or Python libraries.
+add_executable(test_engine
+    test_breakdown.cpp
+    test_cache_dump.cpp
+    test_cache_lookup.cpp
+    test_codec.cpp
+    test_config.cpp
+    test_engine_batch_host.cpp
+    test_engine_cache_break.cpp
+    test_engine_cache_commands.cpp
+    test_engine_cache_restore.cpp
+    test_engine_cache_ssd.cpp
+    test_engine_grammar.cpp
+    test_engine_kv.cpp
+    test_engine_process.cpp
+    test_engine_prompt_cache.cpp
+    test_engine_protocol.cpp
+    test_engine_render_check.cpp
+    test_engine_requests.cpp
+    test_engine_score.cpp
+    test_engine_sessions.cpp
+    test_fake_backend.cpp
+    test_foreign_output.cpp
+    test_memory_ledger.cpp
+    test_scheduler.cpp
+    test_watchdog.cpp
+    support/batch_run.hpp
+    support/byte_codec.hpp
+    support/engine_harness.hpp
+    support/forward_backend.hpp
+    support/forwarding.hpp
+    support/grammar.hpp
+    support/model_run.hpp
+    support/passage.hpp
+    support/patch.hpp
+    support/poll.hpp
+    support/strict.hpp
+    support/thread_masks.hpp
+)
+
+target_include_directories(test_engine
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/dense
+        ${PROJECT_SOURCE_DIR}/test/loader
+)
+
+target_link_libraries(test_engine
+    PRIVATE
+        amiom_test_main
+        amiom_engine
+        amiom_grammar
+        amiom_prompt_cache
+)
+
+target_compile_definitions(test_engine
+    PRIVATE
+        AMIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+        AMIOM_VERSION="${PROJECT_VERSION}"
+        AMIOM_BIN="$<TARGET_FILE:amiom>"
+        AMIOM_TEST_TIMEOUT_FACTOR=${AMIOM_TEST_TIMEOUT_FACTOR}
+)
+add_dependencies(test_engine amiom)
+
+amiom_add_test(NAME host_engine_breakdown COMMAND test_engine --test-suite=breakdown LABEL host)
+amiom_add_test(NAME host_engine_config COMMAND test_engine --test-suite=config LABEL host)
+amiom_add_test(NAME host_engine_seam COMMAND test_engine --test-suite=seam LABEL host)
+amiom_add_test(NAME host_engine_watchdog COMMAND test_engine --test-suite=watchdog LABEL host)
+amiom_add_test(NAME host_engine_requests COMMAND test_engine --test-suite=requests LABEL host)
+amiom_add_test(NAME host_engine_protocol COMMAND test_engine --test-suite=protocol LABEL host)
+amiom_add_test(NAME host_engine_grammar COMMAND test_engine --test-suite=grammar LABEL host)
+amiom_add_test(NAME host_engine_score COMMAND test_engine --test-suite=score LABEL host)
+amiom_add_test(NAME host_engine_kv COMMAND test_engine --test-suite=kv LABEL host)
+amiom_add_test(NAME host_engine_prompt_cache COMMAND test_engine --test-suite=prompt_cache LABEL host)
+amiom_add_test(NAME host_engine_cache_commands COMMAND test_engine --test-suite=cache_commands LABEL host)
+amiom_add_test(NAME host_engine_cache_restore COMMAND test_engine --test-suite=cache_restore LABEL host)
+amiom_add_test(NAME host_engine_cache_ssd COMMAND test_engine --test-suite=cache_ssd LABEL host)
+amiom_add_test(NAME host_engine_cache_break COMMAND test_engine --test-suite=cache_break LABEL host)
+amiom_add_test(NAME host_engine_render_check COMMAND test_engine --test-suite=render_check LABEL host)
+amiom_add_test(NAME host_engine_cache_dump COMMAND test_engine --test-suite=cache_dump LABEL host)
+amiom_add_test(NAME host_engine_memory COMMAND test_engine --test-suite=memory LABEL host)
+amiom_add_test(NAME host_engine_sessions COMMAND test_engine --test-suite=sessions LABEL host)
+amiom_add_test(NAME host_engine_batch COMMAND test_engine --test-suite=batch LABEL host)
+amiom_add_test(NAME host_engine_process COMMAND test_engine --test-suite=process LABEL host)
+# Alone under ctest -j: wall-clock bounds (exit within 2-3 s, cancel within 100-150 ms).
+set_tests_properties(host_engine_process host_engine_protocol host_engine_requests PROPERTIES RUN_SERIAL TRUE)
+
+# The engine reads only its own GGUF model flags/env vars.
+amiom_add_test(NAME host_engine_grep COMMAND sh -c "! grep -rE '(TTIOM|AMIOM)_(CHECKPOINT|ISTA)_DIR' app src include"
+               WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABEL host)

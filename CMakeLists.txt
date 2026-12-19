@@ -70,6 +70,19 @@ add_custom_target(amiom_build_info ALL
     VERBATIM
 )
 
+add_library(amiom_build_info_lib STATIC
+    include/amiom/amiom.hpp
+    src/amiom.cpp
+    "${_amiom_build_info_cpp}"
+)
+
+add_dependencies(amiom_build_info_lib amiom_build_info)
+
+target_include_directories(amiom_build_info_lib
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/include
+)
+
 add_library(amiom_types STATIC
     include/amiom/dtype.hpp
     include/amiom/shape.hpp
@@ -83,7 +96,6 @@ target_include_directories(amiom_types
 )
 
 add_library(libamiom STATIC
-    include/amiom/amiom.hpp
     include/amiom/buffer.hpp
     include/amiom/device.hpp
     include/amiom/error.hpp
@@ -95,7 +107,6 @@ add_library(libamiom STATIC
     include/amiom/ops/matmul.hpp
     include/amiom/stream.hpp
     include/amiom/tensor.hpp
-    src/amiom.cpp
     src/shim/buffer.cpp
     src/shim/device.cpp
     src/shim/error.cpp
@@ -103,10 +114,7 @@ add_library(libamiom STATIC
     src/shim/graph.cpp
     src/shim/stream.cpp
     src/shim/tensor.cpp
-    "${_amiom_build_info_cpp}"
 )
-
-add_dependencies(libamiom amiom_build_info)
 
 set_target_properties(libamiom PROPERTIES
     OUTPUT_NAME amiom
@@ -121,6 +129,7 @@ target_include_directories(libamiom
 
 target_link_libraries(libamiom
     PUBLIC
+        amiom_build_info_lib
         amiom_types
         hip::host
         roc::hipblaslt
@@ -141,6 +150,20 @@ add_subdirectory(src/ops)
 add_subdirectory(src/protocol)
 add_subdirectory(src/grammar)
 add_subdirectory(src/chat)
+add_subdirectory(src/engine)
+
+add_executable(amiom app/main.cpp)
+
+target_include_directories(amiom
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(amiom
+    PRIVATE
+        amiom_engine
+        Threads::Threads
+)
 
 include(CTest)
 if(BUILD_TESTING)

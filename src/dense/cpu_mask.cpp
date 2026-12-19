@@ -8,12 +8,65 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 namespace amiom::dense {
+
+std::vector<int> parse_cpu_list(std::string_view list) {
+    const auto is_space = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+    while (!list.empty() && is_space(list.front())) {
+        list.remove_prefix(1);
+    }
+    while (!list.empty() && is_space(list.back())) {
+        list.remove_suffix(1);
+    }
+    std::vector<int> cpus;
+    if (list.empty()) {
+        return cpus;
+    }
+    const auto bad = [&](std::string_view why) {
+        return std::invalid_argument("parse_cpu_list: \"" + std::string(list) + "\": " + std::string(why));
+    };
+    const auto number = [&](std::string_view text) {
+        int value = 0;
+        const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (text.empty() || ec != std::errc{} || end != text.data() + text.size() || value < 0) {
+            throw bad("\"" + std::string(text) + "\" is not a CPU number");
+        }
+        if (value >= CPU_SETSIZE) {
+            throw bad("CPU " + std::string(text) + " is not below CPU_SETSIZE");
+        }
+        return value;
+    };
+    std::size_t start = 0;
+    for (;;) {
+        const std::size_t comma = list.find(',', start);
+        const std::string_view item = list.substr(start, comma == std::string_view::npos ? list.npos : comma - start);
+        const std::size_t dash = item.find('-');
+        if (dash == std::string_view::npos) {
+            cpus.push_back(number(item));
+        } else {
+            const int first = number(item.substr(0, dash));
+            const int last = number(item.substr(dash + 1));
+            if (last < first) {
+                throw bad("the range \"" + std::string(item) + "\" is descending");
+            }
+            for (int cpu = first; cpu <= last; ++cpu) {
+                cpus.push_back(cpu);
+            }
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    return cpus;
+}
 
 namespace detail {
 
