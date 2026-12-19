@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Style check: clang-format-20 (with .clang-format) on tracked C++/HIP files
+# (or all non-ignored C++/HIP files outside third_party/ in a git-less Mirror).
+# Works from any directory.
+#
+#   scripts/check-style [--fix]      (--fix rewrites the files instead)
+#
+# Exit: 0 clean, 1 a violation (with --fix: one that could not be fixed) or a
+# tool that could not run, 64 usage.
+
+set -uo pipefail
+
+usage() { echo "usage: scripts/check-style [--fix]"; }
+fix=
+case "$#:${1:-}" in
+    0:) ;;
+    1:--fix) fix=1 ;;
+    1:-h | 1:--help) usage; exit 0 ;;
+    *) usage >&2; exit 64 ;;
+esac
+
+cd "$(dirname "$(realpath "$0")")/.." || exit 1
+
+failed=0
+fail() { echo "check-style: FAIL $1" >&2; failed=1; }
+
+if ! command -v clang-format-20 >/dev/null 2>&1; then
+    fail "clang-format-20 (not found in PATH)"
+    exit 1
+fi
+
+if [ -e .git ] && [ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$PWD" ]; then
+    mapfile -d '' listed < <(git ls-files -z -- '*.cpp' '*.cc' '*.hpp' '*.h' '*.hip' ':!:third_party/**')
+else
+    mapfile -d '' listed < <(
+        find . -type d \( -name third_party -o -name 'build*' -o -name 'cmake-build-*' \
+            -o -name .git -o -name .cswd -o -name .cache -o -name generated \) -prune -o \
+            -type f \( -name '*.cpp' -o -name '*.cc' -o -name '*.hpp' -o -name '*.h' -o -name '*.hip' \) \
+            -printf '%P\0' | LC_ALL=C sort -z
+    )
+fi
+wait $! || fail clang-format-20
+cpp=()
+for f in "${listed[@]}"; do
+    [ -e "$f" ] && cpp+=("$f")    # tracked but deleted in the working tree
+done
+if [ ${#cpp[@]} -gt 0 ]; then
+    if [ -n "$fix" ]; then
+        clang-format-20 -i -- "${cpp[@]}" || fail clang-format-20
+    else
+        clang-format-20 --dry-run --Werror -- "${cpp[@]}" || fail clang-format-20
+    fi
+fi
+
+exit $failed

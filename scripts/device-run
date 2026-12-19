@@ -1,0 +1,414 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# device-run: run a job under the shared 4-GPU pool and RAM locks (.cswd/machine.md,
+# rule 12 of .csw/docs/WORKFLOWS.md) with a time limit. Works from any directory;
+# the job runs in the caller's.
+#
+# usage: scripts/device-run [--gpus N | --all-gpus] [--ram] [--timeout S] [--wait S] -- CMD [ARGS...]
+#
+#   --gpus N     acquire N GPUs (1..4) from $TTIOM_LOCK_DIR/gpu0.lock..gpu3.lock
+#                and export ROCR_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES
+#   --all-gpus   acquire all 4 GPUs (gpu0..gpu3, equivalent to --gpus 4) in
+#                ascending order without starvation or deadlock
+#   --ram        take $TTIOM_LOCK_DIR/ram.lock (always after GPU locks)
+#   --timeout S  stop the job after S seconds (default 3600): SIGTERM to its process
+#                group, then SIGKILL after the grace ($TTIOM_KILL_GRACE, default 30 s);
+#                SIGTERM, SIGINT or SIGHUP to device-run stops it the same way; a timer
+#                killed before the limit is restarted for the time left
+#   --wait S     wait up to S seconds for locks (default $TTIOM_DEVICE_WAIT, else 600)
+#   -h, --help   print this text
+#
+# Machine values (TTIOM_LOCK_DIR, TTIOM_KILL_GRACE, TTIOM_DEVICE_WAIT, TTIOM_TMP_DIR, ...)
+# come from $TTIOM_ENV, or else this checkout's .cswd/machine.env; the environment wins.
+# The job sees ROCR_VISIBLE_DEVICES, HIP_VISIBLE_DEVICES, AMIOM_GPUS_HELD (0..4), and
+# AMIOM_LOCKS_HELD / TTIOM_LOCKS_HELD (e.g. gpu0,gpu2,ram). Locks already held by an
+# outer device-run are inherited when sufficient; widening a GPU allocation or taking
+# GPU locks while holding ram.lock fails with exit 64. When TTIOM_TMP_DIR is set, the
+# job gets $TTIOM_TMP_DIR/<checkout_name> as TMPDIR; scripts/clean-tmp removes it.
+#
+# Exit: the job's status, or 124 after a timeout, 137 if SIGKILL was needed,
+# 128+N after signal N to device-run; 64 usage, environment, or lock-order error;
+# 75 locks busy for --wait seconds (the job did not run); 127 command not found
+# (no lock taken).
+#
+# stdout is the job's alone; device-run's messages go to stderr, prefixed "device-run:".
+
+set -u
+# A stderr reader that has gone (... 2>&1 | head) must not end device-run while the job
+# runs without the locks: a lost message fails quietly. The job gets the default back.
+trap '' PIPE
+
+# Machine values first, so that the file cannot clobber this script's variables. The
+# environment wins over the file; set -a exports the file's values to the job.
+env_file=${TTIOM_ENV:-$(dirname "$(realpath "$0")")/../.cswd/machine.env}
+if [ -f "$env_file" ]; then
+    saved_env=$(export -p)
+    set -a
+    # shellcheck source=/dev/null
+    . "$env_file"
+    set +a
+    eval "$saved_env" 2>/dev/null
+fi
+
+# fd 7: the real stderr, for messages, while the shell's own fd 2 is /dev/null (below).
+exec 7>&2
+say() { echo "device-run: $*" >&7; }
+die() { say "$*"; exit 64; }
+usage_line='usage: scripts/device-run [--gpus N | --all-gpus] [--ram] [--timeout S] [--wait S] -- CMD [ARGS...]'
+usage_error() { printf 'device-run: %s\n%s\n' "$1" "$usage_line" >&2; exit 64; }
+
+gpus=0 ram='' limit=3600 wait=''
+while :; do
+    [ $# -gt 0 ] || usage_error "missing -- before the command"
+    case $1 in
+        --gpus)
+            [[ ${2:-} =~ ^[1-4]$ ]] || usage_error "--gpus needs an integer from 1 to 4"
+            gpus=$2
+            shift 2 ;;
+        --all-gpus)
+            gpus=4
+            shift ;;
+        --ram)
+            ram=1
+            shift ;;
+        --timeout | --wait)
+            [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || usage_error "$1 needs a positive integer of seconds"
+            if [ "$1" = --timeout ]; then limit=$2; else wait=$2; fi
+            shift 2 ;;
+        -h | --help) sed -n '4,/^[^#]/s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        --) shift; break ;;
+        -*) usage_error "unknown option $1" ;;
+        *) usage_error "missing -- before the command" ;;
+    esac
+done
+[ $# -gt 0 ] || usage_error "no command after --"
+# A job that cannot start has not touched any GPU: no lock wait.
+type -P -- "$1" >/dev/null || { say "cannot run $1: no such executable"; exit 127; }
+
+need() { [ -n "${!1:-}" ] || die "$1 is not set (.cswd/machine.env or the environment)"; }
+grace=${TTIOM_KILL_GRACE:-30}
+[[ $grace =~ ^[1-9][0-9]*$ ]] || die "TTIOM_KILL_GRACE=$grace: needs a positive integer of seconds"
+default_wait=${TTIOM_DEVICE_WAIT:-600}
+[[ $default_wait =~ ^[1-9][0-9]*$ ]] || die "TTIOM_DEVICE_WAIT=$default_wait: needs a positive integer of seconds"
+wait=${wait:-$default_wait}
+# Test hook only: how many ms one virtual second of --timeout, --wait, and grace lasts.
+second_ms=${AMIOM_DEVICE_RUN_SECOND_MS:-1000}
+[[ $second_ms =~ ^[1-9][0-9]*$ ]] || die "AMIOM_DEVICE_RUN_SECOND_MS=$second_ms: needs a positive integer of ms"
+ms_secs() {
+    local ms=$1
+    [ "$ms" -gt 0 ] || ms=1
+    printf '%d.%03d' $((ms / 1000)) $((ms % 1000))
+}
+secs() { ms_secs $(($1 * second_ms)); }
+now_us() { echo "${EPOCHREALTIME/[!0-9]/}"; }  # the separator may depend on the locale
+
+if [ "$gpus" -gt 0 ] || [ -n "$ram" ]; then
+    need TTIOM_LOCK_DIR
+    mkdir -p "$TTIOM_LOCK_DIR" 2>/dev/null || die "cannot create the lock directory $TTIOM_LOCK_DIR"
+fi
+if [ -n "${TTIOM_TMP_DIR:-}" ]; then
+    top=$(dirname "$(dirname "$(realpath "$0")")")
+    case $top in
+        */.cswtmp/*/*) rel=${top#*/.cswtmp/*/}; checkout_name=${rel//\//--} ;;
+        */.cswd/work/*) rel=${top#*/.cswd/work/}; checkout_name=${rel//\//--} ;;
+        *) checkout_name=${top##*/} ;;
+    esac
+    tmp_dir=$TTIOM_TMP_DIR/$checkout_name
+    mkdir -p "$tmp_dir" 2>/dev/null || die "cannot create the temp directory $tmp_dir (TTIOM_TMP_DIR)"
+    export TMPDIR=$tmp_dir
+fi
+
+# Locks, in machine.md's order: gpu0..gpu3 on fds 20..23, ram on fd 24
+# (avoiding bash's internal saved-FD range starting at fd 10).
+# Read AMIOM_LOCKS_HELD first, falling back to TTIOM_LOCKS_HELD.
+inherited_raw=${AMIOM_LOCKS_HELD:-${TTIOM_LOCKS_HELD:-}}
+IFS=, read -ra inherited <<< "$inherited_raw"
+held=" ${inherited[*]//[[:space:]]/} "
+is_held() { [[ $held == *" $1 "* ]]; }
+signame() { local name; name=$(kill -l "$1" 2>/dev/null) && echo "SIG$name"; }
+
+held_gpus=0
+if [ -n "${AMIOM_GPUS_HELD:-}" ]; then
+    [[ $AMIOM_GPUS_HELD =~ ^[0-4]$ ]] || die "AMIOM_GPUS_HELD=$AMIOM_GPUS_HELD: needs an integer from 0 to 4"
+    held_gpus=$AMIOM_GPUS_HELD
+else
+    for i in 0 1 2 3; do
+        is_held "gpu$i" && held_gpus=$((held_gpus + 1))
+    done
+fi
+
+open_fds=()
+close_fd() { eval "exec $1>&-" 2>/dev/null || true; }
+release_all_locks() {
+    local fd
+    for fd in "${open_fds[@]}"; do
+        close_fd "$fd"
+    done
+    open_fds=()
+}
+
+waiter=
+wait_stopped() {
+    local label=$1 sig=$2
+    exec 2>/dev/null
+    [ -z "$waiter" ] || { kill "$waiter" 2>/dev/null; wait "$waiter" 2>/dev/null; }
+    release_all_locks
+    say "got $(signame "$sig") while waiting for $label; job not run"
+    exit $((128 + sig))
+}
+
+set_wait_traps() {
+    local label=$1 sig
+    for sig in TERM:15 INT:2 HUP:1; do
+        # shellcheck disable=SC2064  # label and N are fixed now
+        trap "wait_stopped '$label' ${sig#*:}" "${sig%:*}"
+    done
+}
+
+clear_wait_traps() {
+    trap - TERM INT HUP
+    waiter=
+}
+
+sleep_interruptible() {
+    local ms=$1 label=$2
+    set_wait_traps "$label"
+    sleep "$(ms_secs "$ms")" </dev/null >/dev/null 2>&1 &
+    waiter=$!
+    wait "$waiter" 2>/dev/null || true
+    clear_wait_traps
+}
+
+# Acquire GPU locks if requested and not already sufficiently held.
+acquired_gpus=()
+if [ "$gpus" -gt 0 ]; then
+    if [ "$held_gpus" -ge "$gpus" ]; then
+        # Re-entrant: inherit held GPU locks and preserve visible devices.
+        :
+    elif [ "$held_gpus" -gt 0 ]; then
+        die "cannot widen GPU allocation from $held_gpus to $gpus (AMIOM_GPUS_HELD=$held_gpus)"
+    elif is_held ram; then
+        die "cannot take GPU locks while ram.lock is held (AMIOM_LOCKS_HELD=$inherited_raw)"
+    else
+        t0=$SECONDS
+        wait_deadline_us=$(($(now_us) + wait * second_ms * 1000))
+        announced_wait=0
+        if [ "$gpus" -eq 4 ]; then
+            # --all-gpus: acquire gpu0..gpu3 strictly in ascending order (blocking per slot
+            # within remaining wait budget) to prevent starvation and guarantee deadlock freedom.
+            for i in 0 1 2 3; do
+                fd=$((20 + i))
+                lock_path="$TTIOM_LOCK_DIR/gpu${i}.lock"
+                { eval "exec ${fd}>\"\$lock_path\""; } 2>/dev/null || { release_all_locks; die "cannot open $lock_path"; }
+                open_fds+=("$fd")
+                if ! flock -n "$fd"; then
+                    rem_ms=$(((wait_deadline_us - $(now_us)) / 1000))
+                    if [ "$rem_ms" -le 0 ]; then
+                        release_all_locks
+                        say "gpu${i}.lock busy for $wait s; job not run"
+                        exit 75
+                    fi
+                    if [ "$announced_wait" -eq 0 ]; then
+                        say "waiting for all 4 GPUs (up to $wait s)"
+                        announced_wait=1
+                    fi
+                    set_wait_traps "gpu${i}.lock"
+                    flock -E 75 -w "$(ms_secs "$rem_ms")" "$fd" </dev/null &
+                    waiter=$!
+                    wait "$waiter"; st=$?
+                    clear_wait_traps
+                    if [ "$st" -eq 75 ]; then
+                        release_all_locks
+                        say "gpu${i}.lock busy for $wait s; job not run"
+                        exit 75
+                    fi
+                    if [ "$st" -ne 0 ]; then
+                        release_all_locks
+                        die "cannot lock $lock_path"
+                    fi
+                fi
+                acquired_gpus+=("$i")
+            done
+        else
+            # --gpus 1..3: try-acquire N free slots in ascending order without holding partial
+            # locks across waits. Release any tentative partial set before sleeping.
+            while :; do
+                tentative_gpus=()
+                tentative_fds=()
+                for i in 0 1 2 3; do
+                    fd=$((20 + i))
+                    lock_path="$TTIOM_LOCK_DIR/gpu${i}.lock"
+                    { eval "exec ${fd}>\"\$lock_path\""; } 2>/dev/null || {
+                        for tfd in "${tentative_fds[@]}"; do close_fd "$tfd"; done
+                        die "cannot open $lock_path"
+                    }
+                    if flock -n "$fd"; then
+                        tentative_gpus+=("$i")
+                        tentative_fds+=("$fd")
+                        if [ "${#tentative_gpus[@]}" -eq "$gpus" ]; then
+                            break
+                        fi
+                    else
+                        close_fd "$fd"
+                    fi
+                done
+                if [ "${#tentative_gpus[@]}" -eq "$gpus" ]; then
+                    acquired_gpus=("${tentative_gpus[@]}")
+                    open_fds=("${tentative_fds[@]}")
+                    break
+                fi
+                # Release partial tentative locks before sleeping.
+                for tfd in "${tentative_fds[@]}"; do close_fd "$tfd"; done
+                rem_ms=$(((wait_deadline_us - $(now_us)) / 1000))
+                if [ "$rem_ms" -le 0 ]; then
+                    say "$gpus GPU(s) busy for $wait s; job not run"
+                    exit 75
+                fi
+                if [ "$announced_wait" -eq 0 ]; then
+                    say "waiting for $gpus GPU(s) (up to $wait s)"
+                    announced_wait=1
+                fi
+                # PID-seeded jitter (30..69 ms) prevents livelock between concurrent --gpus 2..3 waiters.
+                step_ms=$((30 + ($$ % 40)))
+                [ "$step_ms" -le "$rem_ms" ] || step_ms=$rem_ms
+                sleep_interruptible "$step_ms" "${gpus} GPU(s)"
+            done
+        fi
+
+        vis=
+        for i in "${acquired_gpus[@]}"; do
+            vis+=${vis:+,}$i
+            held+="gpu$i "
+        done
+        say "acquired gpu($vis) after $((SECONDS - t0)) s"
+        export ROCR_VISIBLE_DEVICES=$vis
+        export HIP_VISIBLE_DEVICES=$vis
+        export AMIOM_GPUS_HELD=$gpus
+        held_gpus=$gpus
+    fi
+elif [ "$held_gpus" -eq 0 ]; then
+    export AMIOM_GPUS_HELD=0
+fi
+
+# Acquire ram.lock after GPU locks, if requested and not already held.
+if [ -n "$ram" ] && ! is_held ram; then
+    t0=$SECONDS
+    ram_path="$TTIOM_LOCK_DIR/ram.lock"
+    { exec 24>"$ram_path"; } 2>/dev/null || { release_all_locks; die "cannot open $ram_path"; }
+    open_fds+=(24)
+    if ! flock -n 24; then
+        say "waiting for ram.lock (up to $wait s)"
+        set_wait_traps "ram.lock"
+        flock -E 75 -w "$(secs "$wait")" 24 </dev/null &
+        waiter=$!
+        wait "$waiter"; st=$?
+        clear_wait_traps
+        if [ "$st" -eq 75 ]; then
+            release_all_locks
+            say "ram.lock busy for $wait s; job not run"
+            exit 75
+        fi
+        if [ "$st" -ne 0 ]; then
+            release_all_locks
+            die "cannot lock $ram_path"
+        fi
+    fi
+    say "acquired ram.lock after $((SECONDS - t0)) s"
+    held+="ram "
+fi
+
+if [ "$gpus" -gt 0 ] || [ -n "$ram" ] || [ -n "$inherited_raw" ]; then
+    list=
+    for name in gpu0 gpu1 gpu2 gpu3 ram; do
+        is_held "$name" && list+=${list:+,}$name
+    done
+    export AMIOM_LOCKS_HELD=$list
+    export TTIOM_LOCKS_HELD=$list
+fi
+
+# The job's traps only now: before, the default dispositions end device-run at once, and a
+# lock wait has its own traps, which end the waiting flock/sleep too; nothing has run yet.
+# The first signal received sets the exit status (128+N).
+caught=
+trap 'caught=${caught:-15}' TERM
+trap 'caught=${caught:-2}' INT
+trap 'caught=${caught:-1}' HUP
+
+# Until the job is reaped, the shell's own stderr is /dev/null: that hides bash's "Killed"
+# reports. The job writes to the real stderr, the timer to /dev/null.
+exec 2>/dev/null
+start_timer() { sleep "$(ms_secs "$1")" >/dev/null 2>&1 7>&- 20>&- 21>&- 22>&- 23>&- 24>&- & timer=$!; }
+deadline=$(($(now_us) + limit * second_ms * 1000))
+start_timer $((limit * second_ms))
+# In its own session, $job is the job's pid, process group and session id. The subshell
+# undoes bash's ignoring of SIGINT and SIGQUIT in async jobs, and device-run's of SIGPIPE;
+# <&0 keeps the caller's stdin. All lock FDs (20..24) and stderr FD (7) are closed.
+( trap - INT QUIT PIPE; exec setsid "$@" ) <&0 2>&7 7>&- 20>&- 21>&- 22>&- 23>&- 24>&- &
+job=$!
+
+# group SIG: signal the job's group, or the job alone before its setsid() has run.
+group() { kill "-$1" -- "-$job" || kill "-$1" "$job"; }
+# stop: SIGTERM to the group, SIGKILL after the grace, then wait without limit for the group to
+# be empty, so nobody opens a GPU still in use. Returns the job's status.
+killed=
+stop() {
+    local i
+    group TERM
+    for ((i = 0; i < (grace * second_ms + 99) / 100; i++)); do
+        group 0 || break
+        sleep 0.1
+    done
+    if group 0; then
+        say "job ignored SIGTERM for $grace s; sending SIGKILL"
+        killed=1
+        group KILL
+        while group 0; do sleep 0.1; done
+    fi
+    wait "$job"
+}
+
+timed_out=
+while :; do
+    if [ -n "$caught" ]; then
+        say "got $(signame "$caught"); stopping the job"
+        stop; status=$?; break
+    fi
+    # A trapped signal ends the wait with id unset.
+    wait -n -p id "$job" ${timer:+"$timer"}
+    status=$?
+    [ "${id:-}" != "$job" ] || break
+    if [ -n "$timer" ] && [ "${id:-}" = "$timer" ]; then
+        # Only a timer that ran its full time (status 0) means the limit has passed: one
+        # killed early (e.g. by someone's `pkill -f 'sleep 600'`) is restarted for the rest.
+        left_ms=$(((deadline - $(now_us)) / 1000))
+        if [ "$status" -ne 0 ] && [ "$left_ms" -gt 0 ]; then
+            name=$(signame $((status - 128)))
+            say "timer ended early (status $status${name:+, $name}) with" \
+                "$(((left_ms + second_ms - 1) / second_ms)) s of the $limit s limit left; restarting it"
+            start_timer "$left_ms"
+            continue
+        fi
+        timer='' timed_out=1
+        say "timeout after $limit s; stopping the job"
+        stop; status=$?; break
+    fi
+done
+[ -z "$timer" ] || { kill "$timer"; wait "$timer"; }
+exec 2>&7
+
+if [ "$status" -ne 0 ]; then
+    name=
+    [ "$status" -le 128 ] || name=$(signame $((status - 128)))
+    say "job ended with status $status${name:+ ($name)}"
+fi
+
+if [ -n "$caught" ]; then
+    status=$((128 + caught))
+elif [ -n "$killed" ]; then
+    status=137
+elif [ -n "$timed_out" ]; then
+    status=124
+fi
+
+exit "$status"

@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# clean-tmp: remove a checkout's test temp files, $TTIOM_TMP_DIR/<checkout_name>,
+# which scripts/lib/machine.sh and scripts/device-run make TMPDIR for its runs,
+# and $TTIOM_TEST_TMP_DIR/<checkout_name> (tmpfs). A Worker runs it in its Worktree
+# or Mirror once its Issue is merged, canceled or failed for good, and in any scratch
+# worktree it made, before the worktree is removed. Works from any directory.
+#
+# usage: scripts/clean-tmp
+#
+#   (none)       this checkout's directories; refused in the main checkout and in any
+#                checkout with the main checkout's directory name (those directories
+#                are the user's). No form names another directory: the other entries
+#                of TTIOM_TMP_DIR and TTIOM_TEST_TMP_DIR may be the user's, and nothing
+#                else in /dev/shm is touched.
+#   -h, --help   print this text
+#
+# Nothing is removed while a process of the user has its working directory, root, an
+# open file or a mapping under either directory: they are listed on stderr instead
+# ("<pid> <command>"), and none is killed. Read-only directories inside are made
+# owner-writable first, never through a symlink. Machine values come from $TTIOM_ENV,
+# or else the main checkout's .cswd/machine.env; the environment wins.
+#
+# Exit: 0 removed, nothing to remove, or both keys unset; 1 the removal failed;
+# 64 usage or refused; 75 in use (nothing removed).
+
+set -u
+say() { echo "clean-tmp: $*" >&2; }
+die() { say "$*"; exit 64; }
+
+self=$(realpath "$0")
+here=${self%/*}
+script_top=$(dirname "$here")
+in_git=0
+top=$script_top
+main=$script_top
+if [ -e "$script_top/.git" ] &&
+    git_top=$(git -C "$script_top" rev-parse --show-toplevel 2>/dev/null) &&
+    [ "$git_top" = "$script_top" ] &&
+    git_common=$(git -C "$script_top" rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+    in_git=1
+    top=$git_top
+    main=$(dirname "$git_common")
+fi
+# Our own processes must not count as users of the directory.
+cd / || die "cannot cd /"
+
+case $# in
+    0) ;;
+    1) case $1 in
+           -h | --help) sed -n '4,/^[^#]/s/^# \{0,1\}//p' "$self"; exit 0 ;;
+       esac
+       die "usage: scripts/clean-tmp (no arguments; it removes only this checkout's directory)" ;;
+    *) die "usage: scripts/clean-tmp" ;;
+esac
+checkout_name() {
+    local p=$1 rel
+    case $p in
+        */.cswtmp/*/*) rel=${p#*/.cswtmp/*/}; printf '%s' "${rel//\//--}" ;;
+        */.cswd/work/*) rel=${p#*/.cswd/work/}; printf '%s' "${rel//\//--}" ;;
+        *) printf '%s' "${p##*/}" ;;
+    esac
+}
+name=$(checkout_name "$top")
+[ "$in_git" = 0 ] || [ "$name" != "$(checkout_name "$main")" ] ||
+    die "refused: $name is the main checkout's name; its temp files are the user's"
+
+# Machine values: the environment wins over the machine env file.
+env_file=${TTIOM_ENV:-$main/.cswd/machine.env}
+if [ -f "$env_file" ]; then
+    saved_env=$(export -p)
+    set -a
+    # shellcheck source=/dev/null
+    . "$env_file"
+    set +a
+    eval "$saved_env" 2>/dev/null
+fi
+[ -n "${TTIOM_TMP_DIR:-}${TTIOM_TEST_TMP_DIR:-}" ] ||
+    { say "TTIOM_TMP_DIR and TTIOM_TEST_TMP_DIR are not set: no test temp files of ours"; exit 0; }
+# /proc shows canonical paths: resolve each base (trailing slash, symlinks), but not the
+# entry itself, so a symlinked entry is removed as a link, never followed.
+dirs=()
+for base in "${TTIOM_TMP_DIR:-}" "${TTIOM_TEST_TMP_DIR:-}"; do
+    [ -n "$base" ] || continue
+    dir=$(realpath -m -- "$base")/$name
+    if [ -e "$dir" ] || [ -L "$dir" ]; then dirs+=("$dir"); fi
+done
+[ ${#dirs[@]} -gt 0 ] || exit 0
+
+# Users: links (cwd, root, open files) and mappings under the directories, of the processes
+# whose /proc entries we can read (our own). A process may start using one after the scan.
+users=$( for dir in "${dirs[@]}"; do
+    find /proc/[0-9]*/cwd /proc/[0-9]*/root /proc/[0-9]*/fd -maxdepth 1 \( -lname "$dir" -o -lname "$dir/*" \) 2>/dev/null
+    grep -lF -e " $dir/" /proc/[0-9]*/maps 2>/dev/null
+done | cut -d/ -f3 | sort -un)
+if [ -n "$users" ]; then
+    say "${dirs[*]} in use; nothing removed:"
+    for pid in $users; do
+        cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || continue
+        echo "  $pid ${cmd% }" >&2
+    done
+    exit 75
+fi
+for dir in "${dirs[@]}"; do
+    # Write-once directories (0555) cannot be unlinked inside without u+w.
+    # -P and -type d: never through a symlink. Errors show as rm's below.
+    find -P "$dir" -type d ! -perm -u+w -exec chmod u+w -- {} + 2>/dev/null
+    rm -rf -- "$dir" || { say "cannot remove $dir"; exit 1; }
+    say "removed $dir"
+done

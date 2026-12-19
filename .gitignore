@@ -1,0 +1,10 @@
+build*/
+cmake-build-*/
+CMakeUserPresets.json
+.idea/
+.cache/
+.agents
+.cswd
+.claude
+.csw
+generated/
