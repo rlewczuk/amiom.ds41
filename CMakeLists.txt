@@ -21,6 +21,11 @@ set(_amiom_saved_linker_type "${CMAKE_LINKER_TYPE}")
 string(REGEX REPLACE "-fsanitize=[^ ]+" "" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
 set(CMAKE_LINKER_TYPE "")
 enable_language(HIP)
+# AOT HIP objects embed fatbins and only need libamdhip64 (hip::host) at link time,
+# so keep CXX as the preferred linker language for targets linking libamiom. This lets
+# mold (CMAKE_LINKER_TYPE=MOLD) and host ASan/TSan presets link cleanly with GCC.
+set(CMAKE_HIP_LINKER_PREFERENCE 10)
+set(CMAKE_HIP_LINKER_PREFERENCE_PROPAGATES 0)
 set(CMAKE_EXE_LINKER_FLAGS "${_amiom_saved_exe_linker_flags}")
 set(CMAKE_LINKER_TYPE "${_amiom_saved_linker_type}")
 unset(_amiom_saved_exe_linker_flags)
@@ -42,6 +47,7 @@ endif()
 list(APPEND CMAKE_PREFIX_PATH "/opt/rocm")
 
 include(${PROJECT_SOURCE_DIR}/cmake/AmiomOptions.cmake)
+include(${PROJECT_SOURCE_DIR}/cmake/AmiomOps.cmake)
 include(${PROJECT_SOURCE_DIR}/cmake/AmiomTest.cmake)
 
 find_package(hip CONFIG REQUIRED)
@@ -72,6 +78,7 @@ add_library(libamiom STATIC
     include/amiom/event.hpp
     include/amiom/graph.hpp
     include/amiom/layout.hpp
+    include/amiom/ops/add.hpp
     include/amiom/shape.hpp
     include/amiom/stream.hpp
     include/amiom/tensor.hpp
@@ -108,6 +115,8 @@ target_link_libraries(libamiom
         roc::rocblas
         nlohmann_json::nlohmann_json
 )
+
+add_subdirectory(src/ops)
 
 include(CTest)
 if(BUILD_TESTING)

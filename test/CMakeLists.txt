@@ -27,3 +27,5 @@ amiom_add_test(NAME test_runtime_device COMMAND test_runtime_device LABEL device
 add_executable(test_runtime_multigpu shim/test_runtime_multigpu.cpp)
 target_link_libraries(test_runtime_multigpu PRIVATE libamiom amiom_test_main)
 amiom_add_test(NAME test_runtime_multigpu COMMAND test_runtime_multigpu LABEL device GPUS 2)
+
+add_subdirectory(ops)
