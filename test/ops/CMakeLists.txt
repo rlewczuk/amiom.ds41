@@ -91,3 +91,10 @@ target_link_libraries(test_op_router_act PRIVATE libamiom amiom_test_main)
 
 amiom_add_test(NAME host_op_router_act COMMAND test_op_router_act --test-suite=host LABEL host)
 amiom_add_test(NAME device_op_router_act COMMAND test_op_router_act --test-suite=device LABEL device GPUS 1)
+
+add_executable(test_op_stream_mean test_stream_mean.cpp)
+target_include_directories(test_op_stream_mean PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test_op_stream_mean PRIVATE libamiom amiom_test_main)
+
+amiom_add_test(NAME host_op_stream_mean COMMAND test_op_stream_mean --test-suite=host LABEL host)
+amiom_add_test(NAME device_op_stream_mean COMMAND test_op_stream_mean --test-suite=device LABEL device GPUS 1)
