@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#include "host/sweep.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <limits>
+#include <new>
+#include <stdexcept>
+#include <vector>
+
+namespace amiom::host::detail {
+
+namespace {
+
+std::int64_t now_ticks() { return std::chrono::steady_clock::now().time_since_epoch().count(); }
+std::chrono::steady_clock::time_point at(std::int64_t ticks) {
+    return std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(ticks));
+}
+
+std::array<std::size_t, 14> table_sizes(int max_rows, int max_picks, int max_experts) {
+    const auto mr = static_cast<std::size_t>(max_rows);
+    const auto mp = static_cast<std::size_t>(max_picks);
+    const auto me = static_cast<std::size_t>(max_experts);
+    return {
+        (mr + 1) * sizeof(int),
+        mr * sizeof(std::int32_t),
+        mp * sizeof(int),
+        (me + 1) * sizeof(int),
+        me * sizeof(int),
+        me * sizeof(const std::byte*),
+        me * sizeof(const std::atomic<bool>*),
+        me * sizeof(int),
+        me * sizeof(std::uint8_t),
+        me * sizeof(int),
+        me * sizeof(const std::atomic<bool>*),
+        me * sizeof(SweepWave),
+        mp * sizeof(std::int32_t),
+        mp * sizeof(float)};
+}
+
+std::size_t rounded(std::size_t bytes) { return (std::max<std::size_t>(bytes, 1) + 63) / 64 * 64; }
+
+}  // namespace
+
+Scratch::Scratch(std::size_t bytes) {
+    bytes = rounded(bytes);
+    p_ = ::operator new(bytes, std::align_val_t{64});
+    std::memset(p_, 0, bytes);
+}
+
+Scratch::~Scratch() {
+    if (p_ != nullptr) {
+        ::operator delete(p_, std::align_val_t{64});
+    }
+}
+
+PickTable::PickTable(std::string who, int max_rows, int max_picks, int max_experts) :
+    who_(std::move(who)), max_rows_(max_rows), max_picks_(max_picks), max_experts_(max_experts) {
+    const auto z = table_sizes(max_rows, max_picks, max_experts);
+    Scratch* arrays[] = {
+        &row_start_,
+        &row_group_,
+        &by_row_,
+        &exp_start_,
+        &exp_fill_,
+        &exp_record_,
+        &exp_landed_,
+        &exp_active_,
+        &exp_wave_,
+        &active_,
+        &active_landed_,
+        &waves_,
+        &slot_row_,
+        &slot_weight_};
+    for (std::size_t i = 0; i < z.size(); ++i) {
+        *arrays[i] = Scratch(z[i]);
+        bytes_ += rounded(z[i]);
+    }
+}
+
+std::size_t PickTable::bytes_for(int max_rows, int max_picks, int max_experts) {
+    std::size_t n = 0;
+    for (const std::size_t b : table_sizes(max_rows, max_picks, max_experts)) {
+        n += rounded(b);
+    }
+    return n;
+}
+
+int PickTable::max_picks_for(const std::string& who, int max_rows, int expert_used_count) {
+    const std::int64_t picks = std::int64_t{std::max(max_rows, 1)} * std::max(expert_used_count, 1);
+    if (picks > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument(
+            who + ": max_rows " + std::to_string(max_rows) + " x expert_used_count " +
+            std::to_string(expert_used_count) + " = " + std::to_string(picks) + " picks overflow int");
+    }
+    return static_cast<int>(picks);
+}
+
+void PickTable::invalid(const std::string& what) const { throw std::invalid_argument(who_ + ": " + what); }
+
+int PickTable::prepare(
+    int layer,
+    int n_layers,
+    std::span<const float> x,
+    int n_rows,
+    std::span<const ColdPick> picks,
+    std::span<float> y,
+    int hidden) {
+    if (layer < 0 || layer >= n_layers) {
+        invalid("layer " + std::to_string(layer) + " is out of range");
+    }
+    if (n_rows < 0 || n_rows > max_rows_) {
+        invalid("n_rows " + std::to_string(n_rows) + " is outside [0, " + std::to_string(max_rows_) + "]");
+    }
+    const std::size_t values = static_cast<std::size_t>(n_rows) * static_cast<std::size_t>(hidden);
+    if (x.size() < values || y.size() < values) {
+        invalid("x and y must hold n_rows x " + std::to_string(hidden) + " values");
+    }
+    if (picks.size() > static_cast<std::size_t>(max_picks_)) {
+        invalid(std::to_string(picks.size()) + " picks exceed the capacity of " + std::to_string(max_picks_));
+    }
+    const int n_experts = max_experts_;
+    const int n_picks = static_cast<int>(picks.size());
+    int* rs = row_start_.as<int>();
+    int* es = exp_start_.as<int>();
+    int* fill = exp_fill_.as<int>();
+    int* order = by_row_.as<int>();
+    auto* rg = row_group_.as<std::int32_t>();
+    auto** rec = exp_record_.as<const std::byte*>();
+    auto** landed = exp_landed_.as<const std::atomic<bool>*>();
+    std::fill(rs, rs + n_rows + 1, 0);
+    std::fill(rg, rg + n_rows, -1);
+    std::fill(es, es + n_experts + 1, 0);
+    for (const ColdPick& p : picks) {
+        if (p.row < 0 || p.row >= n_rows) {
+            invalid("pick row " + std::to_string(p.row) + " is outside [0, " + std::to_string(n_rows) + ")");
+        }
+        if (p.expert < 0 || p.expert >= n_experts) {
+            invalid("pick expert " + std::to_string(p.expert) + " is outside [0, " + std::to_string(n_experts) + ")");
+        }
+        if (p.group < 0) {
+            invalid("pick group " + std::to_string(p.group) + " is negative");
+        }
+        if (p.record == nullptr) {
+            invalid(
+                "the pick (row " + std::to_string(p.row) + ", expert " + std::to_string(p.expert) + ") has no record");
+        }
+        if (rg[p.row] < 0) {
+            rg[p.row] = p.group;
+        } else if (rg[p.row] != p.group) {
+            invalid(
+                "row " + std::to_string(p.row) + " has picks of groups " + std::to_string(rg[p.row]) + " and " +
+                std::to_string(p.group));
+        }
+        if (es[p.expert + 1] == 0) {
+            rec[p.expert] = p.record;
+            landed[p.expert] = p.landed;
+        } else if (rec[p.expert] != p.record || landed[p.expert] != p.landed) {
+            invalid("the picks of expert " + std::to_string(p.expert) + " differ in record or landed");
+        }
+        ++rs[p.row + 1];
+        ++es[p.expert + 1];
+    }
+    for (int r = 0; r < n_rows; ++r) {
+        rs[r + 1] += rs[r];
+    }
+    for (int i = 0; i < n_picks; ++i) {
+        order[rs[picks[static_cast<std::size_t>(i)].row]++] = i;
+    }
+    for (int e = 0; e < n_experts; ++e) {
+        es[e + 1] += es[e];
+        fill[e] = es[e];
+    }
+    auto* srow = slot_row_.as<std::int32_t>();
+    auto* sweight = slot_weight_.as<float>();
+    for (int i = 0; i < n_picks; ++i) {
+        const ColdPick& p = picks[static_cast<std::size_t>(order[i])];
+        const int s = fill[p.expert]++;
+        if (s > es[p.expert] && srow[s - 1] == p.row) {
+            invalid(
+                "the pick (row " + std::to_string(p.row) + ", expert " + std::to_string(p.expert) +
+                ") is listed twice");
+        }
+        srow[s] = p.row;
+        sweight[s] = p.weight;
+    }
+    n_active_ = 0;
+    int* act = active_.as<int>();
+    int* act_of = exp_active_.as<int>();
+    auto** act_landed = active_landed_.as<const std::atomic<bool>*>();
+    for (int e = 0; e < n_experts; ++e) {
+        act_of[e] = -1;
+        if (es[e + 1] > es[e]) {
+            act_of[e] = n_active_;
+            act_landed[n_active_] = landed[e];
+            act[n_active_++] = e;
+        }
+    }
+    return n_picks;
+}
+
+int PickTable::prepare_waves(const WaveReads& waves) {
+    if (waves.reads.empty()) {
+        return 0;
+    }
+    if (waves.submit == nullptr) {
+        invalid("waves without a submit");
+    }
+    const int* act_of = exp_active_.as<int>();
+    const auto* const* rec = exp_record_.as<const std::byte*>();
+    const auto* const* landed = exp_landed_.as<const std::atomic<bool>*>();
+    auto* used = exp_wave_.as<std::uint8_t>();
+    std::fill(used, used + max_experts_, std::uint8_t{0});
+    auto* out = waves_.as<SweepWave>();
+    int n = 0;
+    for (const WaveRead& w : waves.reads) {
+        const auto what = [&w] {
+            return "the wave read (after " + std::to_string(w.after) + ", expert " + std::to_string(w.expert) + ") ";
+        };
+        const auto picked = [&](int e) { return e >= 0 && e < max_experts_ && act_of[e] >= 0; };
+        if (!picked(w.after) || !picked(w.expert)) {
+            invalid(what() + "names an expert without picks");
+        }
+        if (w.after >= w.expert) {
+            invalid(what() + "needs after < expert");
+        }
+        if ((used[w.after] & 1U) != 0 || (used[w.expert] & 2U) != 0) {
+            invalid(what() + "repeats an after or an expert");
+        }
+        if (w.mark == nullptr || landed[w.expert] != w.mark) {
+            invalid(what() + "has a mark that is not the expert's landed");
+        }
+        if (rec[w.expert] != rec[w.after]) {
+            invalid(what() + "has an expert whose record is not after's");
+        }
+        used[w.after] |= 1U;
+        used[w.expert] |= 2U;
+        out[n++] = SweepWave{act_of[w.after], act_of[w.expert], &w};
+    }
+    return n;
+}
+
+struct Sweep::State {  // NOLINT(clang-analyzer-optin.performance.Padding): atomics on own cache lines
+    struct alignas(64) Expert {
+        std::atomic<int> next{0};
+        std::atomic<int> gu_done{0};
+        std::atomic<int> down_done{0};
+        std::atomic<bool> submitted{false};
+        const std::atomic<bool>* landed = nullptr;
+        bool gated = false;
+        int wave = -1;
+    };
+
+    ThreadPool& pool;
+    SweepUnits units;
+    int max_active;
+    std::vector<Expert> experts;
+    std::unique_ptr<std::atomic<std::uint32_t>[]> blocks;
+
+    int n_active = 0;
+    std::span<const SweepWave> waves;
+    WaveReads hook;
+    bool marks = false;
+    int resident_prefix = 0;
+    bool in_flight = false;
+    JobTimes times;
+
+    AllIdle idle;
+    bool downs_first = false;
+
+    alignas(64) std::atomic<int> gu_low{0};
+    alignas(64) std::atomic<int> left{0};
+    alignas(64) std::atomic<int> resident_left{0};
+    std::atomic<std::int64_t> resident_ns{0};
+
+    State(ThreadPool& p, const SweepUnits& u, int m) :
+        pool(p),
+        units(u),
+        max_active(m),
+        experts(static_cast<std::size_t>(std::max(m, 1))),
+        blocks(std::make_unique<std::atomic<std::uint32_t>[]>(static_cast<std::size_t>(u.down_blocks))) {}
+
+    void resident_end(int n) {
+        if (resident_left.fetch_sub(n, std::memory_order_acq_rel) == n) {
+            resident_ns.store(now_ticks(), std::memory_order_relaxed);
+        }
+    }
+
+    void leave_idle(bool& idling) {
+        if (idling) {
+            idling = false;
+            end_idle();
+        }
+    }
+
+    bool try_gate_up(int worker, bool& idling) {
+        const int g_units = units.gate_up_units;
+        for (int a = gu_low.load(std::memory_order_acquire); a < n_active; ++a) {
+            Expert& x = experts[static_cast<std::size_t>(a)];
+            if (x.next.load(std::memory_order_acquire) >= g_units) {
+                int low = a;
+                gu_low.compare_exchange_strong(low, a + 1, std::memory_order_release, std::memory_order_relaxed);
+                continue;
+            }
+            if (x.gated && !x.submitted.load(std::memory_order_acquire)) {
+                continue;
+            }
+            if (x.landed != nullptr && !x.landed->load(std::memory_order_acquire)) {
+                continue;
+            }
+            leave_idle(idling);
+            const int u = x.next.fetch_add(1, std::memory_order_acq_rel);
+            if (u >= g_units) {
+                continue;
+            }
+            left.fetch_sub(1, std::memory_order_relaxed);
+            units.gate_up(units.ctx, a, u, worker);
+            x.gu_done.fetch_add(1, std::memory_order_release);
+            if (marks && x.landed == nullptr) {
+                resident_end(1);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    void free_slot(const Expert& after) {
+        const SweepWave& w = waves[static_cast<std::size_t>(after.wave)];
+        w.read->mark->store(false, std::memory_order_relaxed);
+        hook.submit(hook.ctx, *w.read);
+        experts[static_cast<std::size_t>(w.expert_a)].submitted.store(true, std::memory_order_release);
+    }
+
+    bool try_down(int worker, bool& idling) {
+        const int g_units = units.gate_up_units;
+        const int d_blocks = units.down_blocks;
+        for (int c = 0; c < d_blocks; ++c) {
+            std::atomic<std::uint32_t>& word = blocks[static_cast<std::size_t>(c)];
+            std::uint32_t w = word.load(std::memory_order_acquire);
+            if ((w & 1U) != 0) {
+                continue;
+            }
+            int a = static_cast<int>(w >> 1);
+            if (a >= n_active ||
+                experts[static_cast<std::size_t>(a)].gu_done.load(std::memory_order_acquire) < g_units) {
+                continue;
+            }
+            leave_idle(idling);
+            if (!word.compare_exchange_strong(w, w | 1U, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                continue;
+            }
+            int ran = 0;
+            do {
+                Expert& x = experts[static_cast<std::size_t>(a)];
+                units.down(units.ctx, a, c, worker);
+                ++ran;
+                if (marks && a < resident_prefix) {
+                    resident_end(1);
+                }
+                if (x.wave >= 0 && x.down_done.fetch_add(1, std::memory_order_acq_rel) + 1 == d_blocks) {
+                    free_slot(x);
+                }
+                ++a;
+            } while (a < n_active &&
+                     experts[static_cast<std::size_t>(a)].gu_done.load(std::memory_order_acquire) == g_units);
+            word.store(static_cast<std::uint32_t>(a) << 1, std::memory_order_release);
+            left.fetch_sub(ran, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+
+    void claim_loop(int worker) {
+        if (marks && resident_ns.load(std::memory_order_relaxed) == 0 &&
+            resident_left.load(std::memory_order_relaxed) == 0) {
+            std::int64_t zero = 0;
+            resident_ns.compare_exchange_strong(zero, now_ticks(), std::memory_order_relaxed);
+        }
+        bool idling = false;
+        while (left.load(std::memory_order_relaxed) > 0) {
+            if (downs_first ? try_down(worker, idling) || try_gate_up(worker, idling)
+                            : try_gate_up(worker, idling) || try_down(worker, idling)) {
+                continue;
+            }
+            if (!idling) {
+                idling = true;
+                if (const std::uint32_t tag = idle.enter(); tag != 0) {
+                    idle.stamp(tag, now_ticks());
+                }
+            }
+            __builtin_ia32_pause();
+        }
+        if (idling) {
+            end_idle();
+        }
+    }
+
+    void end_idle() {
+        if (const std::uint32_t tag = idle.leave(); tag != 0) {
+            idle.close(tag, now_ticks());
+        }
+    }
+
+    static void loop_task(void* ctx, std::size_t /*task*/, int worker) { static_cast<State*>(ctx)->claim_loop(worker); }
+};
+
+Sweep::Sweep(ThreadPool& pool, const SweepUnits& units, int max_active) :
+    state_(std::make_unique<State>(pool, units, max_active)) {}
+
+Sweep::~Sweep() { wait(); }
+
+bool Sweep::in_flight() const { return state_->in_flight; }
+
+void Sweep::start(const SweepJob& job) {
+    State& s = *state_;
+    if (s.in_flight) {
+        throw std::logic_error("Sweep::start: a job is in flight");
+    }
+    if (job.n_active < 1 || job.n_active > s.max_active ||
+        job.landed.size() != static_cast<std::size_t>(job.n_active)) {
+        throw std::invalid_argument("Sweep::start: n_active out of range");
+    }
+    const int g_units = s.units.gate_up_units;
+    const int d_blocks = s.units.down_blocks;
+    s.n_active = job.n_active;
+    s.waves = job.waves;
+    s.hook = job.hook;
+    s.marks = false;
+    s.resident_prefix = job.n_active;
+    int resident = 0;
+    for (int a = 0; a < job.n_active; ++a) {
+        State::Expert& x = s.experts[static_cast<std::size_t>(a)];
+        x.next.store(0, std::memory_order_relaxed);
+        x.gu_done.store(0, std::memory_order_relaxed);
+        x.down_done.store(0, std::memory_order_relaxed);
+        x.submitted.store(false, std::memory_order_relaxed);
+        x.landed = job.landed[static_cast<std::size_t>(a)];
+        x.gated = false;
+        x.wave = -1;
+        if (x.landed == nullptr) {
+            resident += g_units;
+        } else if (!s.marks) {
+            s.marks = true;
+            s.resident_prefix = a;
+        }
+    }
+    for (std::size_t i = 0; i < job.waves.size(); ++i) {
+        s.experts[static_cast<std::size_t>(job.waves[i].after_a)].wave = static_cast<int>(i);
+        s.experts[static_cast<std::size_t>(job.waves[i].expert_a)].gated = true;
+    }
+    for (int c = 0; c < d_blocks; ++c) {
+        s.blocks[static_cast<std::size_t>(c)].store(0, std::memory_order_relaxed);
+    }
+    s.downs_first = job.hook.downs_first && !job.waves.empty();
+    s.idle.reset(s.pool.size());
+    s.gu_low.store(0, std::memory_order_relaxed);
+    s.left.store(job.n_active * (g_units + d_blocks), std::memory_order_relaxed);
+    s.resident_left.store(s.marks ? resident + s.resident_prefix * d_blocks : 0, std::memory_order_relaxed);
+    s.resident_ns.store(0, std::memory_order_relaxed);
+
+    const std::array<ThreadPool::Phase, 2> phases{
+        ThreadPool::Phase{job.prologue_tasks, s.units.prologue, s.units.ctx},
+        ThreadPool::Phase{static_cast<std::size_t>(s.pool.size()), &State::loop_task, &s}};
+    s.pool.start(phases, job.spin_us);
+    s.in_flight = true;
+}
+
+JobTimes Sweep::wait() {
+    State& s = *state_;
+    if (s.in_flight) {
+        s.pool.wait();
+        s.in_flight = false;
+        s.times = s.pool.last_job();
+        if (s.marks) {
+            s.times.resident_done = at(s.resident_ns.load(std::memory_order_relaxed));
+        }
+        s.times.starved = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::duration(s.idle.starved_ns()));
+    }
+    return s.times;
+}
+
+}  // namespace amiom::host::detail
