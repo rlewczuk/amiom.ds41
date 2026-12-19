@@ -118,6 +118,9 @@ target_link_libraries(libamiom
         nlohmann_json::nlohmann_json
 )
 
+add_subdirectory(src/placement)
+add_subdirectory(src/prompt_cache)
+add_subdirectory(src/dense)
 add_subdirectory(src/ops)
 add_subdirectory(src/protocol)
 add_subdirectory(src/grammar)
