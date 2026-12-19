@@ -54,6 +54,7 @@ find_package(hip CONFIG REQUIRED)
 find_package(hipblaslt CONFIG REQUIRED)
 find_package(rocblas CONFIG REQUIRED)
 find_package(nlohmann_json 3.11 CONFIG REQUIRED)
+find_package(Threads REQUIRED)
 
 set(_amiom_build_info_cpp "${CMAKE_BINARY_DIR}/generated/build_info.cpp")
 set_source_files_properties("${_amiom_build_info_cpp}" PROPERTIES GENERATED TRUE)
@@ -118,6 +119,9 @@ target_link_libraries(libamiom
 )
 
 add_subdirectory(src/ops)
+add_subdirectory(src/protocol)
+add_subdirectory(src/grammar)
+add_subdirectory(src/chat)
 
 include(CTest)
 if(BUILD_TESTING)

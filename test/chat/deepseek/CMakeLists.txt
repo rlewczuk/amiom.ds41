@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# DeepSeek's chat format tests (chat template, DSML output parser, output grammar, and cache-break cause classifiers).
+# They read DeepSeek's golden pairs in test/data/chat/deepseek/encoding/ and test/data/chat/deepseek/ from the source
+# tree and write nothing. amiom_grammar is linked here only, to compile and match the output grammars.
+add_executable(test_chat_deepseek
+        cases.cpp
+        cases.hpp
+        grammar_check.cpp
+        grammar_check.hpp
+        parser_stream.cpp
+        parser_stream.hpp
+        test_cache_cause.cpp
+        test_format.cpp
+        test_golden.cpp
+        test_grammar_oracle.cpp
+        test_oracle.cpp
+        test_output_grammar.cpp
+        test_output_parser.cpp
+        test_parser_oracle.cpp
+        test_render.cpp
+        test_render_cause.cpp
+        test_render_segments.cpp
+)
+
+# The internal headers (src/chat/deepseek/encode.hpp, format.hpp, python_json.hpp) and amiom_grammar's test
+# vocabulary (test/grammar/vocab.hpp).
+target_include_directories(test_chat_deepseek PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/test)
+
+target_link_libraries(test_chat_deepseek
+    PRIVATE
+        amiom_chat_test_support
+        amiom_test_main
+        amiom_chat
+        amiom_grammar
+)
+
+target_compile_definitions(test_chat_deepseek
+    PRIVATE
+        AMIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+)
+
+amiom_add_test(NAME host_chat_deepseek COMMAND test_chat_deepseek LABEL host)
+set_tests_properties(host_chat_deepseek PROPERTIES RUN_SERIAL TRUE)  # alone under ctest -j: wall-clock bounds
