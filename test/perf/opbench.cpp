@@ -17,6 +17,7 @@
 #include "amiom/ops/add.hpp"
 #include "amiom/ops/matmul.hpp"
 #include "amiom/ops/mhc.hpp"
+#include "amiom/ops/rounding.hpp"
 #include "amiom/shape.hpp"
 #include "amiom/stream.hpp"
 #include "amiom/tensor.hpp"
@@ -278,11 +279,162 @@ void add_mhc_benches(Table& out) {
     }
 }
 
+void add_rounding_benches(Table& out) {
+    constexpr std::size_t kActRows = 4096u;
+    constexpr std::size_t kActCols = 5120u;
+    constexpr int kActReps = 20;
+
+    // Round-trip BF16 (Fp8E8m0, block 32): read BF16 + write BF16.
+    out.push_back(
+        Bench{
+            .name = "rounding/fp8_e8m0_32-rt-4096x5120",
+            .reps = kActReps,
+            .bytes = 2.0 * static_cast<double>(kActRows * kActCols * 2u),
+            .flops = 0.0,
+            .make =
+                [](amiom::Device& dev) {
+                    const amiom::Shape shape{kActRows, kActCols};
+                    amiom::Tensor x = amiom::zeros(shape, amiom::DataType::BF16, dev);
+                    amiom::Tensor y = amiom::zeros(shape, amiom::DataType::BF16, dev);
+                    return Case{
+                        .run =
+                            [x, y, &dev]() mutable {
+                                amiom::ops::round_activations(
+                                    x, amiom::ops::RoundingMode::Fp8E8m0, 32u, y, &dev.compute_stream());
+                            },
+                    };
+                },
+        });
+
+    struct QuantBenchSpec {
+        const char* name;
+        amiom::ops::RoundingMode mode;
+        std::size_t block_size;
+        amiom::DataType codes_dtype;
+        amiom::DataType scales_dtype;
+        std::size_t code_cols;
+        std::size_t scale_cols;
+    };
+    constexpr QuantBenchSpec kQuantSpecs[] = {
+        {
+            "rounding/fp8_e8m0_32-q-4096x5120",
+            amiom::ops::RoundingMode::Fp8E8m0,
+            32u,
+            amiom::DataType::F8_E4M3,
+            amiom::DataType::U8,
+            kActCols,
+            kActCols / 32u,
+        },
+        {
+            "rounding/fp4_e8m0_32-q-4096x5120",
+            amiom::ops::RoundingMode::Fp4E8m0,
+            32u,
+            amiom::DataType::U8,
+            amiom::DataType::U8,
+            kActCols / 2u,
+            kActCols / 32u,
+        },
+        {
+            "rounding/fp4_e4m3_16-q-4096x5120",
+            amiom::ops::RoundingMode::Fp4E4m3,
+            16u,
+            amiom::DataType::U8,
+            amiom::DataType::F8_E4M3,
+            kActCols / 2u,
+            kActCols / 16u,
+        },
+    };
+
+    for (const QuantBenchSpec& qs : kQuantSpecs) {
+        const double bytes = static_cast<double>(kActRows * (kActCols * 2u + qs.code_cols + qs.scale_cols));
+        out.push_back(
+            Bench{
+                .name = qs.name,
+                .reps = kActReps,
+                .bytes = bytes,
+                .flops = 0.0,
+                .make =
+                    [qs](amiom::Device& dev) {
+                        amiom::Tensor x = amiom::zeros(amiom::Shape{kActRows, kActCols}, amiom::DataType::BF16, dev);
+                        amiom::Tensor codes = amiom::zeros(amiom::Shape{kActRows, qs.code_cols}, qs.codes_dtype, dev);
+                        amiom::Tensor scales =
+                            amiom::zeros(amiom::Shape{kActRows, qs.scale_cols}, qs.scales_dtype, dev);
+                        return Case{
+                            .run =
+                                [x, codes, scales, qs, &dev]() mutable {
+                                    amiom::ops::quantize_activations(
+                                        x, qs.mode, qs.block_size, codes, scales, &dev.compute_stream());
+                                },
+                        };
+                    },
+            });
+    }
+
+    constexpr std::size_t kKvRows = 16384u;
+    constexpr int kKvReps = 30;
+    out.push_back(
+        Bench{
+            .name = "rounding/pack_swa_kv-16384x512",
+            .reps = kKvReps,
+            .bytes = static_cast<double>(kKvRows * (512u * 2u + amiom::ops::kSwaKvFp8RowBytes)),
+            .flops = 0.0,
+            .make =
+                [](amiom::Device& dev) {
+                    amiom::Tensor x = amiom::zeros(amiom::Shape{kKvRows, 512u}, amiom::DataType::BF16, dev);
+                    amiom::Tensor packed =
+                        amiom::zeros(amiom::Shape{kKvRows, amiom::ops::kSwaKvFp8RowBytes}, amiom::DataType::U8, dev);
+                    return Case{
+                        .run = [x,
+                                packed,
+                                &dev]() mutable { amiom::ops::pack_swa_kv_rows(x, packed, &dev.compute_stream()); },
+                    };
+                },
+        });
+    out.push_back(
+        Bench{
+            .name = "rounding/pack_index_k-16384x128",
+            .reps = kKvReps,
+            .bytes = static_cast<double>(kKvRows * (128u * 2u + amiom::ops::kIndexKFp4RowBytes)),
+            .flops = 0.0,
+            .make =
+                [](amiom::Device& dev) {
+                    amiom::Tensor x = amiom::zeros(amiom::Shape{kKvRows, 128u}, amiom::DataType::BF16, dev);
+                    amiom::Tensor packed =
+                        amiom::zeros(amiom::Shape{kKvRows, amiom::ops::kIndexKFp4RowBytes}, amiom::DataType::U8, dev);
+                    return Case{
+                        .run = [x,
+                                packed,
+                                &dev]() mutable { amiom::ops::pack_index_k_rows(x, packed, &dev.compute_stream()); },
+                    };
+                },
+        });
+    out.push_back(
+        Bench{
+            .name = "rounding/pack_compressed_kv-16384x512",
+            .reps = kKvReps,
+            .bytes = static_cast<double>(kKvRows * (512u * 2u + amiom::ops::kCompressedKvFp4RowBytes)),
+            .flops = 0.0,
+            .make =
+                [](amiom::Device& dev) {
+                    amiom::Tensor x = amiom::zeros(amiom::Shape{kKvRows, 512u}, amiom::DataType::BF16, dev);
+                    amiom::Tensor packed = amiom::zeros(
+                        amiom::Shape{kKvRows, amiom::ops::kCompressedKvFp4RowBytes}, amiom::DataType::U8, dev);
+                    return Case{
+                        .run =
+                            [x, packed, &dev]() mutable {
+                                amiom::ops::pack_compressed_kv_rows(x, packed, &dev.compute_stream());
+                            },
+                    };
+                },
+        });
+}
+
 Table build_benches() {
     Table table;
     add_add_benches(table);
     add_matmul_benches(table);
     add_mhc_benches(table);
+    add_rounding_benches(table);
     return table;
 }
 
