@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "amiom/engram/lookup.hpp"
+#include "dense/cpu_mask.hpp"
+#include "engram/gguf_tables.hpp"
+
+namespace amiom::engram {
+
+namespace {
+
+std::int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+int open_random_fd(const std::filesystem::path& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        throw std::system_error(errno, std::generic_category(), "RowReader: open " + path.string());
+    }
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+    return fd;
+}
+
+}  // namespace
+
+struct LayerTable {
+    int layer = 0;
+    int fd = -1;
+    std::filesystem::path path;
+    gguf::Type type = gguf::Type::I8;
+    std::uint64_t row_bytes = kRowBytes;
+    std::uint64_t data_offset = 0;
+    std::uint64_t rows = 0;
+
+    std::uint64_t row_offset(std::uint64_t row) const noexcept { return data_offset + row * row_bytes; }
+};
+
+// One read job: the sorted (id << 32 | slot) pairs of a layer, split into tasks cut at id boundaries.
+struct Job {
+    const LayerTable* table = nullptr;
+    std::vector<std::uint64_t> pairs;
+    RowReader::Sink sink;
+    std::size_t distinct = 0;
+    std::atomic<int> pending{0};
+
+    std::mutex m;
+    std::condition_variable cv;
+    bool issued = false, done = true;
+    std::string error;
+    std::int64_t issued_ns = 0;
+    std::int64_t finished_ns = 0;
+};
+
+struct Task {
+    Job* job;
+    std::size_t begin, end;
+};
+
+struct Pool {
+    std::vector<std::thread> threads;
+    std::vector<cpu_set_t> masks;
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<Task> ring;
+    std::size_t head = 0, count = 0;
+    bool stop = false;
+    int started = 0;
+    int pin_error = 0;
+
+    std::size_t size() const { return masks.size(); }
+
+    void push(const Task& t) {
+        ring[(head + count) % ring.size()] = t;
+        ++count;
+    }
+};
+
+struct RowReader::State {
+    std::vector<LayerTable> tables;
+    std::vector<int> fds;
+    std::size_t max_row_bytes = kRowBytes;
+    Pool pools[2];  // Path::Decode, Path::Batch
+    std::array<Job, kSlots> jobs;
+
+    const LayerTable& find_table(int layer) const {
+        for (const LayerTable& t : tables) {
+            if (t.layer == layer) {
+                return t;
+            }
+        }
+        throw std::out_of_range("RowReader::issue: layer " + std::to_string(layer) + " has no Engram table");
+    }
+
+    // `scratch`: the running thread's pre-allocated buffer of size max_row_bytes.
+    void run(const Task& task, std::span<std::byte> scratch) noexcept;
+    void worker(Pool& pool, std::size_t index, const cpu_set_t* pin) noexcept;
+    void start_pools(const Config& config, const cpu_set_t* pin_ptr);
+    void stop_all() noexcept;
+};
+
+void RowReader::State::run(const Task& task, std::span<std::byte> scratch) noexcept {
+    Job& job = *task.job;
+    const LayerTable& table = *job.table;
+    const std::span<std::byte> row = scratch.first(static_cast<std::size_t>(table.row_bytes));
+    try {
+        for (std::size_t i = task.begin; i < task.end; ++i) {
+            if (i == task.begin || (job.pairs[i] >> 32) != (job.pairs[i - 1] >> 32)) {
+                const auto id = static_cast<std::uint32_t>(job.pairs[i] >> 32);
+                ::posix_fadvise(
+                    table.fd,
+                    static_cast<off_t>(table.row_offset(id)),
+                    static_cast<off_t>(table.row_bytes),
+                    POSIX_FADV_WILLNEED);
+            }
+        }
+        for (std::size_t i = task.begin; i < task.end;) {
+            const auto id = static_cast<std::uint32_t>(job.pairs[i] >> 32);
+            const auto offset = static_cast<off_t>(table.row_offset(id));
+            std::size_t got = 0;
+            while (got < row.size()) {
+                const ssize_t n =
+                    ::pread(table.fd, row.data() + got, row.size() - got, offset + static_cast<off_t>(got));
+                const int err = errno;
+                if (n < 0 && err == EINTR) {
+                    continue;
+                }
+                if (n <= 0) {
+                    const std::string where = table.path.string() + ": layer " + std::to_string(table.layer) + " row " +
+                                              std::to_string(id) + ": ";
+                    throw std::runtime_error(
+                        n < 0 ? where + std::generic_category().message(err)
+                              : where + "short read (" + std::to_string(got) + " of " + std::to_string(row.size()) +
+                                    " B)");
+                }
+                got += static_cast<std::size_t>(n);
+            }
+            const std::size_t first_slot = job.pairs[i] & 0xFFFFFFFFu;
+            if (auto* raw = std::get_if<std::span<std::byte>>(&job.sink)) {
+                for (; i < task.end && (job.pairs[i] >> 32) == id; ++i) {
+                    const std::size_t slot = job.pairs[i] & 0xFFFFFFFFu;
+                    std::copy(row.begin(), row.end(), raw->subspan(slot * row.size()).begin());
+                }
+            } else {
+                auto& rows = std::get<std::span<BFloat16>>(job.sink);
+                const auto first = rows.subspan(first_slot * kRowValues, kRowValues);
+                dequantize_engram_row(table.type, row, first);
+                for (++i; i < task.end && (job.pairs[i] >> 32) == id; ++i) {
+                    const std::size_t slot = job.pairs[i] & 0xFFFFFFFFu;
+                    std::copy(first.begin(), first.end(), rows.subspan(slot * kRowValues).begin());
+                }
+            }
+        }
+    } catch (const std::exception& e) {
+        const std::lock_guard lock(job.m);
+        if (job.error.empty()) {
+            job.error = e.what();
+        }
+    }
+    if (job.pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        const std::lock_guard lock(job.m);
+        job.finished_ns = now_ns();
+        job.done = true;
+        job.cv.notify_all();
+    }
+}
+
+void RowReader::State::worker(Pool& pool, std::size_t index, const cpu_set_t* pin) noexcept {
+    int rc = 0;
+    if (pin != nullptr) {
+        rc = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), pin);
+    }
+    std::vector<std::byte> row(max_row_bytes);  // allocated before signaling ready: zero alloc during lookup
+    {
+        const std::lock_guard lock(pool.m);
+        CPU_ZERO(&pool.masks[index]);
+        sched_getaffinity(0, sizeof(cpu_set_t), &pool.masks[index]);
+        if (rc != 0 && pool.pin_error == 0) {
+            pool.pin_error = rc;
+        }
+        ++pool.started;
+    }
+    pool.cv.notify_all();
+    for (;;) {
+        Task task{};
+        {
+            std::unique_lock lock(pool.m);
+            pool.cv.wait(lock, [&] { return pool.stop || pool.count > 0; });
+            if (pool.count == 0) {
+                return;
+            }
+            task = pool.ring[pool.head];
+            pool.head = (pool.head + 1) % pool.ring.size();
+            --pool.count;
+        }
+        run(task, row);
+    }
+}
+
+void RowReader::State::start_pools(const Config& config, const cpu_set_t* pin_ptr) {
+    const int sizes[2] = {config.decode_readers, config.batch_readers};
+    for (int p = 0; p < 2; ++p) {
+        Pool& pool = pools[p];
+        pool.masks.resize(static_cast<std::size_t>(sizes[p]));
+        pool.ring.resize(2 * pool.masks.size());
+        for (std::size_t i = 0; i < pool.masks.size(); ++i) {
+            pool.threads.emplace_back([this, &pool, i, pin_ptr] { worker(pool, i, pin_ptr); });
+        }
+        std::unique_lock lock(pool.m);
+        pool.cv.wait(lock, [&] { return pool.started == static_cast<int>(pool.threads.size()); });
+        if (pool.pin_error != 0) {
+            throw std::system_error(pool.pin_error, std::generic_category(), "RowReader: pinning a reader");
+        }
+    }
+}
+
+void RowReader::State::stop_all() noexcept {
+    for (Pool& pool : pools) {
+        {
+            const std::lock_guard lock(pool.m);
+            pool.stop = true;
+        }
+        pool.cv.notify_all();
+        for (auto& t : pool.threads) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    }
+    for (int fd : fds) {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+    fds.clear();
+}
+
+RowReader::RowReader(const GgufSet& set, const Config& config) : state_(std::make_unique<State>()) {
+    if (config.decode_readers < 1 || config.batch_readers < 1) {
+        throw std::invalid_argument("RowReader: decode_readers and batch_readers must be at least 1");
+    }
+    const cpu_set_t pin = dense::detail::cpu_set_from(config.cpus, true);
+    const cpu_set_t* pin_ptr = config.cpus.empty() ? nullptr : &pin;
+
+    const auto embed_tables = detail::gguf_engram_tables(set);
+
+    State& s = *state_;
+    s.max_row_bytes = 0;
+    try {
+        std::unordered_map<std::string, int> path_fds;
+        s.fds.reserve(embed_tables.size());
+        s.tables.reserve(embed_tables.size());
+        for (const auto& t : embed_tables) {
+            const std::string key = t.path.string();
+            auto [it, inserted] = path_fds.emplace(key, -1);
+            if (inserted) {
+                const int fd = open_random_fd(t.path);
+                s.fds.push_back(fd);
+                it->second = fd;
+            }
+            s.max_row_bytes = std::max(s.max_row_bytes, static_cast<std::size_t>(t.row_bytes));
+            s.tables.push_back(
+                LayerTable{
+                    .layer = t.layer,
+                    .fd = it->second,
+                    .path = t.path,
+                    .type = t.type,
+                    .row_bytes = t.row_bytes,
+                    .data_offset = t.offset,
+                    .rows = t.rows,
+                });
+        }
+        s.start_pools(config, pin_ptr);
+    } catch (...) {
+        s.stop_all();
+        throw;
+    }
+}
+
+RowReader::~RowReader() { state_->stop_all(); }
+
+std::size_t RowReader::issue(int slot, int layer, std::span<const std::uint32_t> ids, Path path, Sink sink) {
+    if (slot < 0 || slot >= kSlots) {
+        throw std::out_of_range("RowReader::issue: slot " + std::to_string(slot));
+    }
+    Job& job = state_->jobs[slot];
+    {
+        const std::lock_guard lock(job.m);
+        if (job.issued) {
+            throw std::logic_error("RowReader::issue: slot " + std::to_string(slot) + " is still in flight");
+        }
+    }
+    const LayerTable& table = state_->find_table(layer);
+    const std::size_t per_id = std::holds_alternative<std::span<std::byte>>(sink)
+                                   ? static_cast<std::size_t>(table.row_bytes)
+                                   : static_cast<std::size_t>(kRowValues);
+    const std::size_t sink_size = std::visit([](auto s) { return s.size(); }, sink);
+    if (sink_size != ids.size() * per_id) {
+        throw std::invalid_argument("RowReader::issue: the sink does not hold one row per id");
+    }
+    const std::uint64_t rows = table.rows;
+
+    job.pairs.resize(ids.size());
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        job.pairs[i] = std::uint64_t{ids[i]} << 32 | i;
+    }
+    std::sort(job.pairs.begin(), job.pairs.end());
+    if (!job.pairs.empty() && (job.pairs.back() >> 32) >= rows) {
+        throw std::out_of_range(
+            "RowReader::issue: row " + std::to_string(job.pairs.back() >> 32) + " of layer " + std::to_string(layer) +
+            ", which has " + std::to_string(rows));
+    }
+    std::size_t distinct = 0;
+    for (std::size_t i = 0; i < job.pairs.size(); ++i) {
+        distinct += i == 0 || (job.pairs[i] >> 32) != (job.pairs[i - 1] >> 32);
+    }
+
+    Pool& pool = state_->pools[path == Path::Decode ? 0 : 1];
+    const std::size_t parts = std::min(pool.size(), distinct);
+    {
+        const std::lock_guard lock(job.m);
+        job.table = &table;
+        job.sink = sink;
+        job.distinct = distinct;
+        job.error.clear();
+        job.issued = true;
+        job.done = parts == 0;
+        job.issued_ns = job.finished_ns = now_ns();
+        job.pending.store(static_cast<int>(parts), std::memory_order_relaxed);
+    }
+    if (parts == 0) {
+        return distinct;
+    }
+    {
+        const std::lock_guard lock(pool.m);
+        std::size_t begin = 0, seen = 0;
+        for (std::size_t k = 0; k < parts; ++k) {
+            const std::size_t target = (k + 1) * distinct / parts;
+            std::size_t end = begin;
+            while (end < job.pairs.size() && (seen < target || (job.pairs[end] >> 32) == (job.pairs[end - 1] >> 32))) {
+                seen += end == 0 || (job.pairs[end] >> 32) != (job.pairs[end - 1] >> 32);
+                ++end;
+            }
+            pool.push(Task{&job, begin, end});
+            begin = end;
+        }
+        job.issued_ns = now_ns();
+    }
+    pool.cv.notify_all();
+    return distinct;
+}
+
+std::size_t RowReader::wait(int slot) {
+    if (slot < 0 || slot >= kSlots) {
+        throw std::out_of_range("RowReader::wait: slot " + std::to_string(slot));
+    }
+    Job& job = state_->jobs[slot];
+    std::unique_lock lock(job.m);
+    if (!job.issued) {
+        throw std::logic_error("RowReader::wait: slot " + std::to_string(slot) + " was not issued");
+    }
+    job.cv.wait(lock, [&] { return job.done; });
+    job.issued = false;
+    if (!job.error.empty()) {
+        throw std::runtime_error(job.error);
+    }
+    return job.distinct;
+}
+
+std::int64_t RowReader::finished_ns(int slot) const {
+    Job& job = state_->jobs.at(static_cast<std::size_t>(slot));
+    const std::lock_guard lock(job.m);
+    return job.finished_ns;
+}
+
+std::int64_t RowReader::issued_ns(int slot) const { return state_->jobs.at(static_cast<std::size_t>(slot)).issued_ns; }
+
+void RowReader::reserve(std::size_t ids) {
+    for (Job& job : state_->jobs) {
+        const std::lock_guard lock(job.m);
+        if (job.issued) {
+            throw std::logic_error("RowReader::reserve: a job is in flight");
+        }
+        job.pairs.reserve(ids);
+    }
+}
+
+std::size_t RowReader::read(int layer, std::span<const std::uint32_t> ids, Path path, std::span<std::byte> out) {
+    issue(0, layer, ids, path, out);
+    return wait(0);
+}
+
+std::vector<cpu_set_t> RowReader::masks() const {
+    std::vector<cpu_set_t> all;
+    for (const Pool& pool : state_->pools) {
+        all.insert(all.end(), pool.masks.begin(), pool.masks.end());
+    }
+    return all;
+}
+
+}  // namespace amiom::engram

@@ -70,28 +70,36 @@ add_custom_target(amiom_build_info ALL
     VERBATIM
 )
 
+add_library(amiom_types STATIC
+    include/amiom/dtype.hpp
+    include/amiom/shape.hpp
+    src/shim/dtype.cpp
+    src/shim/shape.cpp
+)
+
+target_include_directories(amiom_types
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/include
+)
+
 add_library(libamiom STATIC
     include/amiom/amiom.hpp
     include/amiom/buffer.hpp
     include/amiom/device.hpp
-    include/amiom/dtype.hpp
     include/amiom/error.hpp
     include/amiom/event.hpp
     include/amiom/graph.hpp
     include/amiom/layout.hpp
     include/amiom/ops/add.hpp
     include/amiom/ops/matmul.hpp
-    include/amiom/shape.hpp
     include/amiom/stream.hpp
     include/amiom/tensor.hpp
     src/amiom.cpp
     src/shim/buffer.cpp
     src/shim/device.cpp
-    src/shim/dtype.cpp
     src/shim/error.cpp
     src/shim/event.cpp
     src/shim/graph.cpp
-    src/shim/shape.cpp
     src/shim/stream.cpp
     src/shim/tensor.cpp
     "${_amiom_build_info_cpp}"
@@ -112,15 +120,21 @@ target_include_directories(libamiom
 
 target_link_libraries(libamiom
     PUBLIC
+        amiom_types
         hip::host
         roc::hipblaslt
         roc::rocblas
         nlohmann_json::nlohmann_json
 )
 
+add_subdirectory(src/loader)
+add_subdirectory(src/tokenizer)
 add_subdirectory(src/placement)
+add_subdirectory(src/reader)
 add_subdirectory(src/prompt_cache)
 add_subdirectory(src/dense)
+add_subdirectory(src/engram)
+add_subdirectory(src/models/deepseek)
 add_subdirectory(src/ops)
 add_subdirectory(src/protocol)
 add_subdirectory(src/grammar)
