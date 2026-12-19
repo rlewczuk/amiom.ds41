@@ -19,6 +19,7 @@
 #include "amiom/ops/matmul.hpp"
 #include "amiom/ops/mhc.hpp"
 #include "amiom/ops/rounding.hpp"
+#include "amiom/ops/silu_glu.hpp"
 #include "amiom/shape.hpp"
 #include "amiom/stream.hpp"
 #include "amiom/tensor.hpp"
@@ -555,6 +556,68 @@ void add_rounding_benches(Table& out) {
         });
 }
 
+void add_silu_glu_benches(Table& out) {
+    constexpr std::size_t kInterDim = 2304u;
+    struct RowsSpec {
+        std::size_t rows;
+        const char* tag;
+        int reps;
+    };
+    constexpr RowsSpec kRows[] = {
+        {1u, "1x2304", 200},
+        {512u, "512x2304", 50},
+    };
+    constexpr DTypeSpec kSiluDTypes[] = {
+        {amiom::DataType::BF16, "bf16"},
+        {amiom::DataType::F32, "f32"},
+    };
+
+    for (const bool is_concat : {false, true}) {
+        const char* mode_tag = is_concat ? "concat" : "sep";
+        for (const DTypeSpec& dt : kSiluDTypes) {
+            const std::size_t elem_bytes = amiom::dtype_info(dt.dtype).block_bytes;
+            for (const RowsSpec& rs : kRows) {
+                const double bytes = static_cast<double>(rs.rows * kInterDim * 3u * elem_bytes);
+                out.push_back(
+                    Bench{
+                        .name = std::string("silu_glu/") + mode_tag + "-" + dt.tag + "-" + rs.tag,
+                        .reps = rs.reps,
+                        .bytes = bytes,
+                        .flops = 0.0,
+                        .make =
+                            [is_concat, dtype = dt.dtype, rows = rs.rows](amiom::Device& dev) {
+                                amiom::Tensor y = amiom::zeros(amiom::Shape{rows, kInterDim}, dtype, dev);
+                                if (!is_concat) {
+                                    amiom::Tensor g = amiom::zeros(amiom::Shape{rows, kInterDim}, dtype, dev);
+                                    amiom::Tensor u = amiom::zeros(amiom::Shape{rows, kInterDim}, dtype, dev);
+                                    return Case{
+                                        .run =
+                                            [g, u, y, &dev]() mutable {
+                                                amiom::ops::silu_glu(
+                                                    g,
+                                                    u,
+                                                    y,
+                                                    amiom::ops::kDefaultSwiGluLimit,
+                                                    nullptr,
+                                                    &dev.compute_stream());
+                                            },
+                                    };
+                                }
+                                amiom::Tensor gu = amiom::zeros(amiom::Shape{rows, 2u * kInterDim}, dtype, dev);
+                                return Case{
+                                    .run =
+                                        [gu, y, &dev]() mutable {
+                                            amiom::ops::silu_glu_concat(
+                                                gu, y, amiom::ops::kDefaultSwiGluLimit, nullptr, &dev.compute_stream());
+                                        },
+                                };
+                            },
+                    });
+            }
+        }
+    }
+}
+
 Table build_benches() {
     Table table;
     add_add_benches(table);
@@ -562,6 +625,7 @@ Table build_benches() {
     add_linear_benches(table);
     add_mhc_benches(table);
     add_rounding_benches(table);
+    add_silu_glu_benches(table);
     return table;
 }
 
