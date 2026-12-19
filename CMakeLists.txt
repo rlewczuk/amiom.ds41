@@ -55,6 +55,8 @@ find_package(hipblaslt CONFIG REQUIRED)
 find_package(rocblas CONFIG REQUIRED)
 find_package(nlohmann_json 3.11 CONFIG REQUIRED)
 find_package(Threads REQUIRED)
+find_package(OpenSSL 3.0 REQUIRED)
+find_package(ZLIB REQUIRED)
 
 set(_amiom_build_info_cpp "${CMAKE_BINARY_DIR}/generated/build_info.cpp")
 set_source_files_properties("${_amiom_build_info_cpp}" PROPERTIES GENERATED TRUE)
@@ -151,6 +153,7 @@ add_subdirectory(src/protocol)
 add_subdirectory(src/grammar)
 add_subdirectory(src/chat)
 add_subdirectory(src/engine)
+add_subdirectory(src/server)
 
 add_executable(amiom app/main.cpp)
 
@@ -164,6 +167,9 @@ target_link_libraries(amiom
         amiom_engine
         Threads::Threads
 )
+
+add_executable(amiom-server app/server_main.cpp)
+target_link_libraries(amiom-server PRIVATE amiom_server)
 
 include(CTest)
 if(BUILD_TESTING)
