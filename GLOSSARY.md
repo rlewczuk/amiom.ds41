@@ -19,7 +19,7 @@ Running multiple `amiom::Device` instances inside one process (one per GPU ordin
 _Avoid_: tensor-parallel (alone), multi-process MPI, RCCL mesh
 
 **GPU Lock Slot**:
-One of the four per-host lock files (`gpu0.lock`..`gpu3.lock` under `$TTIOM_LOCK_DIR`) managed by `scripts/device-run --gpus N` / `--all-gpus` in ascending order (`gpu0` → `gpu1` → `gpu2` → `gpu3` → `ram`) to isolate concurrent GPU jobs via `ROCR_VISIBLE_DEVICES` and `HIP_VISIBLE_DEVICES`.
+One of the four per-host lock files (`gpu0.lock`..`gpu3.lock` under `$TTIOM_LOCK_DIR`) managed by `scripts/device-run --gpus N` / `--all-gpus` in ascending order (`gpu0` → `gpu1` → `gpu2` → `gpu3` → `ram`) to isolate concurrent GPU jobs via `ROCR_VISIBLE_DEVICES` (unsetting `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES` to avoid double-filtering).
 _Avoid_: device lock (singular; Tenstorrent hosts have one card)
 
 ### Runtime & Synchronization

@@ -37,7 +37,7 @@ new_lock_dir() {
 run_dr() {
     local ldir=$1; shift
     env -u AMIOM_GPUS_HELD -u AMIOM_LOCKS_HELD -u TTIOM_LOCKS_HELD \
-        -u ROCR_VISIBLE_DEVICES -u HIP_VISIBLE_DEVICES -u TTIOM_TMP_DIR \
+        -u ROCR_VISIBLE_DEVICES -u HIP_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES -u TTIOM_TMP_DIR \
         TTIOM_LOCK_DIR="$ldir" AMIOM_DEVICE_RUN_SECOND_MS=200 TTIOM_KILL_GRACE=2 \
         "$DEVICE_RUN" "$@"
 }
@@ -81,14 +81,14 @@ test_two_parallel_single_gpu() {
 
     # Both jobs signal ready and wait for a shared barrier, proving true overlap.
     run_dr "$ldir" --gpus 1 -- bash -c '
-        printf "%s|%s|%s|%s|%s\n" "$ROCR_VISIBLE_DEVICES" "$HIP_VISIBLE_DEVICES" "$AMIOM_GPUS_HELD" "$AMIOM_LOCKS_HELD" "$TTIOM_LOCKS_HELD" > "'"$out1"'"
+        printf "%s|%s|%s|%s|%s\n" "$ROCR_VISIBLE_DEVICES" "${HIP_VISIBLE_DEVICES-__UNSET__}" "$AMIOM_GPUS_HELD" "$AMIOM_LOCKS_HELD" "$TTIOM_LOCKS_HELD" > "'"$out1"'"
         touch "'"$ready1"'"
         for _ in $(seq 1 100); do [ -f "'"$go"'" ] && break; sleep 0.05; done
     ' 2>/dev/null &
     local pid1=$!
 
     run_dr "$ldir" --gpus 1 -- bash -c '
-        printf "%s|%s|%s|%s|%s\n" "$ROCR_VISIBLE_DEVICES" "$HIP_VISIBLE_DEVICES" "$AMIOM_GPUS_HELD" "$AMIOM_LOCKS_HELD" "$TTIOM_LOCKS_HELD" > "'"$out2"'"
+        printf "%s|%s|%s|%s|%s\n" "$ROCR_VISIBLE_DEVICES" "${HIP_VISIBLE_DEVICES-__UNSET__}" "$AMIOM_GPUS_HELD" "$AMIOM_LOCKS_HELD" "$TTIOM_LOCKS_HELD" > "'"$out2"'"
         touch "'"$ready2"'"
         for _ in $(seq 1 100); do [ -f "'"$go"'" ] && break; sleep 0.05; done
     ' 2>/dev/null &
@@ -110,8 +110,10 @@ test_two_parallel_single_gpu() {
     local r1 h1 g1 l1 t1 r2 h2 g2 l2 t2
     IFS='|' read -r r1 h1 g1 l1 t1 < "$out1"
     IFS='|' read -r r2 h2 g2 l2 t2 < "$out2"
-    assert_eq "job1 ROCR==HIP" "$r1" "$h1"
-    assert_eq "job2 ROCR==HIP" "$r2" "$h2"
+    assert_eq "job1 HIP_VISIBLE_DEVICES unset" "$h1" "__UNSET__"
+    assert_eq "job2 HIP_VISIBLE_DEVICES unset" "$h2" "__UNSET__"
+    assert_eq "job1 ROCR matches lock slot" "gpu$r1" "$l1"
+    assert_eq "job2 ROCR matches lock slot" "gpu$r2" "$l2"
     assert_eq "job1 AMIOM_GPUS_HELD=1" "$g1" "1"
     assert_eq "job1 AMIOM_LOCKS_HELD==TTIOM_LOCKS_HELD" "$l1" "$t1"
     if [ -n "$r1" ] && [ -n "$r2" ] && [ "$r1" != "$r2" ]; then
@@ -186,7 +188,7 @@ test_all_gpus_exclusive() {
     sleep 0.05
     local all_env="$TMP_ROOT/all_gpus.env"
     run_dr "$ldir" --all-gpus --wait 30 -- bash -c '
-        printf "%s|%s|%s|%s\n" "$ROCR_VISIBLE_DEVICES" "$HIP_VISIBLE_DEVICES" "$AMIOM_GPUS_HELD" "$AMIOM_LOCKS_HELD" > "'"$all_env"'"
+        printf "%s|%s|%s|%s\n" "$ROCR_VISIBLE_DEVICES" "${HIP_VISIBLE_DEVICES-__UNSET__}" "$AMIOM_GPUS_HELD" "$AMIOM_LOCKS_HELD" > "'"$all_env"'"
         echo "START all $ROCR_VISIBLE_DEVICES" >> "'"$log"'"
         sleep 0.25
         echo "END all $ROCR_VISIBLE_DEVICES" >> "'"$log"'"
@@ -210,7 +212,7 @@ test_all_gpus_exclusive() {
     local r h g l
     IFS='|' read -r r h g l < "$all_env"
     assert_eq "--all-gpus ROCR_VISIBLE_DEVICES" "$r" "0,1,2,3"
-    assert_eq "--all-gpus HIP_VISIBLE_DEVICES" "$h" "0,1,2,3"
+    assert_eq "--all-gpus HIP_VISIBLE_DEVICES unset" "$h" "__UNSET__"
     assert_eq "--all-gpus AMIOM_GPUS_HELD" "$g" "4"
     assert_eq "--all-gpus AMIOM_LOCKS_HELD" "$l" "gpu0,gpu1,gpu2,gpu3"
 
@@ -305,12 +307,19 @@ test_reentrancy_and_lock_order() {
 
     # Nested --gpus 1 inside --gpus 2 inherits locks and preserves env.
     out=$(run_dr "$ldir" --gpus 2 --ram -- bash -c '
-        outer="$ROCR_VISIBLE_DEVICES|$HIP_VISIBLE_DEVICES|$AMIOM_GPUS_HELD|$AMIOM_LOCKS_HELD"
-        inner=$("'"$DEVICE_RUN"'" --gpus 1 --ram -- bash -c '\''printf "%s|%s|%s|%s" "$ROCR_VISIBLE_DEVICES" "$HIP_VISIBLE_DEVICES" "$AMIOM_GPUS_HELD" "$AMIOM_LOCKS_HELD"'\'')
+        outer="$ROCR_VISIBLE_DEVICES|${HIP_VISIBLE_DEVICES-__UNSET__}|$AMIOM_GPUS_HELD|$AMIOM_LOCKS_HELD"
+        inner=$("'"$DEVICE_RUN"'" --gpus 1 --ram -- bash -c '\''printf "%s|%s|%s|%s" "$ROCR_VISIBLE_DEVICES" "${HIP_VISIBLE_DEVICES-__UNSET__}" "$AMIOM_GPUS_HELD" "$AMIOM_LOCKS_HELD"'\'')
         printf "%s==%s\n" "$outer" "$inner"
     ' 2>/dev/null)
     local left=${out%%==*} right=${out#*==}
     assert_eq "nested device-run inherits GPU+RAM locks and preserves env" "$right" "$left"
+    assert_eq "nested device-run keeps HIP_VISIBLE_DEVICES unset" "$left" "0,1|__UNSET__|2|gpu0,gpu1,ram"
+
+    # Re-entrant call preserves explicit caller HIP_VISIBLE_DEVICES sub-scoping.
+    out=$(run_dr "$ldir" --gpus 2 -- bash -c '
+        HIP_VISIBLE_DEVICES=1 "'"$DEVICE_RUN"'" --gpus 1 -- bash -c '\''printf "%s|%s" "$ROCR_VISIBLE_DEVICES" "${HIP_VISIBLE_DEVICES-__UNSET__}"'\''
+    ' 2>/dev/null)
+    assert_eq "re-entrant device-run preserves caller HIP_VISIBLE_DEVICES" "$out" "0,1|1"
 
     # Requesting --gpus 1 while holding ram (without GPU) must exit 64.
     run_dr "$ldir" --ram -- "$DEVICE_RUN" --gpus 1 -- true >/dev/null 2>&1; st=$?
@@ -319,6 +328,37 @@ test_reentrancy_and_lock_order() {
     # Requesting --gpus 2 while holding 1 GPU must exit 64.
     run_dr "$ldir" --gpus 1 -- "$DEVICE_RUN" --gpus 2 -- true >/dev/null 2>&1; st=$?
     assert_eq "widening from 1 GPU to 2 GPUs exits 64" "$st" "64"
+}
+
+# --- 6b. Non-zero GPU slots export ROCR_VISIBLE_DEVICES and unset HIP/CUDA_VISIBLE_DEVICES ---
+test_nonzero_slots_and_env_scrubbing() {
+    local ldir out
+    ldir=$(new_lock_dir)
+
+    # Hold gpu0.lock -> --gpus 1 acquires slot 1, --gpus 2 acquires slots 1,2.
+    out=$(
+        exec 20>"$ldir/gpu0.lock"
+        flock -n 20
+        g1=$(run_dr "$ldir" --gpus 1 -- bash -c \
+            'printf "%s|%s|%s|%s" "$ROCR_VISIBLE_DEVICES" "${HIP_VISIBLE_DEVICES-__UNSET__}" "${CUDA_VISIBLE_DEVICES-__UNSET__}" "$AMIOM_LOCKS_HELD"' 2>/dev/null)
+        g2=$(run_dr "$ldir" --gpus 2 -- bash -c \
+            'printf "%s|%s|%s|%s" "$ROCR_VISIBLE_DEVICES" "${HIP_VISIBLE_DEVICES-__UNSET__}" "${CUDA_VISIBLE_DEVICES-__UNSET__}" "$AMIOM_LOCKS_HELD"' 2>/dev/null)
+        printf '%s==%s\n' "$g1" "$g2"
+    )
+    assert_eq "gpu0 held: --gpus 1 gets ROCR=1 with HIP/CUDA unset" "${out%%==*}" "1|__UNSET__|__UNSET__|gpu1"
+    assert_eq "gpu0 held: --gpus 2 gets ROCR=1,2 with HIP/CUDA unset" "${out#*==}" "1,2|__UNSET__|__UNSET__|gpu1,gpu2"
+
+    # Hold gpu0.lock and gpu2.lock -> --gpus 2 acquires slots 1,3; pre-set caller HIP/CUDA vars cleared.
+    out=$(
+        exec 20>"$ldir/gpu0.lock" 22>"$ldir/gpu2.lock"
+        flock -n 20 && flock -n 22
+        env -u AMIOM_GPUS_HELD -u AMIOM_LOCKS_HELD -u TTIOM_LOCKS_HELD -u TTIOM_TMP_DIR \
+            TTIOM_LOCK_DIR="$ldir" AMIOM_DEVICE_RUN_SECOND_MS=200 TTIOM_KILL_GRACE=2 \
+            ROCR_VISIBLE_DEVICES=0 HIP_VISIBLE_DEVICES=0,2 CUDA_VISIBLE_DEVICES=2,3 \
+            "$DEVICE_RUN" --gpus 2 -- bash -c \
+            'printf "%s|%s|%s|%s" "$ROCR_VISIBLE_DEVICES" "${HIP_VISIBLE_DEVICES-__UNSET__}" "${CUDA_VISIBLE_DEVICES-__UNSET__}" "$AMIOM_LOCKS_HELD"' 2>/dev/null
+    )
+    assert_eq "gpu0+gpu2 held: --gpus 2 gets ROCR=1,3 and scrubs caller HIP/CUDA vars" "$out" "1,3|__UNSET__|__UNSET__|gpu1,gpu3"
 }
 
 # --- 7. Timeout (124 SIGTERM, 137 SIGKILL), real-second timeout, and no leaked lock FDs ---
@@ -386,6 +426,7 @@ test_five_jobs_cap_and_busy_75
 test_all_gpus_exclusive
 test_gpus_2_disjoint_and_all_gpus
 test_reentrancy_and_lock_order
+test_nonzero_slots_and_env_scrubbing
 test_timeouts_and_fd_cleanup
 test_signals
 

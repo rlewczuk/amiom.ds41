@@ -52,7 +52,7 @@ scripts/device-run [--gpus N | --all-gpus] [--ram] [--timeout S] [--wait S] -- C
 ```
 
 - **4-GPU pool & lock order:** Acquires `N` free slots (`1..4`) from `$TTIOM_LOCK_DIR/gpu0.lock`..`gpu3.lock` and optionally `ram.lock` strictly in ascending order: `gpu0` → `gpu1` → `gpu2` → `gpu3` → `ram`. `--gpus 1..3` never holds partial locks across waits; `--all-gpus` acquires `gpu0..gpu3` in ascending order without starvation or deadlock.
-- **Environment exported to the job:** `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, `AMIOM_GPUS_HELD` (`0..4`), `AMIOM_LOCKS_HELD`, and `TTIOM_LOCKS_HELD`.
+- **Environment exported to the job:** `ROCR_VISIBLE_DEVICES` (with `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES` unset on GPU acquisition so HIP does not double-filter non-zero GPU indices), `AMIOM_GPUS_HELD` (`0..4`), `AMIOM_LOCKS_HELD`, and `TTIOM_LOCKS_HELD`.
 - **Re-entrancy:** Nested `device-run` calls inherit already-held locks when sufficient. Widening a GPU allocation (e.g., requesting 2 GPUs while holding 1) or taking GPU locks while holding `ram.lock` fails immediately with exit `64`.
 - **Timeouts & exit codes:** Default `--timeout` is `3600` s (`SIGTERM` to the job's process group, then `SIGKILL` after `$TTIOM_KILL_GRACE`, default `30` s); default `--wait` is `$TTIOM_DEVICE_WAIT`, else `600` s. Exit codes: job status, `124` timeout, `137` `SIGKILL` needed, `128+N` signal to `device-run`, `64` usage/env/lock-order error, `75` locks busy for `--wait` s (touch Claim and retry), `127` command not found.
 

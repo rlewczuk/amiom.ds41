@@ -7,8 +7,9 @@
 #
 # usage: scripts/device-run [--gpus N | --all-gpus] [--ram] [--timeout S] [--wait S] -- CMD [ARGS...]
 #
-#   --gpus N     acquire N GPUs (1..4) from $TTIOM_LOCK_DIR/gpu0.lock..gpu3.lock
-#                and export ROCR_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES
+#   --gpus N     acquire N GPUs (1..4) from $TTIOM_LOCK_DIR/gpu0.lock..gpu3.lock,
+#                export ROCR_VISIBLE_DEVICES, and unset HIP_VISIBLE_DEVICES /
+#                CUDA_VISIBLE_DEVICES (ROCR re-indexes them to HIP ordinals 0..N-1)
 #   --all-gpus   acquire all 4 GPUs (gpu0..gpu3, equivalent to --gpus 4) in
 #                ascending order without starvation or deadlock
 #   --ram        take $TTIOM_LOCK_DIR/ram.lock (always after GPU locks)
@@ -21,7 +22,8 @@
 #
 # Machine values (TTIOM_LOCK_DIR, TTIOM_KILL_GRACE, TTIOM_DEVICE_WAIT, TTIOM_TMP_DIR, ...)
 # come from $TTIOM_ENV, or else this checkout's .cswd/machine.env; the environment wins.
-# The job sees ROCR_VISIBLE_DEVICES, HIP_VISIBLE_DEVICES, AMIOM_GPUS_HELD (0..4), and
+# The job sees ROCR_VISIBLE_DEVICES (with HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES
+# unset on GPU acquisition to avoid double-filtering), AMIOM_GPUS_HELD (0..4), and
 # AMIOM_LOCKS_HELD / TTIOM_LOCKS_HELD (e.g. gpu0,gpu2,ram). Locks already held by an
 # outer device-run are inherited when sufficient; widening a GPU allocation or taking
 # GPU locks while holding ram.lock fails with exit 64. When TTIOM_TMP_DIR is set, the
@@ -283,7 +285,9 @@ if [ "$gpus" -gt 0 ]; then
         done
         say "acquired gpu($vis) after $((SECONDS - t0)) s"
         export ROCR_VISIBLE_DEVICES=$vis
-        export HIP_VISIBLE_DEVICES=$vis
+        # Unset HIP/CUDA visibility aliases so HIP does not double-filter ROCR_VISIBLE_DEVICES
+        # (which already re-indexes selected GPUs to HIP ordinals 0..N-1).
+        unset HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES
         export AMIOM_GPUS_HELD=$gpus
         held_gpus=$gpus
     fi

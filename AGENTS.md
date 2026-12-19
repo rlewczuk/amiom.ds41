@@ -5,7 +5,7 @@
 ## Never
 
 - Never run `claude` or any other agent CLI from the shell. Use your harness's sub-agents.
-- Never open an AMD GPU on `gpu3`/`gpu4` except through `scripts/device-run --gpus N` (or `--all-gpus`): it manages the 4-GPU lock pool (`gpu0`..`gpu3`), `ROCR_VISIBLE_DEVICES`/`HIP_VISIBLE_DEVICES`, and timeouts.
+- Never open an AMD GPU on `gpu3`/`gpu4` except through `scripts/device-run --gpus N` (or `--all-gpus`): it manages the 4-GPU lock pool (`gpu0`..`gpu3`), GPU visibility (exporting `ROCR_VISIBLE_DEVICES` and unsetting `HIP_VISIBLE_DEVICES`/`CUDA_VISIBLE_DEVICES` to avoid double-filtering), and timeouts.
 
 ## Layout
 
