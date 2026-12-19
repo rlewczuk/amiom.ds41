@@ -16,6 +16,7 @@
 #include "amiom/graph.hpp"
 #include "amiom/ops/add.hpp"
 #include "amiom/ops/matmul.hpp"
+#include "amiom/ops/mhc.hpp"
 #include "amiom/shape.hpp"
 #include "amiom/stream.hpp"
 #include "amiom/tensor.hpp"
@@ -124,10 +125,164 @@ void add_matmul_benches(Table& out) {
     }
 }
 
+void add_mhc_benches(Table& out) {
+    constexpr std::size_t kDim = 5120u;
+    constexpr std::size_t kFlatK = amiom::ops::kHcMult * kDim;
+    constexpr std::size_t kMixDim = amiom::ops::kHcMixDim;
+    constexpr std::size_t kMult = amiom::ops::kHcMult;
+
+    struct RowsSpec {
+        std::size_t rows;
+        const char* tag;
+        int reps;
+    };
+
+    // hc_mixes: decode (R=1, NT fn loads) and prefill (R=128, LDS staged).
+    constexpr RowsSpec kMixesCases[] = {
+        {1u, "r1-d5120", 50},
+        {128u, "r128-d5120", 20},
+    };
+    for (const RowsSpec& c : kMixesCases) {
+        const double bytes = 4.0 * static_cast<double>(c.rows * kFlatK + kMixDim * kFlatK + c.rows * kMixDim);
+        out.push_back(
+            Bench{
+                .name = std::string("mhc/mixes-") + c.tag,
+                .reps = c.reps,
+                .bytes = bytes,
+                .flops = 0.0,
+                .make =
+                    [rows = c.rows](amiom::Device& dev) {
+                        amiom::Tensor streams =
+                            amiom::zeros(amiom::Shape{rows, kMult, kDim}, amiom::DataType::F32, dev);
+                        amiom::Tensor fn = amiom::zeros(amiom::Shape{kMixDim, kFlatK}, amiom::DataType::F32, dev);
+                        amiom::Tensor mixes = amiom::zeros(amiom::Shape{rows, kMixDim}, amiom::DataType::F32, dev);
+                        return Case{
+                            .run =
+                                [streams, fn, mixes, &dev]() mutable {
+                                    amiom::ops::hc_mixes(
+                                        streams, fn, mixes, amiom::ops::kHcDefaultNormEps, &dev.compute_stream());
+                                },
+                        };
+                    },
+            });
+    }
+
+    // hc_split_sinkhorn: decode (R=1) and prefill (R=1024).
+    constexpr RowsSpec kSinkhornCases[] = {
+        {1u, "r1", 100},
+        {1024u, "r1024", 50},
+    };
+    for (const RowsSpec& c : kSinkhornCases) {
+        const double bytes =
+            4.0 * static_cast<double>(c.rows * (kMixDim + kMult + kMult + kMult * kMult) + 3u + kMixDim);
+        out.push_back(
+            Bench{
+                .name = std::string("mhc/sinkhorn-") + c.tag,
+                .reps = c.reps,
+                .bytes = bytes,
+                .flops = 0.0,
+                .make =
+                    [rows = c.rows](amiom::Device& dev) {
+                        amiom::Tensor mixes = amiom::zeros(amiom::Shape{rows, kMixDim}, amiom::DataType::F32, dev);
+                        amiom::Tensor scale = amiom::zeros(amiom::Shape{3u}, amiom::DataType::F32, dev);
+                        amiom::Tensor base = amiom::zeros(amiom::Shape{kMixDim}, amiom::DataType::F32, dev);
+                        amiom::Tensor pre = amiom::zeros(amiom::Shape{rows, kMult}, amiom::DataType::F32, dev);
+                        amiom::Tensor post = amiom::zeros(amiom::Shape{rows, kMult}, amiom::DataType::F32, dev);
+                        amiom::Tensor comb = amiom::zeros(amiom::Shape{rows, kMult, kMult}, amiom::DataType::F32, dev);
+                        return Case{
+                            .run =
+                                [mixes, scale, base, pre, post, comb, &dev]() mutable {
+                                    amiom::ops::hc_split_sinkhorn(
+                                        mixes,
+                                        scale,
+                                        base,
+                                        pre,
+                                        post,
+                                        comb,
+                                        amiom::ops::kHcDefaultSinkhornIters,
+                                        amiom::ops::kHcDefaultSinkhornEps,
+                                        &dev.compute_stream());
+                                },
+                        };
+                    },
+            });
+    }
+
+    // hc_pre: decode (R=1) and prefill (R=512).
+    constexpr RowsSpec kPreCases[] = {
+        {1u, "r1-d5120", 100},
+        {512u, "r512-d5120", 20},
+    };
+    for (const RowsSpec& c : kPreCases) {
+        const double bytes = 4.0 * static_cast<double>(c.rows) * static_cast<double>(5u * kDim + kMult);
+        out.push_back(
+            Bench{
+                .name = std::string("mhc/pre-") + c.tag,
+                .reps = c.reps,
+                .bytes = bytes,
+                .flops = 0.0,
+                .make =
+                    [rows = c.rows](amiom::Device& dev) {
+                        amiom::Tensor streams =
+                            amiom::zeros(amiom::Shape{rows, kMult, kDim}, amiom::DataType::F32, dev);
+                        amiom::Tensor pre = amiom::zeros(amiom::Shape{rows, kMult}, amiom::DataType::F32, dev);
+                        amiom::Tensor y = amiom::zeros(amiom::Shape{rows, kDim}, amiom::DataType::F32, dev);
+                        return Case{
+                            .run =
+                                [streams, pre, y, &dev]() mutable {
+                                    amiom::ops::hc_pre(streams, pre, y, &dev.compute_stream());
+                                },
+                        };
+                    },
+            });
+    }
+
+    // hc_post: BF16 decode/prefill and F32 prefill.
+    struct PostSpec {
+        amiom::DataType x_dtype;
+        std::size_t rows;
+        const char* tag;
+        int reps;
+    };
+    constexpr PostSpec kPostCases[] = {
+        {amiom::DataType::BF16, 1u, "bf16-r1-d5120", 100},
+        {amiom::DataType::BF16, 512u, "bf16-r512-d5120", 20},
+        {amiom::DataType::F32, 512u, "f32-r512-d5120", 20},
+    };
+    for (const PostSpec& c : kPostCases) {
+        const std::size_t x_elem_bytes = amiom::dtype_info(c.x_dtype).block_bytes;
+        const double bytes = static_cast<double>(c.rows) *
+                             static_cast<double>(kDim * x_elem_bytes + 4u * (8u * kDim + kMult + kMult * kMult));
+        out.push_back(
+            Bench{
+                .name = std::string("mhc/post-") + c.tag,
+                .reps = c.reps,
+                .bytes = bytes,
+                .flops = 0.0,
+                .make =
+                    [x_dtype = c.x_dtype, rows = c.rows](amiom::Device& dev) {
+                        amiom::Tensor x = amiom::zeros(amiom::Shape{rows, kDim}, x_dtype, dev);
+                        amiom::Tensor residual =
+                            amiom::zeros(amiom::Shape{rows, kMult, kDim}, amiom::DataType::F32, dev);
+                        amiom::Tensor post = amiom::zeros(amiom::Shape{rows, kMult}, amiom::DataType::F32, dev);
+                        amiom::Tensor comb = amiom::zeros(amiom::Shape{rows, kMult, kMult}, amiom::DataType::F32, dev);
+                        amiom::Tensor y = amiom::zeros(amiom::Shape{rows, kMult, kDim}, amiom::DataType::F32, dev);
+                        return Case{
+                            .run =
+                                [x, residual, post, comb, y, &dev]() mutable {
+                                    amiom::ops::hc_post(x, residual, post, comb, y, &dev.compute_stream());
+                                },
+                        };
+                    },
+            });
+    }
+}
+
 Table build_benches() {
     Table table;
     add_add_benches(table);
     add_matmul_benches(table);
+    add_mhc_benches(table);
     return table;
 }
 

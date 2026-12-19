@@ -2,3 +2,4 @@
 
 add_subdirectory(add)
 add_subdirectory(matmul)
+add_subdirectory(mhc)

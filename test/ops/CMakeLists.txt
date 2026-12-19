@@ -13,3 +13,11 @@ target_link_libraries(test_op_matmul PRIVATE libamiom amiom_test_main)
 
 amiom_add_test(NAME host_op_matmul COMMAND test_op_matmul --test-suite=host LABEL host)
 amiom_add_test(NAME device_op_matmul COMMAND test_op_matmul --test-suite=device LABEL device GPUS 1)
+
+add_executable(test_op_mhc test_mhc.cpp)
+target_include_directories(test_op_mhc PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test_op_mhc PRIVATE libamiom amiom_test_main)
+
+amiom_add_test(NAME host_op_mhc COMMAND test_op_mhc --test-suite=host LABEL host)
+amiom_add_test(NAME device_op_mhc COMMAND test_op_mhc --test-suite=device LABEL device GPUS 1)
+amiom_add_test(NAME device_op_mhc_golden COMMAND test_op_mhc --test-suite=device_golden LABEL device GPUS 1 NEEDS AMIOM_DATA_DIR)
