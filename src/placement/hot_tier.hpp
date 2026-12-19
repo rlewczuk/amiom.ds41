@@ -18,6 +18,11 @@ namespace amiom::placement::detail {
 
 class HotTier {
 public:
+    struct ApplyResult {
+        std::uint16_t layer;
+        Expert promoted = -1;
+        Expert demoted = -1;
+    };
     struct Swap {
         std::uint16_t layer;
         Expert candidate;
@@ -36,8 +41,9 @@ public:
     // Resets the tier: slot counts, initial loads (ids from 1) and the profile heat. `who` names the policy in errors.
     CardPlacement initial(const Budgets&, const UsageProfile&);
     void observe(const char* who, const LayerStep&);
-    // A Promotion id's Result; returns its layer. std::logic_error naming `who` when the id is unknown or repeated.
-    std::uint16_t apply(const char* who, const Result&);
+    // A Promotion id's Result; returns its layer and any promoted/demoted experts. std::logic_error naming `who` when
+    // the id is unknown or repeated.
+    ApplyResult apply(const char* who, const Result&);
     // Strata's decay: × decay once decay_tokens accumulate; true when it decayed.
     bool decay(std::uint32_t tokens);
 
@@ -59,6 +65,7 @@ public:
     std::span<const float> heat(std::uint16_t layer) const {
         return std::span<const float>(heat_).subspan(std::size_t{layer} * experts_, experts_);
     }
+    std::span<const Expert> hot_experts(std::uint16_t layer) const { return hot_list_[layer]; }
     std::span<const InFlight> inflight() const { return inflight_; }
     std::uint16_t layers() const { return layers_; }
     std::uint16_t experts() const { return experts_; }
@@ -75,7 +82,8 @@ private:
     StrataConfig config_;
     std::uint16_t layers_ = 0, experts_ = 0, picks_ = 0;  // the budgets'
     std::vector<float> heat_;                             // layer-major
-    std::vector<std::uint8_t> hot_;  // layer-major: 1 = Hot Expert (its Promotion's Result was done)
+    std::vector<std::uint8_t> hot_;              // layer-major: 1 = Hot Expert (its Promotion's Result was done)
+    std::vector<std::vector<Expert>> hot_list_;  // per layer: its Hot Experts (in no order)
     std::vector<std::uint8_t> spare_;
     std::vector<std::uint16_t> empty_;             // slots left empty by failed loads, per layer
     std::vector<std::uint16_t> loads_left_;        // initial loads without a Result, per layer
@@ -110,15 +118,15 @@ std::optional<HotTier::Swap> HotTier::eligible(std::uint16_t l, Accept&& accept)
     float cold_heat = 0.0f;  // ttiom: an empty slot is a Hot Expert of heat 0, chosen first
     int cold = -1;
     if (empty_[l] == 0) {
-        for (int e = 0; e < experts_; ++e) {  // the coldest Hot Expert, the lowest id on ties
-            if (hot[e] != 0 && (cold < 0 || heat[e] < heat[cold])) {
+        for (const Expert e : hot_list_[l]) {  // the coldest Hot Expert, the lowest id on ties
+            if (cold < 0 || heat[e] < cold_heat || (heat[e] == cold_heat && e < cold)) {
                 cold = e;
+                cold_heat = heat[e];
             }
         }
         if (cold < 0) {
             return std::nullopt;
         }
-        cold_heat = heat[cold];
     }
     const float bar = cold_heat * config_.margin + config_.bonus;
     if (!(heat[best] > bar)) {  // L7097, in float

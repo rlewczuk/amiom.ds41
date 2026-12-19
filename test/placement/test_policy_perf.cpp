@@ -2,12 +2,11 @@
 
 // StrataPolicy's and TieredPolicy's cost per decode step: 40 observe() calls and one tick(). The 50 µs bound on the
 // median of 10,000 steps holds for a release build without sanitizers or a slow wrapper; elsewhere the median is only
-// printed. The median already drops preempted steps, but under machine contention (an SMT sibling busy, memory
-// bandwidth or I/O taken by other jobs) every step runs slower, CPU time included: tiered takes 23.0 µs quiet and
-// took 51.2 µs at 1-min load 17.6, io full avg60 55.5 (005-SSD-STREAMING/PLACEMENT-PERF-TIERED-50US-AT-LOAD-17).
-// So a pass over the bound is retried (kTries passes, the lowest median counts), and a best median still over it
-// fails only on a quiet machine (docs/TESTING_MANUAL.md § Quiet machine); otherwise a MESSAGE gives it and the
-// readings.
+// printed. On gpu4 (Zen 2 Threadripper PRO 3945WX) a quiet release build runs strata in ~5.7 µs and tiered in ~9.9 µs
+// (~5× headroom under 50 µs). The median already drops preempted steps, but under heavy machine contention (SMT
+// siblings busy, memory bandwidth or I/O taken by other jobs) every step slows down, CPU time included. So a pass over
+// the bound is retried (kTries passes, the lowest median counts), and a best median still over it fails only on a
+// quiet machine (docs/TESTING_MANUAL.md § Quiet machine); otherwise a MESSAGE gives it and the readings.
 
 #include <doctest/doctest.h>
 

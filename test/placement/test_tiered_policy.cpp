@@ -729,6 +729,106 @@ TEST_SUITE("tiered") {
         CHECK(d.host_evict == want);
     }
 
+    TEST_CASE("eviction order across stale heats, decay, Hot/Cold transitions, and held roots") {
+        // (a) A unique whose heat rises above other uniques between decays is refreshed before eviction, with ties
+        // broken to the lowest record id.
+        {
+            Rig rig{Setup{.tiered = {.reserve_gain = 2.0, .reserve_max = 1.0}}};
+            (void)rig.tick(rig.fill());
+            // Resident uniques: (0,4)=40, (1,4)=40, (0,3)=60, (1,3)=60, (0,2)=80, (1,2)=80.
+            rig.picks(0, 4, 21);  // 40 -> 61 (strictly hotter than (0,3)=60, (1,3)=60, (1,4)=60)
+            rig.picks(1, 4, 20);  // 40 -> 60 (ties (0,3) rec 3 and (1,3) rec 11; (1,4) is rec 12)
+            // ema 1, target 2, free 1: 1 eviction -> (0,3) at 60 (lowest rec id).
+            CHECK(rig.tick({}, {{0, 7}, {1, 7}}).host_evict == Refs{{0, 3}});
+            rig.picks(1, 3, 2);  // 60 -> 62 (rises above (1,4)=60 and (0,4)=61)
+            // ema 2.5, target 5, free 2: 3 evictions -> (1,4)=60, (0,4)=61, (1,3)=62.
+            CHECK(rig.tick({}, {{0, 5}, {1, 5}, {0, 6}, {1, 6}}).host_evict == Refs{{1, 4}, {0, 4}, {1, 3}});
+        }
+        // (b) decay() invalidates monotone heap order; subsequent evictions still follow post-decay heat order.
+        {
+            Rig rig{Setup{
+                .strata = {.decay = 0.5f, .decay_tokens = 10, .margin = 1.0f, .bonus = 0.0f},
+                .tiered = {.reserve_gain = 2.0, .reserve_max = 1.0}}};
+            (void)rig.tick(rig.fill());
+            rig.picks(0, 4, 25);  // (0,4)=65; evicts (1,4)=40, leaving (0,3)=60, (1,3)=60, (0,4)=65
+            CHECK(rig.tick({}, {{0, 7}, {1, 7}}).host_evict == Refs{{1, 4}});
+            rig.picks(0, 3, 10);  // (0,3)=70; tick with 10 tokens decays by 0.5: (1,3)=30, (0,4)=32.5, (0,3)=35
+            CHECK(rig.tick({}, {{0, 5}, {1, 5}, {0, 6}, {1, 6}}, 10).host_evict == Refs{{1, 3}, {0, 4}, {0, 3}});
+        }
+        // (c1) A Promotion done in one tick moves a Host-resident unique to duplicate and its demoted Host-resident
+        // victim to unique, reflected immediately in that tick's eviction order.
+        {
+            Rig rig{Setup{.slots = 15, .tiered = {.tail_keep = 0, .reserve_gain = 15.0, .reserve_max = 1.0}}};
+            const Refs fail{{0, 3}, {1, 3}, {0, 4}, {1, 4}, {0, 5}, {1, 5}, {0, 6}, {1, 6}, {0, 7}, {1, 7}};
+            (void)rig.tick(rig.fill(fail));  // residents: dups (0,1)=81, (1,1)=81; uniques (0,2)=80, (1,2)=80
+            rig.picks(0, 2, 2);              // (0,2)=82 > (0,1)=81
+            REQUIRE(rig.tick({}).promote == Promotions{{5, 0, 2, 1}});
+            rig.picks(0, 0, 1, true);
+            // done(5): (0,2)=82 becomes dup, (0,1)=81 becomes unique. Evict all 4: dups (0,2)=82, (1,1)=81, then
+            // uniques (1,2)=80, (0,1)=81.
+            CHECK(rig.tick({done(5)}, {{0, 7}, {1, 7}}).host_evict == Refs{{0, 2}, {1, 1}, {1, 2}, {0, 1}});
+        }
+        // (c2) Prefetch done before vs after Promotion done in the same tick.results classifies the resident as a
+        // duplicate either way.
+        for (const bool prefetch_first : {false, true}) {
+            CAPTURE(prefetch_first);
+            Rig rig{Setup{.slots = 15, .tiered = {.tail_keep = 0, .reserve_gain = 15.0, .reserve_max = 1.0}}};
+            const Refs fail{
+                {1, 1}, {1, 2}, {0, 3}, {1, 3}, {0, 4}, {1, 4}, {0, 5}, {1, 5}, {0, 6}, {1, 6}, {0, 7}, {1, 7}};
+            std::vector<Result> r = rig.fill(fail);  // residents: (0,1)=81 (Hot) and (0,2)=80 (Cold)
+            if (prefetch_first) {
+                std::reverse(r.begin(), r.end());
+            }
+            rig.picks(0, 0, 1, true);
+            // Duplicate (0,1)=81 must go before colder unique (0,2)=80.
+            CHECK(rig.tick(r, {{0, 7}, {1, 7}}).host_evict == Refs{{0, 1}, {0, 2}});
+        }
+        // (d1) An admitted unique colder than every other resident is held across steps 6-8 and evicted next tick.
+        {
+            Rig rig{Setup{.tiered = {.reserve_max = 1.0}}};
+            rig.picks(0, 7, 1);  // heat 7 < every resident unique (40..80)
+            const Decisions d1 = rig.tick(rig.fill({{0, 1}}), {{0, 7}});
+            CHECK(d1.admit == Refs{{0, 7}});       // step 6 case 1: (0,7) enters at heap root, marked admitted
+            CHECK(d1.host_evict == Refs{{0, 4}});  // step 8 tail prefetch skips admitted (0,7), evicts (0,4)=40
+            CHECK(d1.prefetch == std::vector<Prefetch>{{F + 8, 0, 1}});
+            rig.picks(0, 0, 1, true);
+            // Next tick: (0,7) was restored and is now the coldest unique (ema 1.25, target 2, free 1).
+            CHECK(rig.tick({}, {{0, 6}, {1, 6}}).host_evict == Refs{{0, 7}});
+        }
+        // (d2) An inflight Promotion's resident unique at heap root is held while inflight and evicted once cancelled.
+        {
+            const std::vector<std::uint64_t> counts{
+                350,
+                35,
+                34,
+                30,
+                25,
+                18,
+                14,
+                6,  // layer 0 (sum 512): tail (0,1)=35, unique (0,2)=34
+                191,
+                81,
+                80,
+                60,
+                50,
+                40,
+                6,
+                4,  // layer 1 (sum 512): uniques (1,5)=40, (1,4)=50, (1,3)=60, (1,2)=80
+            };
+            Rig rig{Setup{.feed = true, .tiered = {.reserve_gain = 2.0, .reserve_max = 1.0}, .counts = counts}};
+            (void)rig.tick(rig.fill({{0, 3}}));  // coldest unique is (0,2)=34; free 2
+            rig.picks(0, 2, 2);                  // (0,2)=36 > (0,1)=35, still < (1,5)=40
+            REQUIRE(rig.tick({}).promote == Promotions{{5, 0, 2, 1}});
+            rig.picks(0, 0, 1, true);
+            // While Promotion 5 is inflight, (0,2)=36 is held; reserve evicts (1,5)=40 and (1,4)=50.
+            CHECK(rig.tick({}, {{0, 7}, {1, 7}, {0, 6}, {1, 6}}).host_evict == Refs{{1, 5}, {1, 4}});
+            rig.picks(0, 0, 1, true);
+            // Once Promotion 5 cancels, (0,2)=36 is eligible and evicted first before (1,3)=60.
+            const Result cancel{5, Result::Status::cancelled, 0, 0, 0, 0};
+            CHECK(rig.tick({cancel}, {{0, 7}, {1, 7}, {0, 6}, {1, 6}}).host_evict == Refs{{0, 2}, {1, 3}});
+        }
+    }
+
     TEST_CASE("a transient out of range or repeated is std::invalid_argument") {
         Rig rig;
         (void)rig.tick(rig.fill());

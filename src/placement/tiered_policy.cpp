@@ -39,22 +39,33 @@ std::uint64_t saturating_mul(std::uint64_t a, std::uint64_t b) {
         "TieredPolicy: transient (" + std::to_string(t.layer) + ", " + std::to_string(t.expert) + ") " + why);
 }
 
-// The tail rule (§ 10.2, tiered, rule 7): the `keep` coldest experts of a layer that `is_hot` names, by heat `h`, the
-// lowest id on ties; -1: none. Step 5 sets the tails by it and G2 charges the tails after a swap by it, so the two
-// agree by construction.
-template <class IsHot>
+// The tail rule (§ 10.2, tiered, rule 7): the `keep` coldest experts of `hot` (plus `add` >= 0, skipping `skip`), by
+// heat `h`, the lowest id on ties; -1: none. Step 5 sets the tails by it and G2 charges the tails after a swap by it,
+// so the two agree by construction.
 std::array<Expert, kMaxTails> coldest_hot(
-    std::span<const float> h, std::uint16_t experts, std::size_t keep, IsHot is_hot) {
+    std::span<const float> h, std::span<const Expert> hot, std::size_t keep, Expert add = -1, Expert skip = -1) {
     std::array<Expert, kMaxTails> out{-1, -1};
-    for (std::size_t j = 0; j < keep; ++j) {
-        for (Expert e = 0; e < static_cast<Expert>(experts); ++e) {
-            if (!is_hot(e) || (j > 0 && e == out[0])) {
-                continue;
+    if (keep == 0) {
+        return out;
+    }
+    const auto colder = [&](Expert a, Expert b) { return h[a] < h[b] || (h[a] == h[b] && a < b); };
+    const auto consider = [&](Expert e) {
+        if (out[0] < 0 || colder(e, out[0])) {
+            if (keep > 1) {
+                out[1] = out[0];
             }
-            if (out[j] < 0 || h[e] < h[out[j]] || (h[e] == h[out[j]] && e < out[j])) {
-                out[j] = e;
-            }
+            out[0] = e;
+        } else if (keep > 1 && (out[1] < 0 || colder(e, out[1]))) {
+            out[1] = e;
         }
+    };
+    for (const Expert e : hot) {
+        if (e != skip) {
+            consider(e);
+        }
+    }
+    if (add >= 0) {
+        consider(add);
     }
     return out;
 }
@@ -65,19 +76,20 @@ struct TieredPolicy::Impl {
     enum State : std::uint8_t { none, loading, resident };  // the mirror: the Host copy the Policy knows of
     enum Mark : std::uint8_t { transient = 1, admitted = 2, inflight = 4 };  // this tick's scratch
 
-    struct Order {  // a class's eviction order at this tick: keys (heat bits, record), ascending
-        bool built = false, complete = false;
-        std::size_t want = 0, dn = 0, un = 0;
-        std::vector<std::uint64_t> dups, uniques;
-    };
     struct Class {
         std::uint32_t slots = 0, floor = 0;
         std::uint64_t slot_bytes = 0;
         std::uint32_t resident = 0, loading = 0, pinned = 0;
         double ema = 0;
         std::int64_t target = 0;
-        std::vector<std::uint32_t> members;  // its resident records, in no order
-        Order order;
+        std::vector<std::uint32_t> hot_members;  // resident duplicates (hot[r] != 0), in no order
+        std::vector<std::uint64_t>
+            cold_heap;                    // indexed monotone lazy min-heap of resident uniques: (heat_bits << 32) | rec
+        std::vector<std::uint32_t> held;  // cold_heap roots held out during steps 6-8 (admitted/inflight/tail)
+        bool heap_dirty = false;          // decay() ran since last heapify; pos[] stays valid
+        bool dups_built = false;          // dups[] built for this tick
+        std::size_t dn = 0;
+        std::vector<std::uint64_t> dups;  // (~heat_bits << 32) | rec, ascending
     };
 
     std::uint16_t layers = 0, experts = 0;
@@ -87,10 +99,14 @@ struct TieredPolicy::Impl {
     std::vector<std::uint8_t> record_class;
     std::vector<Class> classes;
     std::vector<std::uint8_t> state;       // per record
-    std::vector<std::uint32_t> pos;        // per resident record: its index in its class's members
+    std::vector<std::uint8_t> in_hot;      // per resident record: 1 = in hot_members, 0 = in cold_heap (or held)
+    std::vector<std::uint32_t> pos;        // per resident record: its index in hot_members or cold_heap
     std::vector<std::uint32_t> id_record;  // by Prefetch id - kFirstPrefetchId: its record until its Result
     std::vector<std::uint8_t> marks;       // per record, Mark bits; cleared at the end of each tick
     std::vector<std::uint32_t> marked;
+    std::vector<std::uint32_t> class_used;     // per-tick scratch (step 4)
+    std::vector<std::uint32_t> candidates;     // per-tick scratch (step 6)
+    std::vector<detail::HotTier::Swap> swaps;  // per-tick scratch (step 9)
 
     std::vector<std::uint8_t> picked;  // per record: picked in a step of <= 32 rows since the last tick
     std::vector<std::uint32_t> picked_list;
@@ -106,17 +122,104 @@ struct TieredPolicy::Impl {
     }
     Class& class_of(std::size_t rec) { return classes[record_class[rec]]; }
     static std::int64_t free_slots(const Class& c) { return std::int64_t{c.slots} - c.resident - c.loading - c.pinned; }
-    void add(std::size_t rec) {
-        Class& k = class_of(rec);
-        pos[rec] = static_cast<std::uint32_t>(k.members.size());
-        k.members.push_back(static_cast<std::uint32_t>(rec));
+    static std::uint64_t cold_key(std::uint32_t rec, float h) {
+        return (std::uint64_t{std::bit_cast<std::uint32_t>(h)} << 32) | rec;  // heat >= 0: bits order as heat
     }
-    void remove(std::size_t rec) {
+    void sift_up(Class& k, std::size_t i) {
+        const std::uint64_t entry = k.cold_heap[i];
+        while (i > 0) {
+            const std::size_t p = (i - 1) >> 1;
+            if (k.cold_heap[p] <= entry) {
+                break;
+            }
+            k.cold_heap[i] = k.cold_heap[p];
+            pos[static_cast<std::uint32_t>(k.cold_heap[i])] = static_cast<std::uint32_t>(i);
+            i = p;
+        }
+        k.cold_heap[i] = entry;
+        pos[static_cast<std::uint32_t>(entry)] = static_cast<std::uint32_t>(i);
+    }
+    void sift_down(Class& k, std::size_t i) {
+        const std::size_t n = k.cold_heap.size();
+        const std::uint64_t entry = k.cold_heap[i];
+        for (;;) {
+            std::size_t child = (i << 1) + 1;
+            if (child >= n) {
+                break;
+            }
+            if (child + 1 < n && k.cold_heap[child + 1] < k.cold_heap[child]) {
+                ++child;
+            }
+            if (entry <= k.cold_heap[child]) {
+                break;
+            }
+            k.cold_heap[i] = k.cold_heap[child];
+            pos[static_cast<std::uint32_t>(k.cold_heap[i])] = static_cast<std::uint32_t>(i);
+            i = child;
+        }
+        k.cold_heap[i] = entry;
+        pos[static_cast<std::uint32_t>(entry)] = static_cast<std::uint32_t>(i);
+    }
+    void rebuild_cold_heap(Class& k, std::span<const float> heat) {
+        const std::size_t n = k.cold_heap.size();
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::uint32_t r = static_cast<std::uint32_t>(k.cold_heap[i]);
+            k.cold_heap[i] = cold_key(r, heat[r]);
+        }
+        for (std::size_t i = n / 2; i > 0; --i) {
+            sift_down(k, i - 1);
+        }
+        k.heap_dirty = false;
+    }
+    void add_hot(std::uint32_t rec) {
         Class& k = class_of(rec);
-        const std::uint32_t last = k.members.back();
-        k.members[pos[rec]] = last;
-        pos[last] = pos[rec];
-        k.members.pop_back();
+        in_hot[rec] = 1;
+        pos[rec] = static_cast<std::uint32_t>(k.hot_members.size());
+        k.hot_members.push_back(rec);
+    }
+    void remove_hot(std::uint32_t rec) {
+        Class& k = class_of(rec);
+        const std::size_t i = pos[rec];
+        const std::uint32_t last = k.hot_members.back();
+        k.hot_members.pop_back();
+        if (i < k.hot_members.size()) {
+            k.hot_members[i] = last;
+            pos[last] = static_cast<std::uint32_t>(i);
+        }
+    }
+    void add_cold(std::uint32_t rec, float h) {
+        Class& k = class_of(rec);
+        in_hot[rec] = 0;
+        const std::size_t i = k.cold_heap.size();
+        k.cold_heap.push_back(cold_key(rec, h));
+        pos[rec] = static_cast<std::uint32_t>(i);
+        if (!k.heap_dirty) {
+            sift_up(k, i);
+        }
+    }
+    void remove_cold(std::uint32_t rec) {
+        Class& k = class_of(rec);
+        const std::size_t i = pos[rec];
+        const std::uint64_t last = k.cold_heap.back();
+        k.cold_heap.pop_back();
+        if (i < k.cold_heap.size()) {
+            k.cold_heap[i] = last;
+            pos[static_cast<std::uint32_t>(last)] = static_cast<std::uint32_t>(i);
+            if (!k.heap_dirty) {
+                if (i > 0 && k.cold_heap[i] < k.cold_heap[(i - 1) >> 1]) {
+                    sift_up(k, i);
+                } else {
+                    sift_down(k, i);
+                }
+            }
+        }
+    }
+    void add(std::uint32_t rec, bool is_hot, float h) {
+        if (is_hot) {
+            add_hot(rec);
+        } else {
+            add_cold(rec, h);
+        }
     }
     void mark(std::size_t rec, Mark m) {
         if (marks[rec] == 0) {
@@ -155,6 +258,7 @@ Placement TieredPolicy::initial(const Budgets& budgets, const UsageProfile& prof
     m.swap_bytes = budgets.cards[0].slot_bytes;
     m.record_max = m.swap_bytes.empty() ? 0 : *std::max_element(m.swap_bytes.begin(), m.swap_bytes.end());
     m.state.assign(records, Impl::none);
+    m.in_hot.assign(records, 0);
     m.pos.assign(records, 0);
     m.marks.assign(records, 0);
     m.picked.assign(records, 0);
@@ -280,10 +384,29 @@ Decisions TieredPolicy::tick(const Tick& tick) {
     }
     // 1. Results: Promotion ids to the Hot tier, Prefetch ids to the mirror. An unknown or repeated id is
     // std::logic_error; the transient marks above go with it, so the next tick starts clean.
+    const bool host = !m.classes.empty();
+    const std::span<const std::uint8_t> hot = tier_->hot();
     try {
         for (const Result& r : tick.results) {
             if (r.id < kFirstPrefetchId) {
-                m.tails_dirty[tier_->apply("TieredPolicy", r)] = 1;
+                const detail::HotTier::ApplyResult ar = tier_->apply("TieredPolicy", r);
+                m.tails_dirty[ar.layer] = 1;
+                if (host) {
+                    if (ar.promoted >= 0) {
+                        const std::uint32_t rec = static_cast<std::uint32_t>(m.index(ar.layer, ar.promoted));
+                        if (m.state[rec] == Impl::resident && m.in_hot[rec] == 0) {
+                            m.remove_cold(rec);
+                            m.add_hot(rec);
+                        }
+                    }
+                    if (ar.demoted >= 0) {
+                        const std::uint32_t rec = static_cast<std::uint32_t>(m.index(ar.layer, ar.demoted));
+                        if (m.state[rec] == Impl::resident && m.in_hot[rec] != 0) {
+                            m.remove_hot(rec);
+                            m.add_cold(rec, heat[rec]);
+                        }
+                    }
+                }
                 continue;
             }
             const std::uint64_t i = r.id - kFirstPrefetchId;
@@ -297,7 +420,7 @@ Decisions TieredPolicy::tick(const Tick& tick) {
             if (r.status == Result::Status::done) {
                 m.state[rec] = Impl::resident;
                 ++c.resident;
-                m.add(rec);
+                m.add(rec, hot[rec] != 0, heat[rec]);
             } else {
                 m.state[rec] = Impl::none;
             }
@@ -309,6 +432,9 @@ Decisions TieredPolicy::tick(const Tick& tick) {
     // 2. Decay.
     if (tier_->decay(tick.tokens)) {
         std::fill(m.tails_dirty.begin(), m.tails_dirty.end(), 1);
+        for (Impl::Class& k : m.classes) {
+            k.heap_dirty = true;
+        }
     }
     // 3. Credit (gates on).
     if (gates_) {
@@ -317,21 +443,20 @@ Decisions TieredPolicy::tick(const Tick& tick) {
             saturating_add(m.credit, saturating_mul(config_.swap_io_budget, tick.tokens)));
     }
     Decisions out;
-    const bool host = !m.classes.empty();
     if (host) {
         // 4. Per class, the EMA of the tick's transients, then the reserve target.
-        std::vector<std::uint32_t> used(m.classes.size(), 0);
+        m.class_used.assign(m.classes.size(), 0);
         for (const ExpertRef& t : tick.transients) {
-            ++used[m.record_class[m.index(t.layer, t.expert)]];
+            ++m.class_used[m.record_class[m.index(t.layer, t.expert)]];
         }
         for (std::size_t c = 0; c < m.classes.size(); ++c) {
             Impl::Class& k = m.classes[c];
-            k.ema = 0.5 * k.ema + 0.5 * static_cast<double>(used[c]);
+            k.ema = 0.5 * k.ema + 0.5 * static_cast<double>(m.class_used[c]);
             const double lo = k.floor;
             const double hi = std::max(lo, std::floor(config_.reserve_max * static_cast<double>(k.slots)));
             k.target = static_cast<std::int64_t>(std::clamp(std::ceil(config_.reserve_gain * k.ema), lo, hi));
             k.pinned = 0;
-            k.order.built = false;
+            k.dups_built = false;
         }
         // Pins (copies_feed_promotions): the in-flight swaps' candidates whose copy is not resident.
         if (m.feed) {
@@ -350,7 +475,7 @@ Decisions TieredPolicy::tick(const Tick& tick) {
             }
             m.tails_dirty[l] = 0;
             const std::array<Expert, kMaxTails> next =
-                coldest_hot(tier_->heat(l), m.experts, config_.tail_keep, [&](Expert e) { return tier_->hot(l, e); });
+                coldest_hot(tier_->heat(l), tier_->hot_experts(l), config_.tail_keep);
             std::array<Expert, kMaxTails>& prev = m.tails[l];
             const auto in = [](const std::array<Expert, kMaxTails>& a, Expert e) {
                 return e >= 0 && (a[0] == e || a[1] == e);
@@ -383,88 +508,71 @@ Decisions TieredPolicy::tick(const Tick& tick) {
     if (host) {
         // The eviction order of a class (rule 8): non-tail duplicates hottest first, then uniques coldest first, ties
         // to the lower record; never a tail, a loading slot, this tick's admission, or an in-flight candidate's copy.
-        // Built on first use from the class's residents: every duplicate, and the `want` coldest uniques, rescanned
-        // with 4 × want once those run out (an eviction leaves the residents).
-        const std::span<const std::uint8_t> hot = tier_->hot();
-        const auto scan = [&](Impl::Class& k, bool dups) {
-            Impl::Order& o = k.order;
-            if (dups) {
-                o.dups.clear();
-                o.dn = 0;
-            }
-            o.uniques.clear();
-            o.un = 0;
-            std::size_t seen = 0;
-            for (const std::uint32_t r : k.members) {
-                if (m.tail[r] != 0 || (m.marks[r] & (Impl::admitted | Impl::inflight)) != 0) {
-                    continue;
-                }
-                const std::uint32_t bits = std::bit_cast<std::uint32_t>(heat[r]);  // heat >= 0: bits order as heat
-                if (hot[r] != 0) {
-                    if (dups) {
-                        o.dups.push_back((std::uint64_t{~bits} << 32) | r);
-                    }
-                    continue;
-                }
-                ++seen;
-                const std::uint64_t key = (std::uint64_t{bits} << 32) | r;
-                if (o.uniques.size() < o.want) {
-                    o.uniques.push_back(key);
-                    std::push_heap(o.uniques.begin(), o.uniques.end());
-                } else if (key < o.uniques.front()) {
-                    std::pop_heap(o.uniques.begin(), o.uniques.end());
-                    o.uniques.back() = key;
-                    std::push_heap(o.uniques.begin(), o.uniques.end());
-                }
-            }
-            std::sort_heap(o.uniques.begin(), o.uniques.end());
-            o.complete = seen <= o.want;
-            if (dups) {
-                std::sort(o.dups.begin(), o.dups.end());
-            }
-        };
-        const auto ready = [&](Impl::Class& k) {
-            if (!k.order.built) {
-                k.order.built = true;
-                k.order.want = 16;
-                scan(k, true);
-            }
-        };
+        // Duplicates come from hot_members (sorted on first use per tick); uniques come from the indexed monotone lazy
+        // min-heap cold_heap (rebuilt lazily via Floyd heapify after decay(); between decays heat only increases, so
+        // stored_key <= actual_key holds without touching cold_heap in observe()).
         const auto top_dup = [&](Impl::Class& k) -> std::int64_t {
-            ready(k);
-            const Impl::Order& o = k.order;
-            return o.dn < o.dups.size() ? std::int64_t{static_cast<std::uint32_t>(o.dups[o.dn])} : -1;
+            if (!k.dups_built) {
+                k.dups_built = true;
+                k.dups.clear();
+                k.dn = 0;
+                for (const std::uint32_t r : k.hot_members) {
+                    if (m.tail[r] != 0 || (m.marks[r] & (Impl::admitted | Impl::inflight)) != 0) {
+                        continue;
+                    }
+                    const std::uint32_t bits = std::bit_cast<std::uint32_t>(heat[r]);
+                    k.dups.push_back((std::uint64_t{~bits} << 32) | r);
+                }
+                std::sort(k.dups.begin(), k.dups.end());
+            }
+            return k.dn < k.dups.size() ? std::int64_t{static_cast<std::uint32_t>(k.dups[k.dn])} : -1;
         };
         const auto top_unique = [&](Impl::Class& k) -> std::int64_t {
-            ready(k);
-            Impl::Order& o = k.order;
-            if (o.un == o.uniques.size() && !o.complete) {
-                o.want *= 4;
-                scan(k, false);
+            if (k.heap_dirty) {
+                m.rebuild_cold_heap(k, heat);
             }
-            return o.un < o.uniques.size() ? std::int64_t{static_cast<std::uint32_t>(o.uniques[o.un])} : -1;
+            while (!k.cold_heap.empty()) {
+                const std::uint64_t stored = k.cold_heap.front();
+                const std::uint32_t r = static_cast<std::uint32_t>(stored);
+                if (m.tail[r] != 0 || (m.marks[r] & (Impl::admitted | Impl::inflight)) != 0) {
+                    m.remove_cold(r);
+                    k.held.push_back(r);
+                    continue;
+                }
+                const std::uint64_t actual = Impl::cold_key(r, heat[r]);
+                if (actual == stored) {
+                    return std::int64_t{r};
+                }
+                k.cold_heap[0] = actual;
+                m.sift_down(k, 0);
+            }
+            return -1;
         };
         // Evicts the class's first duplicate (dup) or first unique, which `r` is.
         const auto evict = [&](std::uint32_t r, bool dup) {
             Impl::Class& k = m.class_of(r);
-            ++(dup ? k.order.dn : k.order.un);
-            m.remove(r);
+            if (dup) {
+                ++k.dn;
+                m.remove_hot(r);
+            } else {
+                m.remove_cold(r);
+            }
             m.state[r] = Impl::none;
             --k.resident;
             out.host_evict.push_back({static_cast<std::uint16_t>(r / m.experts), static_cast<Expert>(r % m.experts)});
         };
         // 6. Admissions: the transients picked in a step of <= 32 rows, hottest first, by cases 1-3.
-        std::vector<std::uint32_t> candidates;
+        m.candidates.clear();
         for (const ExpertRef& t : tick.transients) {
             const std::size_t r = m.index(t.layer, t.expert);
             if (m.picked[r] != 0) {
-                candidates.push_back(static_cast<std::uint32_t>(r));
+                m.candidates.push_back(static_cast<std::uint32_t>(r));
             }
         }
-        std::sort(candidates.begin(), candidates.end(), [&](std::uint32_t a, std::uint32_t b) {
+        std::sort(m.candidates.begin(), m.candidates.end(), [&](std::uint32_t a, std::uint32_t b) {
             return heat[a] != heat[b] ? heat[a] > heat[b] : a < b;
         });
-        for (const std::uint32_t r : candidates) {
+        for (const std::uint32_t r : m.candidates) {
             Impl::Class& k = m.class_of(r);
             bool admit = Impl::free_slots(k) - 1 >= k.target;  // case 1
             if (!admit) {
@@ -481,7 +589,7 @@ Decisions TieredPolicy::tick(const Tick& tick) {
             if (admit) {
                 m.state[r] = Impl::resident;
                 ++k.resident;
-                m.add(r);
+                m.add(r, hot[r] != 0, heat[r]);
                 if ((m.marks[r] & Impl::inflight) != 0 && k.pinned > 0) {
                     --k.pinned;  // its pinned copy is now counted resident
                 }
@@ -550,6 +658,15 @@ Decisions TieredPolicy::tick(const Tick& tick) {
                 }
             }
         }
+        // Restore any cold_heap roots held out during steps 6-8.
+        for (Impl::Class& k : m.classes) {
+            if (!k.held.empty()) {
+                for (const std::uint32_t r : k.held) {
+                    m.add_cold(r, heat[r]);
+                }
+                k.held.clear();
+            }
+        }
     }
     // 9. Swaps.
     if (!gates_) {
@@ -563,28 +680,26 @@ Decisions TieredPolicy::tick(const Tick& tick) {
             const std::size_t r = m.index(l, e);
             return !m.feed || m.state[r] == Impl::resident || (m.marks[r] & Impl::transient) != 0;
         };
-        std::vector<detail::HotTier::Swap> swaps;
+        m.swaps.clear();
         for (std::uint16_t l = 0; l < m.layers; ++l) {
             const auto s = tier_->eligible(l, [&](Expert e) { return g1(l, e); });
             if (s && (s->victim < 0 || m.state[m.index(l, s->victim)] == Impl::resident)) {  // G3
-                swaps.push_back(*s);
+                m.swaps.push_back(*s);
             }
         }
         if (tick.io.queued[1] > saturating_mul(config_.swap_backlog_records, m.record_max)) {
-            swaps.clear();  // G2's backlog
+            m.swaps.clear();  // G2's backlog
         }
-        std::stable_sort(swaps.begin(), swaps.end(), [](const auto& a, const auto& b) { return a.gain > b.gain; });
-        for (const detail::HotTier::Swap& s : swaps) {
+        std::stable_sort(m.swaps.begin(), m.swaps.end(), [](const auto& a, const auto& b) { return a.gain > b.gain; });
+        for (const detail::HotTier::Swap& s : m.swaps) {
             if (tier_->inflight_full()) {
                 break;
             }
             // G2: the swap's own SSD bytes, plus the Host record of each new tail without a copy.
             const std::uint64_t own = m.feed ? 0 : m.swap_bytes[s.layer];
             std::uint64_t cost = own;
-            const std::array<Expert, kMaxTails> after =
-                coldest_hot(tier_->heat(s.layer), m.experts, config_.tail_keep, [&](Expert e) {
-                    return e == s.candidate || (e != s.victim && tier_->hot(s.layer, e));
-                });
+            const std::array<Expert, kMaxTails> after = coldest_hot(
+                tier_->heat(s.layer), tier_->hot_experts(s.layer), config_.tail_keep, s.candidate, s.victim);
             for (const Expert e : after) {
                 if (e < 0) {
                     continue;

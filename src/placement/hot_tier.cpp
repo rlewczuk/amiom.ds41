@@ -21,6 +21,7 @@ CardPlacement HotTier::initial(const Budgets& budgets, const UsageProfile& profi
     picks_ = budgets.picks;
     heat_ = std::move(p.heat);
     hot_.assign(heat_.size(), 0);  // Cold until its load's Result
+    hot_list_.assign(layers_, {});
     spare_ = p.placement.spare;
     empty_.assign(layers_, 0);
     loads_left_.assign(layers_, 0);
@@ -40,13 +41,12 @@ CardPlacement HotTier::initial(const Budgets& budgets, const UsageProfile& profi
 }
 
 void HotTier::observe(const char* who, const LayerStep& step) {
-    const std::string w(who);
     check_step(who, step, layers_, experts_, picks_);
     if (step.on_device.size() != step.experts.size()) {
-        throw std::invalid_argument(w + ": on_device needs one flag per pick");
+        throw std::invalid_argument(std::string(who) + ": on_device needs one flag per pick");
     }
     if (!step.tiers.empty() && step.tiers.size() != step.experts.size()) {
-        throw std::invalid_argument(w + ": tiers needs one entry per pick, or none");
+        throw std::invalid_argument(std::string(who) + ": tiers needs one entry per pick, or none");
     }
     if (step.sessions.empty() && step.positions.empty() && step.phases.empty()) {
         observe_rows(step.layer, step.phase, step.experts, step.on_device);  // a uniform step: one run
@@ -55,7 +55,7 @@ void HotTier::observe(const char* who, const LayerStep& step) {
     const std::size_t rows = step.tokens;
     if (step.phases.size() != rows || step.sessions.size() != rows || step.positions.size() != rows ||
         (rows > 0 && step.experts.size() % rows != 0)) {
-        throw std::invalid_argument(w + ": the per-row spans need one entry per token");
+        throw std::invalid_argument(std::string(who) + ": the per-row spans need one entry per token");
     }
     // docs/architecture.md § 8.2.6: decode and score rows one by one; a maximal run of prefill rows of one request
     // number is one chunk.
@@ -118,7 +118,7 @@ void HotTier::observe_rows(
     }
 }
 
-std::uint16_t HotTier::apply(const char* who, const Result& r) {
+HotTier::ApplyResult HotTier::apply(const char* who, const Result& r) {
     const auto it = promotions_.find(r.id);
     if (it == promotions_.end()) {
         throw std::logic_error(std::string(who) + ": unknown or repeated Result id " + std::to_string(r.id));
@@ -131,25 +131,33 @@ std::uint16_t HotTier::apply(const char* who, const Result& r) {
         --loads_left_[p.layer];
         if (done) {
             hot_[row + static_cast<std::size_t>(p.expert)] = 1;
-        } else {
-            ++empty_[p.layer];
+            hot_list_[p.layer].push_back(p.expert);
+            return {p.layer, p.expert, -1};
         }
-        return p.layer;
+        ++empty_[p.layer];
+        return {p.layer, -1, -1};
     }
     // L7023-7078: a done swap makes `in` Hot and `out` Cold (its slot is the new spare); a failed
     // or cancelled one moves nothing.
     pending_[p.layer] = 0;
     inflight_.erase(std::find_if(inflight_.begin(), inflight_.end(), [&](const InFlight& f) { return f.id == r.id; }));
     if (!done) {
-        return p.layer;
+        return {p.layer, -1, -1};
     }
     hot_[row + static_cast<std::size_t>(p.expert)] = 1;
+    std::vector<Expert>& hl = hot_list_[p.layer];
     if (p.replaces >= 0) {
         hot_[row + static_cast<std::size_t>(p.replaces)] = 0;
+        if (const auto hit = std::find(hl.begin(), hl.end(), p.replaces); hit != hl.end()) {
+            *hit = p.expert;
+        } else {
+            hl.push_back(p.expert);
+        }
     } else {
         --empty_[p.layer];
+        hl.push_back(p.expert);
     }
-    return p.layer;
+    return {p.layer, p.expert, p.replaces};
 }
 
 bool HotTier::decay(std::uint32_t tokens) {
