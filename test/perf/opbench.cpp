@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <functional>
 #include <iostream>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,6 +21,7 @@
 #include "amiom/ops/linear.hpp"
 #include "amiom/ops/matmul.hpp"
 #include "amiom/ops/mhc.hpp"
+#include "amiom/ops/rope.hpp"
 #include "amiom/ops/rounding.hpp"
 #include "amiom/ops/silu_glu.hpp"
 #include "amiom/shape.hpp"
@@ -618,12 +622,68 @@ void add_silu_glu_benches(Table& out) {
     }
 }
 
+void add_rope_benches(Table& out) {
+    struct RopeBenchSpec {
+        const char* name;
+        std::size_t rows;
+        std::size_t heads;
+        std::size_t head_dim;
+        bool inverse;
+        int reps;
+    };
+    constexpr RopeBenchSpec kSpecs[] = {
+        {"rope/fwd-bf16-1x64x512", 1u, 64u, 512u, false, 100},
+        {"rope/fwd-bf16-512x64x512", 512u, 64u, 512u, false, 20},
+        {"rope/inv-bf16-1x64x512", 1u, 64u, 512u, true, 100},
+        {"rope/inv-bf16-512x64x512", 512u, 64u, 512u, true, 20},
+        {"rope/fwd-bf16-1x1x512", 1u, 1u, 512u, false, 100},
+        {"rope/fwd-bf16-512x1x512", 512u, 1u, 512u, false, 20},
+        {"rope/fwd-bf16-1x32x128", 1u, 32u, 128u, false, 100},
+        {"rope/fwd-bf16-512x32x128", 512u, 32u, 128u, false, 20},
+    };
+
+    constexpr std::size_t kRopeDim = amiom::ops::kRopeHeadDim;
+    constexpr std::size_t kBf16Bytes = 2u;
+    for (const RopeBenchSpec& s : kSpecs) {
+        const std::size_t x_bytes = s.rows * s.heads * s.head_dim * kBf16Bytes;
+        const double bytes =
+            static_cast<double>(2u * x_bytes + s.rows * kRopeDim * sizeof(float) + s.rows * sizeof(std::int32_t));
+        out.push_back(
+            Bench{
+                .name = s.name,
+                .reps = s.reps,
+                .bytes = bytes,
+                .flops = 0.0,
+                .make =
+                    [rows = s.rows, heads = s.heads, head_dim = s.head_dim, inverse = s.inverse](amiom::Device& dev) {
+                        const amiom::Shape x_shape{rows, heads, head_dim};
+                        amiom::Tensor x = amiom::zeros(x_shape, amiom::DataType::BF16, dev);
+                        amiom::Tensor y = amiom::zeros(x_shape, amiom::DataType::BF16, dev);
+                        const std::size_t max_pos = std::max<std::size_t>(rows, 1024u);
+                        amiom::Tensor cos_sin =
+                            amiom::ops::build_rope_cos_sin(max_pos, amiom::ops::RopeTableConfig::compressed(), dev);
+                        std::vector<std::int32_t> pos_host(rows);
+                        std::iota(pos_host.begin(), pos_host.end(), 0);
+                        amiom::Tensor pos = amiom::Tensor::from_vector<std::int32_t>(
+                            pos_host, amiom::Shape{rows}, amiom::DataType::I32, dev);
+                        return Case{
+                            .run =
+                                [x, cos_sin, pos, y, inverse, &dev]() mutable {
+                                    amiom::ops::rope(x, cos_sin, pos, y, inverse, &dev.compute_stream());
+                                },
+                        };
+                    },
+            });
+    }
+}
+
 Table build_benches() {
     Table table;
     add_add_benches(table);
     add_matmul_benches(table);
     add_linear_benches(table);
     add_mhc_benches(table);
+    add_rope_benches(table);
     add_rounding_benches(table);
     add_silu_glu_benches(table);
     return table;
