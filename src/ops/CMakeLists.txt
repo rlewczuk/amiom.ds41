@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 add_subdirectory(add)
+add_subdirectory(argmax)
 add_subdirectory(linear)
 add_subdirectory(matmul)
 add_subdirectory(mhc)
