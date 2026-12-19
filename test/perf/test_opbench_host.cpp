@@ -32,7 +32,7 @@ TEST_CASE("parse_args handles defaults, flags, globs, and AMIOM_OPBENCH_ARGS") {
         REQUIRE(parsed.ok());
         CHECK(parsed.list);
         REQUIRE(parsed.reps.has_value());
-        CHECK(*parsed.reps == 7);
+        CHECK(parsed.reps == 7);
         CHECK(parsed.globs == std::vector<std::string>{"add/*", "matmul/*f16*"});
     }
 
@@ -42,7 +42,7 @@ TEST_CASE("parse_args handles defaults, flags, globs, and AMIOM_OPBENCH_ARGS") {
         REQUIRE(parsed.ok());
         CHECK(parsed.list);
         REQUIRE(parsed.reps.has_value());
-        CHECK(*parsed.reps == 3);
+        CHECK(parsed.reps == 3);
         CHECK(parsed.globs == std::vector<std::string>{"add/*", "matmul/*f16*"});
     }
 
@@ -69,7 +69,7 @@ TEST_CASE("find_duplicate_name detects repeated bench names") {
     const std::vector<std::string> dup{"add/f32-1m", "matmul/f16-512x512x512", "add/f32-1m"};
     const auto found = amiom::perf::find_duplicate_name(dup);
     REQUIRE(found.has_value());
-    CHECK(*found == "add/f32-1m");
+    CHECK(found == "add/f32-1m");
 }
 
 TEST_CASE("select_benches filters by fnmatch globs and rejects unmatched globs") {

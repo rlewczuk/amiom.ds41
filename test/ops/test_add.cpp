@@ -184,7 +184,6 @@ std::uint16_t float_to_f16_bits(float x) {
         if (rem > kRoundBit || (rem == kRoundBit && (half_mant & 1u) != 0u)) {
             ++half_mant;
             if (half_mant == 0x0400u) {
-                half_mant = 0u;
                 if (half_exp + 1u >= 31u) {
                     return static_cast<std::uint16_t>(sign | 0x7C00u);
                 }

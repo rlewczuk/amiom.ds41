@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Summarize rocprofv3 kernel-trace timings per unique kernel, sorted by total_us descending.
+#
+# Usage:
+#   scripts/profile-summary [--out <dir>] -- <cmd> [args...]
+#   scripts/profile-summary <kernel_trace.csv>
+#   scripts/profile-summary --help
+#
+# In live mode, callers must acquire GPU locks externally, e.g.:
+#   scripts/device-run --gpus 1 -- scripts/profile-summary -- build/test/perf/opbench --reps 5 '*add*'
+
+set -uo pipefail
+
+here=$(dirname "$(realpath "$0")")
+# shellcheck source=lib/machine.sh
+. "$here/lib/machine.sh"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  scripts/profile-summary [--out <dir>] -- <cmd> [args...]
+  scripts/profile-summary <kernel_trace.csv>
+  scripts/profile-summary --help
+
+Modes:
+  Live capture   Runs rocprofv3 --kernel-trace --output-format csv -d <dir> -- <cmd> [args...]
+                 and prints a per-kernel timing table. Without --out, uses a temporary
+                 directory under $TMPDIR and removes it on exit.
+  Offline        Summarizes an existing rocprofv3 kernel-trace CSV without touching a GPU.
+
+Output columns (sorted by total_us descending):
+  kernel  calls  total_us  mean_us  min_us  max_us  pct
+EOF
+}
+
+summarize_csvs() {
+    python3 - "$@" <<'PY'
+import collections
+import csv
+import sys
+
+paths = sys.argv[1:]
+if not paths:
+    print("profile-summary: no CSV files provided", file=sys.stderr)
+    sys.exit(1)
+
+NAME_COLS = ("Kernel_Name", "KernelName")
+START_COLS = ("Start_Timestamp", "BeginNs")
+END_COLS = ("End_Timestamp", "EndNs")
+
+def pick_col(fieldnames, candidates):
+    for c in candidates:
+        if c in fieldnames:
+            return c
+    return None
+
+durations_ns = collections.defaultdict(list)
+
+for path in paths:
+    try:
+        f = open(path, newline="", encoding="utf-8")
+    except OSError as exc:
+        print(f"profile-summary: cannot open '{path}': {exc}", file=sys.stderr)
+        sys.exit(1)
+    with f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames:
+            print(f"profile-summary: empty or headerless CSV: {path}", file=sys.stderr)
+            sys.exit(1)
+        name_col = pick_col(reader.fieldnames, NAME_COLS)
+        start_col = pick_col(reader.fieldnames, START_COLS)
+        end_col = pick_col(reader.fieldnames, END_COLS)
+        if not (name_col and start_col and end_col):
+            print(
+                f"profile-summary: missing required columns in {path} "
+                f"(need Kernel_Name, Start_Timestamp, End_Timestamp; got {reader.fieldnames})",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        for lineno, row in enumerate(reader, start=2):
+            kernel = row.get(name_col)
+            raw_start = row.get(start_col)
+            raw_end = row.get(end_col)
+            if kernel is None or raw_start is None or raw_end is None:
+                print(f"profile-summary: malformed row {lineno} in {path}", file=sys.stderr)
+                sys.exit(1)
+            try:
+                start_ns = int(raw_start)
+                end_ns = int(raw_end)
+            except ValueError:
+                print(
+                    f"profile-summary: non-integer timestamp at row {lineno} in {path}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            dur_ns = end_ns - start_ns
+            if dur_ns < 0:
+                print(
+                    f"profile-summary: negative duration at row {lineno} in {path}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            durations_ns[kernel].append(dur_ns)
+
+rows = []
+grand_total_ns = 0
+for kernel, durs in durations_ns.items():
+    total_ns = sum(durs)
+    grand_total_ns += total_ns
+    rows.append((
+        kernel,
+        len(durs),
+        total_ns / 1000.0,
+        (total_ns / len(durs)) / 1000.0,
+        min(durs) / 1000.0,
+        max(durs) / 1000.0,
+        total_ns,
+    ))
+
+rows.sort(key=lambda r: (-r[6], r[0]))
+
+name_w = max([len("kernel")] + [len(r[0]) for r in rows])
+print(
+    f"{'kernel':<{name_w}}  {'calls':>6}  {'total_us':>10}  {'mean_us':>10}  "
+    f"{'min_us':>10}  {'max_us':>10}  {'pct':>6}"
+)
+for kernel, calls, total_us, mean_us, min_us, max_us, total_ns in rows:
+    pct = (100.0 * total_ns / grand_total_ns) if grand_total_ns > 0 else 0.0
+    print(
+        f"{kernel:<{name_w}}  {calls:>6d}  {total_us:>10.2f}  {mean_us:>10.2f}  "
+        f"{min_us:>10.2f}  {max_us:>10.2f}  {pct:>5.1f}%"
+    )
+PY
+}
+
+[ $# -gt 0 ] || { usage >&2; exit 64; }
+
+out_dir=""
+live_mode=0
+csv_file=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --out)
+            [ $# -ge 2 ] || die "--out requires a directory argument"
+            out_dir=$2
+            shift 2
+            ;;
+        --)
+            live_mode=1
+            shift
+            break
+            ;;
+        -*)
+            die "unknown option '$1' (see --help)"
+            ;;
+        *)
+            [ -z "$csv_file" ] || die "unexpected extra argument '$1' (see --help)"
+            csv_file=$1
+            shift
+            ;;
+    esac
+done
+
+if [ "$live_mode" -eq 0 ]; then
+    [ -z "$out_dir" ] || die "--out is only valid in live mode (with -- <cmd>)"
+    [ -n "$csv_file" ] || die "missing <kernel_trace.csv> argument (see --help)"
+    [ -f "$csv_file" ] || die "CSV file not found: $csv_file"
+    summarize_csvs "$csv_file"
+    exit $?
+fi
+
+[ -z "$csv_file" ] || die "unexpected positional argument '$csv_file' before --"
+[ $# -gt 0 ] || die "missing command after -- (see --help)"
+command -v rocprofv3 >/dev/null 2>&1 || die "rocprofv3 not found in PATH"
+
+tmp_dir=""
+had_dot_rocprofv3=0
+[ -e .rocprofv3 ] && had_dot_rocprofv3=1
+cleanup() {
+    [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
+    if [ "$had_dot_rocprofv3" -eq 0 ] && [ -d .rocprofv3 ]; then
+        rmdir .rocprofv3 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+
+if [ -z "$out_dir" ]; then
+    tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/amiom-profile.XXXXXX") || die "failed to create temp directory"
+    out_dir=$tmp_dir
+else
+    mkdir -p "$out_dir" || die "cannot create output directory '$out_dir'"
+fi
+
+rocprofv3 --kernel-trace --output-format csv -d "$out_dir" -- "$@"
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    exit "$rc"
+fi
+
+mapfile -t csv_files < <(find "$out_dir" -type f -name '*_kernel_trace.csv' | LC_ALL=C sort)
+if [ "${#csv_files[@]}" -eq 0 ]; then
+    echo "profile-summary: no *_kernel_trace.csv produced in $out_dir" >&2
+    exit 1
+fi
+
+summarize_csvs "${csv_files[@]}"

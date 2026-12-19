@@ -69,6 +69,7 @@ TEST_CASE("Stream and Event cross-stream synchronization and timing") {
     REQUIRE(raw_stream != nullptr);
     amiom::Stream moved_stream(std::move(extra_stream));
     CHECK(moved_stream.raw() == raw_stream);
+    // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move) -- verifies moved-from handle is nulled
     CHECK(extra_stream.raw() == nullptr);
 
     amiom::Event start(dev);
@@ -77,6 +78,7 @@ TEST_CASE("Stream and Event cross-stream synchronization and timing") {
     hipEvent_t raw_end = end.raw();
     amiom::Event moved_end(std::move(end));
     CHECK(moved_end.raw() == raw_end);
+    // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move) -- verifies moved-from handle is nulled
     CHECK(end.raw() == nullptr);
 
     // Cross-stream sync: H2D on transfer_stream -> Event::record -> compute_stream Event::wait -> D2H.

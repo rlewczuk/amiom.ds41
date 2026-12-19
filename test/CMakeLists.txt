@@ -30,3 +30,4 @@ amiom_add_test(NAME test_runtime_multigpu COMMAND test_runtime_multigpu LABEL de
 
 add_subdirectory(ops)
 add_subdirectory(perf)
+add_subdirectory(scripts)

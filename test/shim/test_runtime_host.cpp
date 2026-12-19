@@ -34,7 +34,7 @@ TEST_CASE("AMIOM_HIP_CHECK succeeds on hipSuccess and throws HipError on failure
         ++calls;
         return hipSuccess;
     };
-    CHECK_NOTHROW(AMIOM_HIP_CHECK(ok()));
+    CHECK_NOTHROW([&]() { AMIOM_HIP_CHECK(ok()); }());
     CHECK(calls == 1);
 
     auto fail = [&]() -> hipError_t {

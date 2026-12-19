@@ -11,7 +11,9 @@
 #include <doctest/doctest.h>
 
 #include <array>
+#include <bit>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <set>
 #include <span>
@@ -78,7 +80,7 @@ TEST_CASE("StorageLayout layout_name maps valid layouts and rejects invalid valu
     CHECK(amiom::layout_name(amiom::StorageLayout::RowMajor) == "RowMajor");
     CHECK(amiom::layout_name(amiom::StorageLayout::OpaquePacked) == "OpaquePacked");
 
-    const auto invalid_layout = static_cast<amiom::StorageLayout>(255);
+    const auto invalid_layout = std::bit_cast<amiom::StorageLayout>(std::uint8_t{255});
     CHECK_THROWS_AS((void)amiom::layout_name(invalid_layout), std::invalid_argument);
 }
 
@@ -163,7 +165,7 @@ TEST_CASE("DataType metadata covers all 12 native and 22 quantized types") {
     CHECK(!amiom::dtype_from_name("FP32").has_value());
     CHECK(!amiom::dtype_from_name("Q9_K").has_value());
 
-    const auto invalid_dt = static_cast<amiom::DataType>(255);
+    const auto invalid_dt = std::bit_cast<amiom::DataType>(std::uint8_t{255});
     CHECK_THROWS_AS((void)amiom::dtype_info(invalid_dt), std::invalid_argument);
     CHECK_THROWS_AS((void)amiom::dtype_name(invalid_dt), std::invalid_argument);
 }
@@ -197,7 +199,7 @@ TEST_CASE("byte_size computes native and quantized sizes and rejects invalid inp
     CHECK_THROWS_AS((void)amiom::byte_size(amiom::DataType::Q4_0, bad_zero_inner), std::invalid_argument);
 
     // Invalid DataType rejected
-    const auto invalid_dt = static_cast<amiom::DataType>(255);
+    const auto invalid_dt = std::bit_cast<amiom::DataType>(std::uint8_t{255});
     const amiom::Shape valid_shape{32};
     CHECK_THROWS_AS((void)amiom::byte_size(invalid_dt, valid_shape), std::invalid_argument);
 
