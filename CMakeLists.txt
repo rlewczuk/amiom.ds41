@@ -45,6 +45,8 @@ include(${PROJECT_SOURCE_DIR}/cmake/AmiomOptions.cmake)
 include(${PROJECT_SOURCE_DIR}/cmake/AmiomTest.cmake)
 
 find_package(hip CONFIG REQUIRED)
+find_package(hipblaslt CONFIG REQUIRED)
+find_package(rocblas CONFIG REQUIRED)
 find_package(nlohmann_json 3.11 CONFIG REQUIRED)
 
 set(_amiom_build_info_cpp "${CMAKE_BINARY_DIR}/generated/build_info.cpp")
@@ -63,12 +65,26 @@ add_custom_target(amiom_build_info ALL
 
 add_library(libamiom STATIC
     include/amiom/amiom.hpp
+    include/amiom/buffer.hpp
+    include/amiom/device.hpp
     include/amiom/dtype.hpp
+    include/amiom/error.hpp
+    include/amiom/event.hpp
+    include/amiom/graph.hpp
     include/amiom/layout.hpp
     include/amiom/shape.hpp
+    include/amiom/stream.hpp
+    include/amiom/tensor.hpp
     src/amiom.cpp
+    src/shim/buffer.cpp
+    src/shim/device.cpp
     src/shim/dtype.cpp
+    src/shim/error.cpp
+    src/shim/event.cpp
+    src/shim/graph.cpp
     src/shim/shape.cpp
+    src/shim/stream.cpp
+    src/shim/tensor.cpp
     "${_amiom_build_info_cpp}"
 )
 
@@ -88,6 +104,8 @@ target_include_directories(libamiom
 target_link_libraries(libamiom
     PUBLIC
         hip::host
+        roc::hipblaslt
+        roc::rocblas
         nlohmann_json::nlohmann_json
 )
 

@@ -15,3 +15,15 @@ amiom_add_test(NAME test_smoke_multigpu COMMAND test_smoke_multigpu LABEL device
 add_executable(test_types shim/test_types.cpp)
 target_link_libraries(test_types PRIVATE libamiom amiom_test_main)
 amiom_add_test(NAME test_types COMMAND test_types LABEL host)
+
+add_executable(test_runtime_host shim/test_runtime_host.cpp)
+target_link_libraries(test_runtime_host PRIVATE libamiom amiom_test_main)
+amiom_add_test(NAME test_runtime_host COMMAND test_runtime_host LABEL host)
+
+add_executable(test_runtime_device shim/test_runtime_device.cpp)
+target_link_libraries(test_runtime_device PRIVATE libamiom amiom_test_main)
+amiom_add_test(NAME test_runtime_device COMMAND test_runtime_device LABEL device GPUS 1)
+
+add_executable(test_runtime_multigpu shim/test_runtime_multigpu.cpp)
+target_link_libraries(test_runtime_multigpu PRIVATE libamiom amiom_test_main)
+amiom_add_test(NAME test_runtime_multigpu COMMAND test_runtime_multigpu LABEL device GPUS 2)
