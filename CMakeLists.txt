@@ -63,7 +63,12 @@ add_custom_target(amiom_build_info ALL
 
 add_library(libamiom STATIC
     include/amiom/amiom.hpp
+    include/amiom/dtype.hpp
+    include/amiom/layout.hpp
+    include/amiom/shape.hpp
     src/amiom.cpp
+    src/shim/dtype.cpp
+    src/shim/shape.cpp
     "${_amiom_build_info_cpp}"
 )
 

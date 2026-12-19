@@ -11,3 +11,7 @@ amiom_add_test(NAME test_smoke_device COMMAND test_smoke_device LABEL device GPU
 add_executable(test_smoke_multigpu test_smoke_multigpu.cpp)
 target_link_libraries(test_smoke_multigpu PRIVATE libamiom amiom_test_main)
 amiom_add_test(NAME test_smoke_multigpu COMMAND test_smoke_multigpu LABEL device GPUS 2)
+
+add_executable(test_types shim/test_types.cpp)
+target_link_libraries(test_types PRIVATE libamiom amiom_test_main)
+amiom_add_test(NAME test_types COMMAND test_types LABEL host)
