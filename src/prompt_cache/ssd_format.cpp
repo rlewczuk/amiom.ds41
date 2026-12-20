@@ -65,6 +65,11 @@ struct Writer {
             num(x);
         }
     }
+    void key(Key k) {
+        const auto at = out.size();
+        out.resize(at + 16);
+        put_key(out, at, k);
+    }
 };
 
 struct Reader {
@@ -102,6 +107,15 @@ struct Reader {
             x = num<std::int32_t>();
         }
         return v;
+    }
+    Key key() {
+        if (!ok || in.size() - at < 16) {
+            ok = false;
+            return {};
+        }
+        const Key k = get_key(in, at);
+        at += 16;
+        return k;
     }
 };
 
@@ -229,7 +243,7 @@ std::vector<std::byte> encode_entry(const Entry& e) {
     Writer w;
     w.out.resize(sizeof entry_magic);
     std::memcpy(w.out.data(), entry_magic, sizeof entry_magic);
-    w.num(format_version);
+    w.num(entry_format_version);
     w.str(e.id);
     w.str(e.group);
     w.str(e.parent);
@@ -262,6 +276,21 @@ std::vector<std::byte> encode_entry(const Entry& e) {
         w.num(static_cast<std::uint8_t>(p.kind));
         w.num(p.turn);
     }
+    w.num(static_cast<std::uint32_t>(e.below_links.size()));
+    for (const PointDagLink& l : e.below_links) {
+        w.key(l.parent);
+        w.key(l.child);
+        w.num(l.parent_position);
+        w.num(l.child_position);
+        w.num(static_cast<std::uint8_t>(l.parent_kind));
+    }
+    w.num(static_cast<std::uint32_t>(e.object_reuse.size()));
+    for (const ObjectReuse& u : e.object_reuse) {
+        w.num(static_cast<std::uint8_t>(u.kind == ObjectKind::block ? 0 : 1));
+        w.key(u.key);
+        w.num(u.use_count);
+        w.num(u.restored_count);
+    }
     const Key cs = from_hash(XXH3_128bits(w.out.data(), w.out.size()));
     const auto at = w.out.size();
     w.out.resize(at + 16);
@@ -278,7 +307,8 @@ std::optional<Entry> decode_entry(std::span<const std::byte> in) {
         return std::nullopt;
     }
     Reader r{.in = body, .at = sizeof entry_magic};
-    if (r.num<std::uint32_t>() != format_version) {
+    const auto ver = r.num<std::uint32_t>();
+    if (ver != format_version && ver != entry_format_version) {
         return std::nullopt;
     }
     Entry e;
@@ -321,6 +351,35 @@ std::optional<Entry> decode_entry(std::span<const std::byte> in) {
         }
         p.kind = static_cast<PointKind>(kind);
         p.turn = r.num<std::int32_t>();
+    }
+    if (ver == entry_format_version) {
+        e.below_links.resize(r.count(41));
+        for (PointDagLink& l : e.below_links) {
+            l.parent = r.key();
+            l.child = r.key();
+            l.parent_position = r.num<std::int32_t>();
+            l.child_position = r.num<std::int32_t>();
+            const auto kind = r.num<std::uint8_t>();
+            if (kind > static_cast<std::uint8_t>(PointKind::fork) || l.parent_position < 1 ||
+                l.child_position <= l.parent_position) {
+                r.ok = false;
+            }
+            l.parent_kind = static_cast<PointKind>(kind);
+        }
+        e.object_reuse.resize(r.count(33));
+        for (ObjectReuse& u : e.object_reuse) {
+            const auto kind = r.num<std::uint8_t>();
+            if (kind > 1) {
+                r.ok = false;
+            }
+            u.kind = kind == 0 ? ObjectKind::block : ObjectKind::point;
+            u.key = r.key();
+            u.use_count = r.num<std::uint64_t>();
+            u.restored_count = r.num<std::uint64_t>();
+            if (u.use_count < 1) {
+                r.ok = false;
+            }
+        }
     }
     if (!r.ok || r.at != body.size() || e.id.empty()) {
         return std::nullopt;

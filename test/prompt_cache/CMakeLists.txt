@@ -46,3 +46,10 @@ add_executable(test_tp_dedup_blocks test_tp_dedup_blocks.cpp)
 target_include_directories(test_tp_dedup_blocks PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(test_tp_dedup_blocks PRIVATE amiom_test_main amiom_prompt_cache amiom_deepseek_host)
 amiom_add_test(NAME host_tp_dedup_blocks COMMAND test_tp_dedup_blocks LABEL host)
+
+# Offload-aware GDSF reclamation, 8 MiB bounded async SSD spillover, and restart persistence
+# (strictly pure-host: links only amiom_test_main and amiom_prompt_cache).
+add_executable(test_gdsf_ssd_spill ssd_support.hpp support.hpp test_gdsf_ssd_spill.cpp)
+target_include_directories(test_gdsf_ssd_spill PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test_gdsf_ssd_spill PRIVATE amiom_test_main amiom_prompt_cache)
+amiom_add_test(NAME host_gdsf_and_ssd_spill COMMAND test_gdsf_ssd_spill LABEL host)

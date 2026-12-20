@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -20,11 +21,11 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 
 #include "prompt_cache/ssd_format.hpp"
 #include "prompt_cache/thread_detail.hpp"
-#include "amiom/prompt_cache/retention.hpp"
 
 namespace amiom::prompt_cache {
 
@@ -187,7 +188,9 @@ struct SsdTier::Impl final : TierHooks {
         std::int32_t position = 0;
         Payload payload;
         std::vector<std::int32_t> ids;
-        bool behind = false;  // a write-behind point: the rank check runs before writing
+        bool behind = false;        // a write-behind point: the persistable check runs before writing
+        bool spill_staged = false;  // evicted from host and charged against max_staging_bytes
+        std::uint64_t staged_charge = 0;
     };
     struct Pending {
         Job job;
@@ -243,13 +246,20 @@ struct SsdTier::Impl final : TierHooks {
     std::vector<std::deque<RecKey>> evict_order;
     double evict_order_at = -1;
     std::unordered_map<RecKey, File, RecKeyHash> files;
-    std::unordered_map<std::string, std::size_t> entry_files;  // id → dir
+    std::unordered_map<std::string, std::size_t> entry_files;                    // id → dir
+    std::unordered_map<std::string, std::array<std::byte, 16>> entry_checksums;  // id → last written .ent checksum
+    std::unordered_map<std::string, std::uint64_t> entry_gen;                    // id → mutation counter
+    std::uint64_t entry_remove_epoch = 0;                                        // bumped on every entry_removed
     std::deque<Job> now_q;
     std::unordered_map<RecKey, Pending, RecKeyHash> pending;
     std::map<std::string, Entry, std::less<>> entry_q;
     std::unordered_map<std::string, double> entry_used;  // Entry::last_used at its latest entry_changed
     std::deque<Delete> deletes;
     std::optional<RecKey> current;
+    bool current_spill_staged = false;
+    std::uint64_t current_staged_charge = 0;
+    std::uint64_t staging_bytes = 0;
+    std::uint64_t peak_staging_bytes = 0;
     bool busy = false;
     double next_start = 0;
     std::uint64_t seq = 0;
@@ -343,7 +353,7 @@ struct SsdTier::Impl final : TierHooks {
     }
 
     void scan_entries() {
-        std::map<std::string, std::pair<Entry, std::size_t>> found;
+        std::map<std::string, std::tuple<Entry, std::size_t, std::array<std::byte, 16>>> found;
         for (std::size_t i = 0; i < dirs.size(); ++i) {
             if (!dirs[i].usable) {
                 continue;
@@ -356,27 +366,33 @@ struct SsdTier::Impl final : TierHooks {
                     fs::remove(p, rm);
                     continue;
                 }
-                auto e = decode_entry(read_file(p));
+                const auto raw = read_file(p);
+                auto e = decode_entry(raw);
                 if (!e || entry_name(e->id) != p.filename().string()) {
                     fs::remove(p, rm);
                     warn("prompt_cache_entry_corrupt", "deleted corrupt prompt cache Entry file " + p.string());
                     continue;
                 }
+                std::array<std::byte, 16> cs{};
+                if (raw.size() >= 16) {
+                    std::memcpy(cs.data(), raw.data() + raw.size() - 16, 16);
+                }
                 const std::string id = e->id;
                 const auto it = found.find(id);
                 if (it == found.end()) {
-                    found.emplace(id, std::pair{std::move(*e), i});
-                } else if (e->last_used > it->second.first.last_used) {
-                    fs::remove(dirs[it->second.second].base / "entries" / p.filename(), rm);
-                    it->second = {std::move(*e), i};
+                    found.emplace(id, std::tuple{std::move(*e), i, cs});
+                } else if (e->last_used > std::get<0>(it->second).last_used) {
+                    fs::remove(dirs[std::get<1>(it->second)].base / "entries" / p.filename(), rm);
+                    it->second = {std::move(*e), i, cs};
                 } else {
                     fs::remove(p, rm);
                 }
             }
         }
         for (auto& [id, ed] : found) {
-            entry_files[id] = ed.second;
-            store.restore_entry(std::move(ed.first));
+            entry_files[id] = std::get<1>(ed);
+            entry_checksums[id] = std::get<2>(ed);
+            store.restore_entry(std::move(std::get<0>(ed)));
         }
     }
 
@@ -503,9 +519,11 @@ struct SsdTier::Impl final : TierHooks {
             .position = f.object.position,
             .payload = p,
             .ids = std::move(*ids)};
-        const bool at_once = j.kind == ObjectKind::block || std::any_of(f.refs.begin(), f.refs.end(), [](const Ref& r) {
-                                 return r.point && r.point->kind == PointKind::mark;
-                             });
+        const bool at_once =
+            j.kind == ObjectKind::block || std::any_of(f.refs.begin(), f.refs.end(), [](const Ref& r) {
+                return r.point && (r.point->kind == PointKind::mark || r.point->kind == PointKind::head ||
+                                   r.point->kind == PointKind::pre_answer || r.point->kind == PointKind::fork);
+            });
         std::vector<std::string> owners;
         for (const Ref& r : f.refs) {
             if (std::find(owners.begin(), owners.end(), r.entry->id) == owners.end()) {
@@ -528,31 +546,111 @@ struct SsdTier::Impl final : TierHooks {
         cv.notify_all();
     }
 
-    bool evicting_host(const ObjectFacts& f, const Payload&) override {
+    bool evicting_host(const ObjectFacts& f, const Payload& payload) override {
+        if ((f.object.tiers & tier_bit(Tier::ssd)) != 0) {
+            return false;
+        }
         const RecKey rk{f.object.kind, f.object.key};
+        Payload dropped_payload;
+        bool say_full = false;
+        std::uint64_t attempted = 0;
+        std::uint64_t current_staged = 0;
+        bool accepted = false;
         {
             const std::lock_guard lock(mu);
+            const auto check_and_charge = [&](std::uint64_t charge) -> bool {
+                if (charge > cfg.max_staging_bytes || staging_bytes > cfg.max_staging_bytes - charge) {
+                    ++counters.skipped_staging_full;
+                    attempted = charge;
+                    current_staged = staging_bytes;
+                    say_full = may_warn("prompt_cache_ssd_staging_full", 0);
+                    return false;
+                }
+                staging_bytes += charge;
+                if (staging_bytes > peak_staging_bytes) {
+                    peak_staging_bytes = staging_bytes;
+                }
+                return true;
+            };
+
             if (const auto it = pending.find(rk); it != pending.end()) {
-                Job j = std::move(it->second.job);
-                j.behind = true;
-                pending.erase(it);
-                now_q.push_back(std::move(j));
-            } else if (current != rk && std::none_of(now_q.begin(), now_q.end(), [&](const Job& j) {
-                           return j.kind == rk.kind && j.key == rk.key;
-                       })) {
-                return false;
+                const std::uint64_t charge = it->second.job.payload ? it->second.job.payload->charge() : 0;
+                if (check_and_charge(charge)) {
+                    Job j = std::move(it->second.job);
+                    pending.erase(it);
+                    j.behind = true;
+                    j.spill_staged = true;
+                    j.staged_charge = charge;
+                    now_q.push_back(std::move(j));
+                    accepted = true;
+                } else {
+                    dropped_payload = std::move(it->second.job.payload);
+                    pending.erase(it);
+                }
+            } else if (auto qit = std::find_if(
+                           now_q.begin(),
+                           now_q.end(),
+                           [&](const Job& j) { return j.kind == rk.kind && j.key == rk.key; });
+                       qit != now_q.end()) {
+                if (qit->spill_staged) {
+                    accepted = true;
+                } else {
+                    const std::uint64_t charge = qit->payload ? qit->payload->charge() : 0;
+                    if (check_and_charge(charge)) {
+                        qit->spill_staged = true;
+                        qit->staged_charge = charge;
+                        accepted = true;
+                    } else {
+                        dropped_payload = std::move(qit->payload);
+                        now_q.erase(qit);
+                    }
+                }
+            } else if (current == rk) {
+                if (current_spill_staged) {
+                    accepted = true;
+                } else {
+                    const std::uint64_t charge = payload ? payload->charge() : 0;
+                    if (check_and_charge(charge)) {
+                        current_spill_staged = true;
+                        current_staged_charge = charge;
+                        accepted = true;
+                    }
+                }
             }
         }
-        cv.notify_all();
-        return true;
+        dropped_payload.reset();
+        if (say_full) {
+            warn(
+                "prompt_cache_ssd_staging_full",
+                "SSD spill staging full (" + std::to_string(current_staged) + " + " + std::to_string(attempted) +
+                    " > " + std::to_string(cfg.max_staging_bytes) + " bytes): declining host spillover");
+        }
+        if (accepted) {
+            cv.notify_all();
+        }
+        return accepted;
     }
 
     void dropped(const ObjectRef& o) override {
         const RecKey rk{o.kind, o.key};
+        std::vector<Payload> drop_payloads;
         {
             const std::lock_guard lock(mu);
-            pending.erase(rk);
-            std::erase_if(now_q, [&](const Job& j) { return j.kind == rk.kind && j.key == rk.key; });
+            if (const auto pit = pending.find(rk); pit != pending.end()) {
+                drop_payloads.push_back(std::move(pit->second.job.payload));
+                pending.erase(pit);
+            }
+            for (auto it = now_q.begin(); it != now_q.end();) {
+                if (it->kind == rk.kind && it->key == rk.key) {
+                    if (it->spill_staged) {
+                        staging_bytes -= std::min(staging_bytes, it->staged_charge);
+                    }
+                    drop_payloads.push_back(std::move(it->payload));
+                    it = now_q.erase(it);
+                } else {
+                    ++it;
+                }
+            }
             if (!files.contains(rk) && current != rk) {
                 return;
             }
@@ -567,6 +665,7 @@ struct SsdTier::Impl final : TierHooks {
             if (!any_usable()) {
                 return;
             }
+            ++entry_gen[e.id];
             entry_used[e.id] = e.last_used;
             entry_q.insert_or_assign(e.id, e);
         }
@@ -576,9 +675,13 @@ struct SsdTier::Impl final : TierHooks {
     void entry_removed(std::string_view id) override {
         {
             const std::lock_guard lock(mu);
-            entry_q.erase(std::string(id));
-            entry_used.erase(std::string(id));
-            deletes.push_back({.entry = true, .id = std::string(id)});
+            ++entry_remove_epoch;
+            const std::string key(id);
+            entry_gen.erase(key);
+            entry_q.erase(key);
+            entry_used.erase(key);
+            entry_checksums.erase(key);
+            deletes.push_back({.entry = true, .id = key});
         }
         cv.notify_all();
     }
@@ -657,6 +760,8 @@ struct SsdTier::Impl final : TierHooks {
                 job = std::move(now_q.front());
                 now_q.pop_front();
                 current = RecKey{job->kind, job->key};
+                current_spill_staged = job->spill_staged;
+                current_staged_charge = job->staged_charge;
             } else {
                 entry = std::move(entry_q.begin()->second);
                 entry_q.erase(entry_q.begin());
@@ -668,6 +773,11 @@ struct SsdTier::Impl final : TierHooks {
             job.reset();
             lock.lock();
             busy = false;
+            if (current_spill_staged) {
+                staging_bytes -= std::min(staging_bytes, current_staged_charge);
+                current_spill_staged = false;
+                current_staged_charge = 0;
+            }
             current.reset();
             if (bytes > 0 && cfg.write_bytes_per_s > 0) {
                 next_start = start + static_cast<double>(bytes) / cfg.write_bytes_per_s;
@@ -687,6 +797,7 @@ struct SsdTier::Impl final : TierHooks {
                 }
                 p = dirs[it->second].base / "entries" / entry_name(d.id);
                 entry_files.erase(it);
+                entry_checksums.erase(d.id);
             } else {
                 const auto it = files.find(d.rk);
                 if (it == files.end()) {
@@ -879,7 +990,7 @@ struct SsdTier::Impl final : TierHooks {
             if (!o) {
                 return 0;
             }
-            if (o->rank <= Rank::old_segment) {  // superseded, old segment or unreferenced: never written
+            if (!o->persistable) {  // expired, unreferenced, superseded, or old segment: never written
                 if ((o->object.tiers & host_bit) == 0) {
                     store.mark(Tier::ssd, j.kind, j.key, false);
                 }
@@ -1023,6 +1134,10 @@ struct SsdTier::Impl final : TierHooks {
             }
         }
         const std::vector<std::byte> bytes = encode_entry(e);
+        std::array<std::byte, 16> cs{};
+        if (bytes.size() >= 16) {
+            std::memcpy(cs.data(), bytes.data() + bytes.size() - 16, 16);
+        }
         std::uint64_t n;
         {
             const std::lock_guard lock(mu);
@@ -1036,6 +1151,7 @@ struct SsdTier::Impl final : TierHooks {
             counters.fsyncs += fsyncs;
             if (!err) {
                 entry_files[e.id] = d;
+                entry_checksums[e.id] = cs;
                 ++counters.writes;
                 counters.written_bytes += bytes.size();
             }
@@ -1377,6 +1493,50 @@ struct SsdTier::Impl final : TierHooks {
 
     FlushResult flush() {
         const double t0 = steady_now();
+        // Refresh dirty Entry metadata (below_links, object_reuse) outside SsdTier::mu to keep Store::mu ->
+        // SsdTier::mu.
+        bool usable = false;
+        {
+            const std::lock_guard lock(mu);
+            usable = any_usable();
+        }
+        if (usable) {
+            for (const EntryInfo& summary : store.entries()) {
+                for (int attempt = 0; attempt < 4; ++attempt) {
+                    std::uint64_t gen = 0;
+                    std::uint64_t rm_epoch = 0;
+                    {
+                        const std::lock_guard lock(mu);
+                        rm_epoch = entry_remove_epoch;
+                        if (const auto git = entry_gen.find(summary.entry.id); git != entry_gen.end()) {
+                            gen = git->second;
+                        }
+                    }
+                    const auto full = store.entry(summary.entry.id);
+                    if (!full) {
+                        break;
+                    }
+                    const std::vector<std::byte> encoded = encode_entry(full->entry);
+                    if (encoded.size() < 16) {
+                        break;
+                    }
+                    std::array<std::byte, 16> cs{};
+                    std::memcpy(cs.data(), encoded.data() + encoded.size() - 16, 16);
+                    const std::lock_guard lock(mu);
+                    const auto git = entry_gen.find(full->entry.id);
+                    const std::uint64_t cur_gen = git != entry_gen.end() ? git->second : 0;
+                    if (entry_remove_epoch != rm_epoch || cur_gen != gen) {
+                        continue;  // concurrent removal or update: re-snapshot instead of clobbering/resurrecting
+                    }
+                    const auto it = entry_checksums.find(full->entry.id);
+                    if (entry_q.contains(full->entry.id) || it == entry_checksums.end() || it->second != cs) {
+                        entry_used[full->entry.id] = full->entry.last_used;
+                        entry_q.insert_or_assign(full->entry.id, full->entry);
+                    }
+                    break;
+                }
+            }
+        }
         std::unique_lock lock(mu);
         if (flushing++ == 0) {
             flush_objects = 0;
@@ -1415,6 +1575,8 @@ struct SsdTier::Impl final : TierHooks {
         for (const Job& j : now_q) {
             s.queued_bytes += j.payload->size();
         }
+        s.staging_bytes = staging_bytes;
+        s.peak_staging_bytes = peak_staging_bytes;
         return s;
     }
 
@@ -1429,6 +1591,18 @@ struct SsdTier::Impl final : TierHooks {
         if (writer.joinable()) {
             writer.join();
         }
+        std::deque<Job> dropped_now;
+        std::unordered_map<RecKey, Pending, RecKeyHash> dropped_pending;
+        {
+            const std::lock_guard lock(mu);
+            dropped_now.swap(now_q);
+            dropped_pending.swap(pending);
+            staging_bytes = 0;
+            current_spill_staged = false;
+            current_staged_charge = 0;
+        }
+        dropped_now.clear();
+        dropped_pending.clear();
         std::vector<std::uint64_t> ids;
         {
             const std::lock_guard lock(mu);

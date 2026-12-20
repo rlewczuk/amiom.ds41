@@ -58,6 +58,9 @@ struct Record {
     Key boundary;              // a point's at(⌊R/B⌋·B)
     PointKind point_kind = PointKind::prompt_end;
     bool has_point_kind = false;
+    std::uint64_t use_count = 1;
+    std::uint64_t restored_count = 0;
+    std::array<double, 2> inserted_clock{0.0, 0.0};
 };
 
 bool is_smart_hub_kind(PointKind k) {
@@ -134,6 +137,7 @@ struct State {
         std::vector<Key> below;
     };
     std::unordered_map<Key, DagEntry, KeyHash> point_dag_;
+    std::array<double, 2> inflation_clock{0.0, 0.0};
     std::uint64_t next_serial = 1;
 
     std::uint64_t evicted_bytes = 0;
@@ -251,6 +255,21 @@ struct State {
                     cnode.parent = cand;
                 }
             }
+            for (const PointDagLink& link : es->below_links) {
+                const auto pit = point_dag_.find(link.parent);
+                const auto cit = point_dag_.find(link.child);
+                if (pit == point_dag_.end() || cit == point_dag_.end() || link.parent == link.child ||
+                    pit->second.position >= cit->second.position) {
+                    continue;
+                }
+                if (dag_kind_priority(link.parent_kind) < dag_kind_priority(pit->second.kind)) {
+                    pit->second.kind = link.parent_kind;
+                }
+                DagEntry& cnode = cit->second;
+                if (!cnode.parent || point_dag_.at(*cnode.parent).position < pit->second.position) {
+                    cnode.parent = link.parent;
+                }
+            }
         }
         for (auto& [k, node] : point_dag_) {
             if (node.parent) {
@@ -322,7 +341,103 @@ struct State {
             .refs = refs_of({r.kind, r.key}),
             .below_count = below_count,
             .dag_protected = prot,
+            .use_count = r.use_count,
+            .restored_count = r.restored_count,
         };
+    }
+
+    void apply_reuse_from_refs(Record& r) const {
+        for (const Ref& ref : refs_of({r.kind, r.key})) {
+            if (!ref.entry) {
+                continue;
+            }
+            for (const ObjectReuse& u : ref.entry->object_reuse) {
+                if (u.kind == r.kind && u.key == r.key) {
+                    r.use_count = std::max(r.use_count, std::max<std::uint64_t>(1, u.use_count));
+                    r.restored_count = std::max(r.restored_count, u.restored_count);
+                }
+            }
+        }
+    }
+
+    void apply_reuse_from_entry(const EntryState& es) {
+        for (const ObjectReuse& u : es.object_reuse) {
+            if (const auto it = records.find({u.kind, u.key}); it != records.end()) {
+                it->second.use_count = std::max(it->second.use_count, std::max<std::uint64_t>(1, u.use_count));
+                it->second.restored_count = std::max(it->second.restored_count, u.restored_count);
+            }
+        }
+    }
+
+    std::vector<PointDagLink> live_below_links(const EntryState& es) const {
+        bool any_loaded = false;
+        std::unordered_set<Key, KeyHash> entry_points;
+        entry_points.reserve(es.point_keys.size());
+        for (const Key& k : es.point_keys) {
+            entry_points.insert(k);
+            if (point_dag_.contains(k)) {
+                any_loaded = true;
+            }
+        }
+        if (!any_loaded && !es.below_links.empty()) {
+            return es.below_links;
+        }
+        std::vector<PointDagLink> links;
+        for (const auto& [pk, node] : point_dag_) {
+            const bool parent_in = entry_points.contains(pk);
+            for (const Key& child_key : node.below) {
+                if (!parent_in && !entry_points.contains(child_key)) {
+                    continue;
+                }
+                const auto cit = point_dag_.find(child_key);
+                if (cit == point_dag_.end()) {
+                    continue;
+                }
+                links.push_back(
+                    PointDagLink{
+                        .parent = pk,
+                        .child = child_key,
+                        .parent_position = node.position,
+                        .child_position = cit->second.position,
+                        .parent_kind = node.kind,
+                    });
+            }
+        }
+        std::sort(links.begin(), links.end(), [](const PointDagLink& a, const PointDagLink& b) {
+            return std::tie(a.parent_position, a.child_position, a.parent, a.child) <
+                   std::tie(b.parent_position, b.child_position, b.parent, b.child);
+        });
+        return links;
+    }
+
+    std::vector<ObjectReuse> live_object_reuse(const EntryState& es) const {
+        bool any_loaded = false;
+        std::vector<ObjectReuse> out;
+        for (const RecKey& rk : named_by(es)) {
+            const auto it = records.find(rk);
+            if (it == records.end()) {
+                continue;
+            }
+            any_loaded = true;
+            if (it->second.use_count > 1 || it->second.restored_count > 0) {
+                out.push_back(
+                    ObjectReuse{
+                        .kind = rk.kind,
+                        .key = rk.key,
+                        .use_count = it->second.use_count,
+                        .restored_count = it->second.restored_count,
+                    });
+            }
+        }
+        if (!any_loaded && !es.object_reuse.empty()) {
+            return es.object_reuse;
+        }
+        return out;
+    }
+
+    void sync_entry_metadata(EntryState& es) const {
+        es.below_links = live_below_links(es);
+        es.object_reuse = live_object_reuse(es);
     }
 
     ObjectFacts facts(const Record& r) const { return facts(r, now()); }
@@ -429,12 +544,15 @@ struct State {
                     }
                 }
                 ref_entry(*es);
-                if (hooks) {
-                    hooks->entry_changed(*es);
-                }
             }
             if (rebuild_dag) {
                 rebuild_point_dag();
+            }
+            if (hooks) {
+                for (EntryState* es : owners) {
+                    sync_entry_metadata(*es);
+                    hooks->entry_changed(*es);
+                }
             }
         }
         if (hooks) {
@@ -462,6 +580,7 @@ struct State {
                 r.ids.assign(ids.begin(), ids.end());
                 r.has_ids = true;
                 r.last_used = now();
+                r.inserted_clock[0] = inflation_clock[0];
                 anchor(r, boundary);
             }
             return false;
@@ -477,6 +596,7 @@ struct State {
         r.has_ids = true;
         r.last_used = now();
         r.unreferenced_since = refs.contains(rk) ? referenced : now();
+        r.inserted_clock[0] = inflation_clock[0];
         r.serial = next_serial++;
         if (kind == ObjectKind::point) {
             for (const Ref& ref : refs_of(rk)) {
@@ -559,21 +679,45 @@ struct State {
     struct Candidate {
         int rank;
         bool dag_protected;
+        double score;
+        bool persistable;
         Record* r;
     };
 
+    double record_score(const Record& r, const ObjectFacts& f, Tier tier, double t) const {
+        const auto ti = static_cast<std::size_t>(tier);
+        return policy->score(f, tier, r.inserted_clock[ti], t);
+    }
+
+    void advance_inflation_clock(Tier tier, double score) {
+        const auto ti = static_cast<std::size_t>(tier);
+        if (std::isfinite(score) && score > inflation_clock[ti]) {
+            inflation_clock[ti] = score;
+        }
+        policy->on_evicted(tier, score);
+    }
+
     std::vector<Candidate> ordered(Tiers tier, bool skip_pinned, double t) {
+        const Tier tier_enum = tier == tier_bit(Tier::ssd) ? Tier::ssd : Tier::host;
         std::vector<Candidate> out;
         for (auto& [rk, r] : records) {
             if ((r.tiers & tier) == 0 || (skip_pinned && r.pins > 0)) {
                 continue;
             }
             const ObjectFacts f = facts(r, t);
-            out.push_back({policy->rank(f, t), f.dag_protected, &r});
+            out.push_back(
+                {policy->rank(f, t),
+                 f.dag_protected,
+                 record_score(r, f, tier_enum, t),
+                 policy->worth_persisting(f, t),
+                 &r});
         }
         std::sort(out.begin(), out.end(), [](const Candidate& a, const Candidate& b) {
             if (a.rank != b.rank) {
                 return a.rank < b.rank;
+            }
+            if (a.score != b.score) {
+                return a.score < b.score;
             }
             if (a.dag_protected != b.dag_protected) {
                 return !a.dag_protected;
@@ -592,8 +736,9 @@ struct State {
         return out;
     }
 
-    bool evict_host(Record& r, int rank, double t, bool rebuild_dag = true) {
+    bool evict_host(Record& r, int rank, double score, double t, bool rebuild_dag = true) {
         const ObjectFacts f = facts(r, t);
+        advance_inflation_clock(Tier::host, score);
         policy->evicting(f, rank, Tier::host, t);
         const bool queued = hooks && hooks->evicting_host(f, r.host);
         const Payload released = std::move(r.host);  // freed (and uncharged) here unless a Hold or writer keeps it
@@ -628,7 +773,7 @@ struct State {
         const double t = now();
         bool dag_dirty = false;
         for (const Candidate& c : ordered(host_bit, true, t)) {
-            dag_dirty |= evict_host(*c.r, c.rank, t, false);
+            dag_dirty |= evict_host(*c.r, c.rank, c.score, t, false);
             if (fits()) {
                 break;
             }
@@ -713,7 +858,7 @@ struct State {
     }
 
     // info() copies Entry member by member (to leave out the tokens): a new member must be added there too.
-    static_assert(sizeof(Entry) == 256, "Entry changed: copy its new members in info(), then update this size");
+    static_assert(sizeof(Entry) == 304, "Entry changed: copy its new members in info(), then update this size");
     EntryInfo info(const EntryState& es, bool with_tokens) const {
         EntryInfo out;
         const Entry& e = es;
@@ -730,7 +875,9 @@ struct State {
             .created = e.created,
             .last_used = e.last_used,
             .turns = e.turns,
-            .points = e.points};
+            .points = e.points,
+            .below_links = live_below_links(es),
+            .object_reuse = live_object_reuse(es)};
         out.head_tokens = static_cast<std::int32_t>(e.tokens.size());
         out.expires_at = es.expires_at;
         // Shared: another Entry names it too. The first Ref of another Entry ends the scan, so a listing over many
@@ -807,18 +954,23 @@ struct State {
             b += sizeof(EntryState) + id.size() + es->tokens.capacity() * sizeof(std::int32_t) +
                  (es->block_keys.capacity() + es->point_keys.capacity() + es->point_bounds.capacity()) * sizeof(Key) +
                  es->points.capacity() * sizeof(PointRef) + es->turns.capacity() * sizeof(TurnRecord) +
-                 es->segments.size() * sizeof(Segment) + es->marks.capacity() * sizeof(std::int32_t);
+                 es->segments.size() * sizeof(Segment) + es->marks.capacity() * sizeof(std::int32_t) +
+                 es->below_links.capacity() * sizeof(PointDagLink) + es->object_reuse.capacity() * sizeof(ObjectReuse);
         }
         return b;
     }
 
-    ObjectSummary summary(const Record& r, int rank) const {
+    ObjectSummary summary(const Record& r, int rank, double score, bool persistable) const {
         return {
             .object = ref_of(r),
             .last_used = r.last_used,
             .unreferenced_since = r.unreferenced_since,
             .rank = rank,
+            .score = score,
+            .use_count = r.use_count,
+            .restored_count = r.restored_count,
             .pinned = r.pins > 0,
+            .persistable = persistable,
             .refs = static_cast<std::int32_t>(refs_of({r.kind, r.key}).size()),
         };
     }
@@ -834,6 +986,9 @@ bool Policy::stores(std::int32_t) const { return true; }
 double Policy::expires_at(const Entry&) const { return inf; }
 double Policy::drop_at(const ObjectFacts&) const { return inf; }
 int Policy::rank(const ObjectFacts&, double) const { return 0; }
+double Policy::score(const ObjectFacts&, Tier, double, double) const { return 0.0; }
+void Policy::on_evicted(Tier, double) {}
+bool Policy::worth_persisting(const ObjectFacts&, double) const { return true; }
 void Policy::evicting(const ObjectFacts&, int, Tier, double) const {}
 
 // ---- Buffer ----
@@ -972,6 +1127,7 @@ void insert_objects(State& st, const Chain& c, std::vector<NewObject>& objects, 
         }
     }
     st.rebuild_point_dag();
+    st.sync_entry_metadata(es);
     if (st.hooks) {
         for (const RecKey& rk : fresh) {
             const Record& r = st.records.at(rk);
@@ -1078,13 +1234,32 @@ Match Store::lookup(const Chain& c, LookupOptions o) {
     m.matched_tokens = std::max(f.m * B, m.cached_tokens);
     if (o.touch) {
         const double t = st.now();
+        const auto refresh_clock = [&](Record& r) {
+            if ((r.tiers & host_bit) != 0) {
+                r.inserted_clock[0] = st.inflation_clock[0];
+            }
+            if ((r.tiers & tier_bit(Tier::ssd)) != 0) {
+                r.inserted_clock[1] = st.inflation_clock[1];
+            }
+        };
         for (Record* r : f.blocks) {
             if (r) {
                 r->last_used = t;
+                ++r->use_count;
+                refresh_clock(*r);
             }
         }
         if (f.point) {
             f.point->last_used = t;
+            ++f.point->use_count;
+            ++f.point->restored_count;
+            refresh_clock(*f.point);
+            const std::int32_t restored_blocks = f.point->position / B;
+            for (std::int32_t i = 0; i < restored_blocks && static_cast<std::size_t>(i) < f.blocks.size(); ++i) {
+                if (f.blocks[static_cast<std::size_t>(i)]) {
+                    ++f.blocks[static_cast<std::size_t>(i)]->restored_count;
+                }
+            }
         }
         ++st.lookups;
         st.hits += m.cached_tokens > 0;
@@ -1292,6 +1467,7 @@ Status Store::fork(std::string_view id, std::string_view from, Ttl ttl) {
     if (id == from) {
         s.ttl = ttl;
         s.expires_at = st.policy->expires_at(s);
+        st.sync_entry_metadata(s);
         if (st.hooks) {
             st.hooks->entry_changed(s);
         }
@@ -1311,6 +1487,7 @@ Status Store::fork(std::string_view id, std::string_view from, Ttl ttl) {
         st.ref_entry(*es);
         es->expires_at = st.policy->expires_at(*es);
         st.rebuild_point_dag();
+        st.sync_entry_metadata(*es);
         if (st.hooks) {
             st.hooks->entry_changed(*es);
         }
@@ -1334,6 +1511,7 @@ Status Store::set_ttl(std::string_view id, Ttl ttl) {
     es.ttl = ttl;
     es.last_used = st.now();
     es.expires_at = st.policy->expires_at(es);
+    st.sync_entry_metadata(es);
     if (st.hooks) {
         st.hooks->entry_changed(es);
     }
@@ -1463,9 +1641,14 @@ void Store::insert_lower(
     {
         const std::lock_guard lock(st.mu);
         const RecKey rk{kind, key};
+        const auto ti = static_cast<std::size_t>(tier);
         if (const auto it = st.records.find(rk); it != st.records.end()) {
             const Tiers prev = it->second.tiers;
+            if ((prev & tier_bit(tier)) == 0) {
+                it->second.inserted_clock[ti] = st.inflation_clock[ti];
+            }
             it->second.tiers |= tier_bit(tier);
+            st.apply_reuse_from_refs(it->second);
             if (kind == ObjectKind::point && prev == 0) {
                 st.rebuild_point_dag();
             }
@@ -1479,7 +1662,9 @@ void Store::insert_lower(
         r.tiers = tier_bit(tier);
         r.last_used = last_used;
         r.unreferenced_since = st.refs.contains(rk) ? referenced : st.now();
+        r.inserted_clock[ti] = st.inflation_clock[ti];
         r.serial = st.next_serial++;
+        st.apply_reuse_from_refs(r);
         // A point is reachable by lookup once an Entry naming it gives its boundary key.
         for (const Ref& ref : st.refs_of(rk)) {
             if (ref.point) {
@@ -1533,6 +1718,7 @@ void Store::restore_entry(Entry e) {
         const std::string id = es->id;
         st.entries.emplace(id, std::move(es));
         st.ref_entry(*p);
+        st.apply_reuse_from_entry(*p);
         p->expires_at = st.policy->expires_at(*p);
         st.rebuild_point_dag();
     }
@@ -1560,6 +1746,7 @@ Status Store::attach(Hold& hold, std::size_t i, Buffer buf) {
     r.bytes = buf.size();
     r.host = std::make_shared<const Buffer>(std::move(buf));
     r.tiers |= host_bit;
+    r.inserted_clock[0] = state_->inflation_clock[0];
     r.ids.assign(ids.begin(), ids.end());
     r.has_ids = true;
     o.host = r.host;
@@ -1592,13 +1779,24 @@ Status Store::mark(Tier tier, ObjectKind kind, Key key, bool present) {
         if (it == st.records.end()) {
             return Status::not_found;
         }
+        const auto ti = static_cast<std::size_t>(tier);
         if (present) {
             const Tiers prev = it->second.tiers;
+            if ((prev & tier_bit(tier)) == 0) {
+                it->second.inserted_clock[ti] = st.inflation_clock[ti];
+            }
             it->second.tiers |= tier_bit(tier);
             if (kind == ObjectKind::point && prev == 0) {
                 st.rebuild_point_dag();
             }
         } else {
+            const bool had_tier = (it->second.tiers & tier_bit(tier)) != 0;
+            if (had_tier) {
+                const double t = st.now();
+                const ObjectFacts f = st.facts(it->second, t);
+                const double score = st.record_score(it->second, f, tier, t);
+                st.advance_inflation_clock(tier, score);
+            }
             it->second.tiers &= static_cast<Tiers>(~tier_bit(tier));
             if (it->second.tiers == 0) {
                 st.drop_record({kind, key});
@@ -1617,7 +1815,10 @@ std::optional<ObjectSummary> Store::object(ObjectKind kind, Key key) const {
         return std::nullopt;
     }
     const double t = st.now();
-    return st.summary(it->second, st.policy->rank(st.facts(it->second, t), t));
+    const ObjectFacts f = st.facts(it->second, t);
+    const Tier tier = (it->second.tiers & host_bit) != 0 ? Tier::host : Tier::ssd;
+    return st.summary(
+        it->second, st.policy->rank(f, t), st.record_score(it->second, f, tier, t), st.policy->worth_persisting(f, t));
 }
 
 std::vector<ObjectSummary> Store::objects(Tier tier) const {
@@ -1625,7 +1826,7 @@ std::vector<ObjectSummary> Store::objects(Tier tier) const {
     const std::lock_guard lock(st.mu);
     std::vector<ObjectSummary> out;
     for (const auto& c : st.ordered(tier_bit(tier), false, st.now())) {
-        out.push_back(st.summary(*c.r, c.rank));
+        out.push_back(st.summary(*c.r, c.rank, c.score, c.persistable));
     }
     return out;
 }

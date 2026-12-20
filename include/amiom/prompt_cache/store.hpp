@@ -40,6 +40,23 @@ struct PointDagNode {
     bool dag_protected = false;  // true while any live referenced descendant exists in below[]
 };
 
+struct PointDagLink {
+    Key parent;
+    Key child;
+    std::int32_t parent_position = 0;
+    std::int32_t child_position = 0;
+    PointKind parent_kind = PointKind::prompt_end;
+    bool operator==(const PointDagLink&) const = default;
+};
+
+struct ObjectReuse {
+    ObjectKind kind = ObjectKind::block;
+    Key key;
+    std::uint64_t use_count = 1;
+    std::uint64_t restored_count = 0;
+    bool operator==(const ObjectReuse&) const = default;
+};
+
 namespace detail {
 struct PoolCounter {
     std::atomic<std::uint64_t> used{0};
@@ -149,6 +166,8 @@ struct Entry {
     double created = 0, last_used = 0;
     std::vector<TurnRecord> turns;
     std::vector<PointRef> points;
+    std::vector<PointDagLink> below_links;
+    std::vector<ObjectReuse> object_reuse;
     bool anonymous() const { return !id.empty() && id.front() == '~'; }
 };
 
@@ -201,13 +220,19 @@ struct ObjectFacts {
     std::span<const Ref> refs;
     std::uint32_t below_count = 0;
     bool dag_protected = false;
+    std::uint64_t use_count = 1;
+    std::uint64_t restored_count = 0;
 };
 
 struct ObjectSummary {
     ObjectRef object;
     double last_used = 0, unreferenced_since = 0;
     int rank = 0;
+    double score = 0.0;
+    std::uint64_t use_count = 1;
+    std::uint64_t restored_count = 0;
     bool pinned = false;
+    bool persistable = true;
     std::int32_t refs = 0;
 };
 
@@ -229,7 +254,10 @@ public:
     virtual double expires_at(const Entry&) const;           // default +inf
     virtual double drop_at(const ObjectFacts&) const;        // an unreferenced object's drop time; default +inf
     virtual int rank(const ObjectFacts&, double now) const;  // default 0; lower is evicted first
-    virtual void evicting(const ObjectFacts&, int rank, Tier, double now) const;  // logs only
+    virtual double score(const ObjectFacts&, Tier, double inflation_clock, double now) const;  // default 0.0
+    virtual void on_evicted(Tier, double score);                                               // default no-op
+    virtual bool worth_persisting(const ObjectFacts&, double now) const;                       // default true
+    virtual void evicting(const ObjectFacts&, int rank, Tier, double now) const;               // logs only
 };
 
 // The lower Tiers (006-CACHE/SSD-STORE). Called under the Store's lock: must queue, never block or call the Store.

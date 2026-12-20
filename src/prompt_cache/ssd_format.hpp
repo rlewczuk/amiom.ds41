@@ -19,6 +19,7 @@ namespace amiom::prompt_cache::ssd {
 
 constexpr std::uint64_t page = 4096;
 constexpr std::uint32_t format_version = 1;
+constexpr std::uint32_t entry_format_version = 2;
 constexpr std::size_t ids_offset = 96;  // the token ids follow the fixed header fields
 
 constexpr std::uint64_t round_up(std::uint64_t x, std::uint64_t a = page) { return (x + a - 1) / a * a; }

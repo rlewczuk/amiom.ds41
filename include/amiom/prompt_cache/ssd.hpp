@@ -61,6 +61,7 @@ struct SsdConfig {
     bool persist = true, fsync = false;          // prompt_cache.ssd.persist, .fsync
     double write_bytes_per_s = 256.0 * 1048576;  // prompt_cache.ssd.write_mib_s
     double min_free_pct = 5;                     // prompt_cache.ssd.min_free_pct: % of each dir's filesystem left free
+    std::uint64_t max_staging_bytes = 8ULL * 1024 * 1024;  // hard bound on evicted-from-host spill staging (8 MiB)
     double flush_idle_s = 30, tick_s = 1, limit_refresh_s = 10;
     std::vector<int> writer_cpus{};  // the writer's affinity, best effort; empty: the creating thread's
     std::function<FsSpace(const std::filesystem::path&)> space{};   // test seam; empty: statvfs
@@ -93,8 +94,9 @@ struct SsdDirStats {
 
 struct SsdStats {
     std::vector<SsdDirStats> dirs;
-    std::int64_t pending = 0, writes = 0, write_errors = 0, skipped_full = 0, fsyncs = 0, corrupt = 0, missing = 0;
-    std::uint64_t written_bytes = 0, queued_bytes = 0;
+    std::int64_t pending = 0, writes = 0, write_errors = 0, skipped_full = 0, skipped_staging_full = 0, fsyncs = 0,
+                 corrupt = 0, missing = 0;
+    std::uint64_t written_bytes = 0, queued_bytes = 0, staging_bytes = 0, peak_staging_bytes = 0;
 };
 
 // Must be destroyed before its Store. Lock order: the Store's lock before the Tier's; the hooks only queue.
