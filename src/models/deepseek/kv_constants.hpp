@@ -27,6 +27,15 @@ inline constexpr std::size_t kKvRowBytes = 1024;
 inline constexpr std::size_t kKeyRowBytes = 256;
 inline constexpr std::size_t kStateBytes = 4096;
 
+// kv_format = 2 (CompactFp4Fp8) row sizes and 128-row BF16 DSpark tap payload.
+inline constexpr std::size_t kCompactKvRowBytes = 288;
+inline constexpr std::size_t kCompactKeyRowBytes = 68;
+inline constexpr std::size_t kCompactSwaRowBytes = 528;
+inline constexpr std::int32_t kDsparkTapRows = 128;
+inline constexpr std::int32_t kDsparkTapLayers = 3;
+inline constexpr std::int32_t kDsparkTapDim = 5120;
+inline constexpr std::size_t kDsparkTapBytes = 3'932'160;
+
 }  // namespace kv_io
 
 }  // namespace amiom::models::deepseek

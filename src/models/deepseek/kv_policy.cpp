@@ -88,4 +88,21 @@ KvLayout device_layout() {
     return l;
 }
 
+KvLayout compact_device_layout() {
+    const KvSources& kv = kv_sources();
+    KvLayout l{.format = 2};
+    for (const auto& [layer, ratio] : kv.sources) {
+        l.sources.push_back(
+            {.layer = layer,
+             .ratio = ratio,
+             .kv_row_bytes = static_cast<std::uint32_t>(kv_io::kCompactKvRowBytes),
+             .key_row_bytes = static_cast<std::uint32_t>(kv_io::kCompactKeyRowBytes)});
+    }
+    l.ring_layers = kv.ring_layers;
+    l.ring_positions = kv.ring_positions;
+    l.ring_row_bytes = static_cast<std::uint32_t>(kv_io::kCompactSwaRowBytes);
+    l.state_bytes = static_cast<std::uint32_t>(kv_io::kStateBytes);
+    return l;
+}
+
 }  // namespace amiom::models::deepseek

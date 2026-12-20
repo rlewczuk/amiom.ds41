@@ -416,6 +416,54 @@ TEST_SUITE("host") {
         CHECK_THROWS_AS((void)small.slice_rows(4, 21, 3, all), std::invalid_argument);
     }
 
+    TEST_CASE("deepseek: compact_device_layout (kv_format = 2) and constants") {
+        CHECK(deepseek::kv_io::kCompactKvRowBytes == 288);
+        CHECK(deepseek::kv_io::kCompactKeyRowBytes == 68);
+        CHECK(deepseek::kv_io::kCompactSwaRowBytes == 528);
+        CHECK(deepseek::kv_io::kDsparkTapRows == 128);
+        CHECK(deepseek::kv_io::kDsparkTapLayers == 3);
+        CHECK(deepseek::kv_io::kDsparkTapDim == 5120);
+        CHECK(deepseek::kv_io::kDsparkTapBytes == 3'932'160);
+
+        const deepseek::KvLayout compact = deepseek::compact_device_layout();
+        CHECK(compact.format == 2);
+        REQUIRE(compact.sources.size() == 4);
+        CHECK(compact.sources[0].layer == 2);
+        CHECK(compact.sources[0].ratio == 2);
+        CHECK(compact.sources[0].kv_row_bytes == 288);
+        CHECK(compact.sources[0].key_row_bytes == 68);
+        CHECK(compact.sources[1].layer == 8);
+        CHECK(compact.sources[1].ratio == 2);
+        CHECK(compact.sources[1].kv_row_bytes == 288);
+        CHECK(compact.sources[1].key_row_bytes == 68);
+        CHECK(compact.sources[2].layer == 14);
+        CHECK(compact.sources[2].ratio == 2);
+        CHECK(compact.sources[2].kv_row_bytes == 288);
+        CHECK(compact.sources[2].key_row_bytes == 68);
+        CHECK(compact.sources[3].layer == 20);
+        CHECK(compact.sources[3].ratio == 1);
+        CHECK(compact.sources[3].kv_row_bytes == 288);
+        CHECK(compact.sources[3].key_row_bytes == 68);
+        CHECK(compact.ring_layers == 40);
+        CHECK(compact.ring_positions == 127);
+        CHECK(compact.ring_row_bytes == 528);
+        CHECK(compact.state_bytes == 4096);
+
+        const Format1Policy p2(compact);
+        CHECK(p2.format() == 2);
+        CHECK(p2.rows_bytes(0, 512) == 455'680);
+        CHECK(p2.rows_bytes(0, 512) * 4 == 1'822'720);
+        CHECK(p2.rows_bytes(0, 511) == 454'256);
+        CHECK(p2.point_bytes(0) == 2'682'240);
+        CHECK(p2.point_bytes(512) == 2'682'240);
+        CHECK(p2.point_bytes(511) == 2'694'528);
+
+        // Existing device_layout() remains kv_format = 1.
+        const Format1Policy p1(deepseek::device_layout());
+        CHECK(p1.format() == 1);
+        CHECK(p1.rows_bytes(0, 512) == 1'638'400);
+    }
+
     TEST_CASE("deepseek: KvReach rules 1-5 and refusals") {
         KvReach r1(1, kS, 0);
         r1.fed(0, 2048, false);

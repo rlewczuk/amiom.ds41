@@ -53,5 +53,6 @@ public:
 };
 
 KvLayout device_layout();
+KvLayout compact_device_layout();
 
 }  // namespace amiom::models::deepseek

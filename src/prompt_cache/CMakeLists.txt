@@ -4,6 +4,7 @@
 # host pool, and the SSD Tier's files. Host only, C++ standard library, POSIX file calls,
 # Threads::Threads and third_party/xxhash only.
 add_library(amiom_prompt_cache STATIC
+        compact_codec.cpp
         key.cpp
         key_detail.hpp
         retention.cpp
@@ -12,6 +13,7 @@ add_library(amiom_prompt_cache STATIC
         ssd_format.hpp
         store.cpp
         thread_detail.hpp
+        ${PROJECT_SOURCE_DIR}/include/amiom/prompt_cache/compact_codec.hpp
         ${PROJECT_SOURCE_DIR}/include/amiom/prompt_cache/key.hpp
         ${PROJECT_SOURCE_DIR}/include/amiom/prompt_cache/retention.hpp
         ${PROJECT_SOURCE_DIR}/include/amiom/prompt_cache/ssd.hpp

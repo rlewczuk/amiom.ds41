@@ -39,3 +39,10 @@ amiom_add_test(NAME host_prompt_cache_ssd COMMAND test_prompt_cache --test-suite
 add_executable(test_prompt_cache_race ssd_support.hpp test_ssd_race.cpp)
 target_link_libraries(test_prompt_cache_race PRIVATE amiom_test_main amiom_prompt_cache)
 amiom_add_test(NAME host_prompt_cache_ssd_race COMMAND test_prompt_cache_race LABEL host)
+
+# 1x TP-dedup Cache Block and compact Restore Point codec (pure-host; links amiom_deepseek_host
+# only to cross-check kv_format = 2 layout against Format1Policy).
+add_executable(test_tp_dedup_blocks test_tp_dedup_blocks.cpp)
+target_include_directories(test_tp_dedup_blocks PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test_tp_dedup_blocks PRIVATE amiom_test_main amiom_prompt_cache amiom_deepseek_host)
+amiom_add_test(NAME host_tp_dedup_blocks COMMAND test_tp_dedup_blocks LABEL host)
