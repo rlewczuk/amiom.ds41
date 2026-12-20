@@ -59,6 +59,22 @@ void Event::synchronize() const {
     AMIOM_HIP_CHECK(hipEventSynchronize(event_));
 }
 
+bool Event::query() const {
+    if (device_ == nullptr || event_ == nullptr) {
+        throw std::logic_error("Cannot query a moved-from amiom::Event");
+    }
+    detail::ScopedDevice guard(device_->ordinal());
+    const hipError_t err = hipEventQuery(event_);
+    if (err == hipSuccess) {
+        return true;
+    }
+    if (err == hipErrorNotReady) {
+        return false;
+    }
+    AMIOM_HIP_CHECK(err);
+    return false;
+}
+
 float Event::elapsed_ms(const Event& start, const Event& end) {
     if (start.device_ == nullptr || start.event_ == nullptr || end.device_ == nullptr || end.event_ == nullptr) {
         throw std::logic_error("Cannot compute elapsed_ms on a moved-from amiom::Event");

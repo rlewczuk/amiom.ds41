@@ -25,6 +25,7 @@ public:
     void record(Stream& stream) const;
     void wait(Stream& stream) const;
     void synchronize() const;
+    [[nodiscard]] bool query() const;
 
     [[nodiscard]] static float elapsed_ms(const Event& start, const Event& end);
 

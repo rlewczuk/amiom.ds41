@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+
+add_executable(test_expert_cache
+    test_expert_cache.cpp
+)
+
+target_include_directories(test_expert_cache
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_expert_cache
+    PRIVATE
+        amiom_test_main
+        amiom_cache
+        libamiom
+)
+
+target_compile_definitions(test_expert_cache
+    PRIVATE
+        AMIOM_TEST_TIMEOUT_FACTOR=${AMIOM_TEST_TIMEOUT_FACTOR}
+)
+
+amiom_add_test(NAME host_expert_cache COMMAND test_expert_cache --test-suite=host LABEL host)
+amiom_add_test(NAME device_expert_cache COMMAND test_expert_cache --test-suite=device LABEL device GPUS 1)
+amiom_add_test(NAME device_expert_cache_multigpu COMMAND test_expert_cache --test-suite=device_multigpu LABEL device GPUS 2)

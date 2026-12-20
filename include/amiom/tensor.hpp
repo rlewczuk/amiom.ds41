@@ -104,6 +104,9 @@ void copy_to_device(Stream& stream, std::span<const std::byte> src, Tensor& dst,
 
 void copy_to_host(Stream& stream, const Tensor& src, std::span<std::byte> dst, bool blocking = true);
 
+void copy_to_host(
+    Stream& stream, const Tensor& src, std::size_t src_byte_offset, std::span<std::byte> dst, bool blocking = true);
+
 void copy_peer(const Tensor& src, Tensor& dst, Stream& stream);
 
 template <typename T>

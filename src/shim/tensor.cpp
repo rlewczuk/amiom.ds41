@@ -128,9 +128,22 @@ void copy_to_host(Stream& stream, const Tensor& src, std::span<std::byte> dst, b
             "copy_to_host destination span size (" + std::to_string(dst.size()) +
             ") does not match source Tensor byte_size (" + std::to_string(src.byte_size()) + ")");
     }
+    copy_to_host(stream, src, 0, dst, blocking);
+}
+
+void copy_to_host(
+    Stream& stream, const Tensor& src, std::size_t src_byte_offset, std::span<std::byte> dst, bool blocking) {
+    if (!src.buffer()) {
+        throw std::invalid_argument("copy_to_host source Tensor is empty");
+    }
+    if (&stream.device() != &src.device()) {
+        throw std::invalid_argument("copy_to_host stream and source Tensor must belong to the same Device");
+    }
+    detail::validate_transfer_range(dst.size(), src_byte_offset, src.byte_size());
     if (!dst.empty()) {
         detail::ScopedDevice guard(src.device().ordinal());
-        AMIOM_HIP_CHECK(hipMemcpyAsync(dst.data(), src.data(), dst.size(), hipMemcpyDeviceToHost, stream.raw()));
+        AMIOM_HIP_CHECK(
+            hipMemcpyAsync(dst.data(), src.data() + src_byte_offset, dst.size(), hipMemcpyDeviceToHost, stream.raw()));
     }
     if (blocking) {
         stream.synchronize();

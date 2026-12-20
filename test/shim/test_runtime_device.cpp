@@ -3,6 +3,7 @@
 #include <doctest/doctest.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -306,4 +307,64 @@ TEST_CASE("Graph capture, zero-alloc replay, replacement, and release") {
     }
     CHECK_FALSE(amiom::Graph::is_capturing(stream));
     CHECK_NOTHROW(stream.synchronize());
+}
+
+TEST_CASE("Event::query reports completion non-blockingly and rejects moved-from events") {
+    amiom::Device dev(0);
+    amiom::Event ev(dev, /*enable_timing=*/false);
+
+    // Unrecorded HIP event is ready immediately.
+    CHECK(ev.query());
+
+    constexpr std::size_t kBytes = 1024;
+    std::vector<std::byte> src(kBytes, std::byte{0x5A});
+    amiom::Tensor t = amiom::create_device_tensor(amiom::Shape{kBytes}, amiom::DataType::U8, dev);
+    amiom::copy_to_device(dev.transfer_stream(), src, t);
+    ev.record(dev.transfer_stream());
+    ev.synchronize();
+    CHECK(ev.query());
+
+    amiom::Event moved(std::move(ev));
+    CHECK(moved.query());
+    // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move) -- verifies moved-from guard
+    CHECK_THROWS_AS((void)ev.query(), std::logic_error);
+}
+
+TEST_CASE("copy_to_host slice overload reads arbitrary byte subranges and validates bounds") {
+    amiom::Device dev(0);
+    constexpr std::size_t kBytes = 4096;
+    std::vector<std::byte> src(kBytes);
+    for (std::size_t i = 0; i < kBytes; ++i) {
+        src[i] = static_cast<std::byte>((i * 29u + 13u) & 0xFFu);
+    }
+
+    amiom::Tensor t = amiom::create_device_tensor(amiom::Shape{kBytes}, amiom::DataType::U8, dev);
+    amiom::copy_to_device(dev.transfer_stream(), src, t);
+    dev.transfer_stream().synchronize();
+
+    // Non-zero offset subrange readback (blocking and non-blocking).
+    std::vector<std::byte> mid(512);
+    amiom::copy_to_host(dev.transfer_stream(), t, 768, mid, /*blocking=*/true);
+    CHECK(std::equal(mid.begin(), mid.end(), src.begin() + 768));
+
+    std::vector<std::byte> tail(1024);
+    amiom::copy_to_host(dev.transfer_stream(), t, kBytes - 1024, tail, /*blocking=*/false);
+    amiom::Event done(dev, false);
+    done.record(dev.transfer_stream());
+    done.synchronize();
+    CHECK(done.query());
+    CHECK(std::equal(tail.begin(), tail.end(), src.end() - 1024));
+
+    // Zero-length slice at end offset is valid.
+    std::span<std::byte> empty_span{};
+    CHECK_NOTHROW(amiom::copy_to_host(dev.transfer_stream(), t, kBytes, empty_span, true));
+
+    // Out-of-bounds slices throw std::invalid_argument.
+    std::vector<std::byte> too_big(64);
+    CHECK_THROWS_AS(amiom::copy_to_host(dev.transfer_stream(), t, kBytes - 32, too_big, true), std::invalid_argument);
+    CHECK_THROWS_AS(amiom::copy_to_host(dev.transfer_stream(), t, kBytes + 1, empty_span, true), std::invalid_argument);
+
+    // Empty tensor throws std::invalid_argument.
+    amiom::Tensor empty_tensor;
+    CHECK_THROWS_AS(amiom::copy_to_host(dev.transfer_stream(), empty_tensor, 0, too_big, true), std::invalid_argument);
 }
