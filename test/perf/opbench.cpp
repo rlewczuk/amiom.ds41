@@ -21,6 +21,7 @@
 #include "amiom/event.hpp"
 #include "amiom/graph.hpp"
 #include "amiom/ops/add.hpp"
+#include "amiom/ops/indexer_score.hpp"
 #include "amiom/ops/linear.hpp"
 #include "amiom/ops/matmul.hpp"
 #include "amiom/ops/mhc.hpp"
@@ -820,9 +821,99 @@ void add_topk_benches(Table& out) {
     }
 }
 
+void add_indexer_score_benches(Table& out) {
+    using amiom::ops::IndexerScoreOptions;
+    using amiom::ops::kIndexCandidateBlockSize;
+    using amiom::ops::kIndexerKFp4RowBytes;
+    using amiom::ops::kIndexHeadDim;
+    using amiom::ops::kIndexNumHeads;
+
+    struct IndexerBenchSpec {
+        const char* name;
+        std::size_t rows;
+        std::size_t cols;
+        bool fp4_k;
+        bool masked;
+        bool report_flops;
+        int reps;
+    };
+
+    constexpr IndexerBenchSpec kSpecs[] = {
+        {"indexer_score/fp4-1x4096", 1u, 4096u, true, false, false, 100},
+        {"indexer_score/fp4-1x65536", 1u, 65536u, true, false, false, 50},
+        {"indexer_score/fp4_masked-1x65536", 1u, 65536u, true, true, false, 50},
+        {"indexer_score/fp4-512x4096", 512u, 4096u, true, false, true, 10},
+        {"indexer_score/bf16-1x65536", 1u, 65536u, false, false, false, 20},
+    };
+
+    for (const IndexerBenchSpec& s : kSpecs) {
+        const std::size_t num_blocks = (s.cols + kIndexCandidateBlockSize - 1u) / kIndexCandidateBlockSize;
+        const std::size_t mask_words = (num_blocks + 31u) / 32u;
+        const std::size_t q_bytes = s.rows * kIndexNumHeads * kIndexHeadDim * sizeof(std::uint16_t);
+        const std::size_t w_bytes = s.rows * kIndexNumHeads * sizeof(float);
+        const std::size_t k_row_bytes = s.fp4_k ? kIndexerKFp4RowBytes : (kIndexHeadDim * sizeof(std::uint16_t));
+        // For masked L20 bench (2048 active blocks of 8 = 16384 active keys = 25%), count actual active K bytes read.
+        const std::size_t active_cols =
+            s.masked ? std::min<std::size_t>(s.cols, 2048u * kIndexCandidateBlockSize) : s.cols;
+        const std::size_t mask_bytes = s.masked ? (s.rows * mask_words * sizeof(std::uint32_t)) : 0u;
+        const std::size_t out_elem_bytes = s.report_flops ? sizeof(std::uint16_t) : sizeof(float);
+        const std::size_t out_bytes = s.rows * s.cols * out_elem_bytes;
+        const double bytes =
+            s.report_flops
+                ? 0.0
+                : static_cast<double>(q_bytes + w_bytes + active_cols * k_row_bytes + mask_bytes + out_bytes);
+        const double flops = s.report_flops ? (2.0 * static_cast<double>(s.rows) * static_cast<double>(kIndexNumHeads) *
+                                               static_cast<double>(s.cols) * static_cast<double>(kIndexHeadDim))
+                                            : 0.0;
+
+        out.push_back(
+            Bench{
+                .name = s.name,
+                .reps = s.reps,
+                .bytes = bytes,
+                .flops = flops,
+                .make =
+                    [s, num_blocks, mask_words](amiom::Device& dev) {
+                        amiom::Tensor q = amiom::zeros(
+                            amiom::Shape{s.rows, kIndexNumHeads, kIndexHeadDim}, amiom::DataType::BF16, dev);
+                        amiom::Tensor w = amiom::zeros(amiom::Shape{s.rows, kIndexNumHeads}, amiom::DataType::F32, dev);
+                        amiom::Tensor k =
+                            s.fp4_k ? amiom::zeros(amiom::Shape{s.cols, kIndexerKFp4RowBytes}, amiom::DataType::U8, dev)
+                                    : amiom::zeros(amiom::Shape{s.cols, kIndexHeadDim}, amiom::DataType::BF16, dev);
+                        const amiom::DataType out_dt = s.report_flops ? amiom::DataType::BF16 : amiom::DataType::F32;
+                        amiom::Tensor out_t = amiom::zeros(amiom::Shape{s.rows, s.cols}, out_dt, dev);
+                        amiom::Tensor mask;
+                        if (s.masked) {
+                            std::vector<std::uint32_t> mask_host(s.rows * mask_words, 0u);
+                            // Enable 2048 evenly spaced blocks (25% density across 8192 blocks).
+                            for (std::size_t m = 0; m < s.rows; ++m) {
+                                std::size_t enabled = 0u;
+                                for (std::size_t b = 0; b < num_blocks && enabled < 2048u; b += 4u) {
+                                    mask_host[m * mask_words + (b >> 5)] |= (1u << (b & 31u));
+                                    ++enabled;
+                                }
+                            }
+                            mask = amiom::Tensor::from_vector<std::uint32_t>(
+                                mask_host, amiom::Shape{s.rows, mask_words}, amiom::DataType::U32, dev);
+                        }
+                        return Case{
+                            .run =
+                                [q, w, k, out_t, mask, masked = s.masked, &dev]() mutable {
+                                    IndexerScoreOptions opts;
+                                    opts.weight_scale = 1.0f / 64.0f;
+                                    opts.candidate_mask = masked ? &mask : nullptr;
+                                    amiom::ops::indexer_score(q, w, k, out_t, opts, &dev.compute_stream());
+                                },
+                        };
+                    },
+            });
+    }
+}
+
 Table build_benches() {
     Table table;
     add_add_benches(table);
+    add_indexer_score_benches(table);
     add_matmul_benches(table);
     add_linear_benches(table);
     add_mhc_benches(table);
