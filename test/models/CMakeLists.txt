@@ -66,3 +66,22 @@ target_link_libraries(test_kv_cache
 
 amiom_add_test(NAME host_kv_cache COMMAND test_kv_cache --test-suite=host LABEL host)
 amiom_add_test(NAME device_kv_cache COMMAND test_kv_cache --test-suite=device LABEL device GPUS 1)
+
+add_executable(test_forward_stack
+    test_forward_stack.cpp
+)
+
+target_include_directories(test_forward_stack
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+)
+
+target_link_libraries(test_forward_stack
+    PRIVATE
+        amiom_test_main
+        amiom_deepseek_model
+)
+
+amiom_add_test(NAME host_forward_stack COMMAND test_forward_stack --test-suite=host LABEL host)
+amiom_add_test(NAME device_forward_stack COMMAND test_forward_stack --test-suite=device LABEL device GPUS 1)

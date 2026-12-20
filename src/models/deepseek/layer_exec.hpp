@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include "amiom/engram/streamer.hpp"
+#include "amiom/model/backbone.hpp"
+#include "amiom/model/cold_expert_hook.hpp"
+#include "amiom/model/kv_cache.hpp"
+#include "amiom/model/step_state.hpp"
+#include "models/deepseek/backbone.hpp"
+
+namespace amiom::model::detail {
+
+void run_dense_linear_op(
+    const Tensor& a_unrounded,
+    const Tensor& a_bf16,
+    const DenseMatrixWeight& w,
+    Tensor& out,
+    RankStepBuffers& rb,
+    Stream& stream);
+
+void run_p2p_ar_all_ranks(
+    BackboneStepBuffers::State& st,
+    int world_size,
+    std::size_t rows,
+    std::size_t dim,
+    const Tensor& (*src_fn)(const RankStepBuffers&),
+    Tensor& (*dst_fn)(RankStepBuffers&));
+
+void fire_debug_tap(const DebugTapHook* debug, int layer, std::string_view point, Tensor& t);
+
+template <typename TensorAtRankFn>
+void fire_replicated_debug_tap(
+    const DebugTapHook* debug,
+    int layer,
+    std::string_view point,
+    BackboneStepBuffers::State& st,
+    int ws,
+    TensorAtRankFn&& tensor_at_rank) {
+    if (debug == nullptr || !debug->active()) {
+        return;
+    }
+    Tensor t0 = tensor_at_rank(0);
+    fire_debug_tap(debug, layer, point, t0);
+    if (ws == 4 && debug->on_point_mut) {
+        RankStepBuffers& rb0 = st.ranks[0];
+        Stream& comp0 = rb0.device->compute_stream();
+        rb0.peer_ready_event->record(comp0);
+        for (int r = 1; r < ws; ++r) {
+            RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(r)];
+            Stream& comp = rb.device->compute_stream();
+            rb0.peer_ready_event->wait(comp);
+            Tensor tr = tensor_at_rank(r);
+            copy_peer(t0, tr, comp);
+            rb.peer_ready_event->record(comp);
+            rb.peer_ready_event->wait(comp0);
+        }
+    }
+}
+
+void exec_layer_segment_a(
+    const BackboneImpl& impl,
+    int layer,
+    BackboneStepBuffers::State& st,
+    KvCache& kv_cache,
+    engram::EngramStreamer* engram,
+    const TapCaptureConfig& taps,
+    bool kv_only_for_ced,
+    const DebugTapHook* debug);
+
+void exec_layer_routing_and_cold(
+    const BackboneImpl& impl,
+    int layer,
+    BackboneStepBuffers::State& st,
+    ColdExpertHook& hook,
+    const DebugTapHook* debug);
+
+void exec_layer_segment_b(
+    const BackboneImpl& impl, int layer, BackboneStepBuffers::State& st, const DebugTapHook* debug);
+
+}  // namespace amiom::model::detail

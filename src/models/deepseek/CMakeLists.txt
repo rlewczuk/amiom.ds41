@@ -39,16 +39,25 @@ target_link_libraries(amiom_deepseek_host
         nlohmann_json::nlohmann_json
 )
 
-# Device-aware DeepSeek-V4.1-Flash model components (weight loader, sharder, FP8 repacker, KV cache).
+# Device-aware DeepSeek-V4.1-Flash model components (weight loader, sharder, FP8 repacker, KV cache, forward stack).
 # Keeps amiom_deepseek_host strictly HIP-free.
 add_library(amiom_deepseek_model STATIC
+    backbone.cpp
+    backbone.hpp
+    cold_expert_baseline.cpp
+    cold_expert_baseline.hpp
     fp8_repack.cpp
     fp8_repack.hpp
     kv_cache.cpp
     kv_cache.hpp
+    layer_exec.cpp
+    layer_exec.hpp
     weights.cpp
     weights.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/model/backbone.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/model/cold_expert_hook.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/kv_cache.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/model/step_state.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/weights.hpp
 )
 
@@ -62,6 +71,7 @@ target_include_directories(amiom_deepseek_model
 target_link_libraries(amiom_deepseek_model
     PUBLIC
         libamiom
+        amiom_engram_stream
         amiom_loader
         amiom_deepseek_host
     PRIVATE
