@@ -25,6 +25,7 @@
 #include "amiom/ops/linear.hpp"
 #include "amiom/ops/matmul.hpp"
 #include "amiom/ops/mhc.hpp"
+#include "amiom/ops/moe_mxfp4.hpp"
 #include "amiom/ops/rmsnorm.hpp"
 #include "amiom/ops/rope.hpp"
 #include "amiom/ops/rounding.hpp"
@@ -910,6 +911,126 @@ void add_indexer_score_benches(Table& out) {
     }
 }
 
+void add_moe_mxfp4_benches(Table& out) {
+    constexpr std::size_t kMxfp4BlkElems = 32u;
+    constexpr std::size_t kMxfp4BlkBytes = 17u;
+
+    struct GemmSpec {
+        const char* name;
+        std::size_t m;
+        std::size_t n;
+        std::size_t k;
+        bool is_decode;
+        int reps;
+    };
+    constexpr GemmSpec kGemmSpecs[] = {
+        {"moe_mxfp4/gemv-1x2304x5120", 1u, 2304u, 5120u, true, 50},
+        {"moe_mxfp4/gemv-1x5120x2304", 1u, 5120u, 2304u, true, 50},
+        {"moe_mxfp4/wmma-32x2304x5120", 32u, 2304u, 5120u, false, 20},
+        {"moe_mxfp4/wmma-32x5120x2304", 32u, 5120u, 2304u, false, 20},
+        {"moe_mxfp4/wmma-300x2304x5120", 300u, 2304u, 5120u, false, 10},
+        {"moe_mxfp4/wmma-300x5120x2304", 300u, 5120u, 2304u, false, 10},
+    };
+
+    for (const GemmSpec& s : kGemmSpecs) {
+        const double w_bytes = static_cast<double>(s.n * (s.k / kMxfp4BlkElems) * kMxfp4BlkBytes);
+        const double bytes = s.is_decode ? (2.0 * static_cast<double>(s.m * s.k + s.m * s.n) + w_bytes) : 0.0;
+        const double flops =
+            s.is_decode ? 0.0 : (2.0 * static_cast<double>(s.m) * static_cast<double>(s.n) * static_cast<double>(s.k));
+        out.push_back(
+            Bench{
+                .name = s.name,
+                .reps = s.reps,
+                .bytes = bytes,
+                .flops = flops,
+                .make =
+                    [m = s.m, n = s.n, k = s.k](amiom::Device& dev) {
+                        amiom::Tensor x = amiom::zeros(amiom::Shape{m, k}, amiom::DataType::BF16, dev);
+                        amiom::Tensor w = amiom::zeros(amiom::Shape{n, k}, amiom::DataType::MXFP4, dev);
+                        amiom::Tensor y = amiom::zeros(amiom::Shape{m, n}, amiom::DataType::BF16, dev);
+                        const std::size_t ws_bytes = amiom::ops::mxfp4_gemm_workspace_bytes(m, n, k);
+                        amiom::Tensor ws = amiom::create_device_tensor(
+                            amiom::Shape{ws_bytes > 0u ? ws_bytes : 256u}, amiom::DataType::U8, dev);
+                        return Case{
+                            .run =
+                                [x, w, y, ws, &dev]() mutable {
+                                    amiom::ops::mxfp4_gemm(x, w, y, &ws, &dev.compute_stream());
+                                },
+                        };
+                    },
+            });
+    }
+
+    constexpr std::size_t kDim = 5120u;
+    constexpr std::size_t kInter = 2304u;
+    constexpr std::size_t kExperts = 384u;
+    constexpr std::size_t kTopK = 6u;
+
+    struct MoeSpec {
+        const char* name;
+        std::size_t m;
+        bool is_decode;
+        int reps;
+    };
+    constexpr MoeSpec kMoeSpecs[] = {
+        {"moe_mxfp4/moe-1-e384-k6", 1u, true, 10},
+        {"moe_mxfp4/moe-64-e384-k6", 64u, false, 5},
+    };
+
+    for (const MoeSpec& s : kMoeSpecs) {
+        const double expert_bytes = 3.0 * static_cast<double>(kInter * (kDim / kMxfp4BlkElems) * kMxfp4BlkBytes);
+        const double bytes =
+            s.is_decode ? (static_cast<double>(kTopK) * expert_bytes + 4.0 * static_cast<double>(s.m * kDim)) : 0.0;
+        const double flops = s.is_decode ? 0.0
+                                         : (3.0 * 2.0 * static_cast<double>(s.m * kTopK) * static_cast<double>(kInter) *
+                                            static_cast<double>(kDim));
+        out.push_back(
+            Bench{
+                .name = s.name,
+                .reps = s.reps,
+                .bytes = bytes,
+                .flops = flops,
+                .make =
+                    [m = s.m](amiom::Device& dev) {
+                        amiom::Tensor x = amiom::zeros(amiom::Shape{m, kDim}, amiom::DataType::BF16, dev);
+                        amiom::Tensor w1 =
+                            amiom::zeros(amiom::Shape{kExperts, kInter, kDim}, amiom::DataType::MXFP4, dev);
+                        amiom::Tensor w3 =
+                            amiom::zeros(amiom::Shape{kExperts, kInter, kDim}, amiom::DataType::MXFP4, dev);
+                        amiom::Tensor w2 =
+                            amiom::zeros(amiom::Shape{kExperts, kDim, kInter}, amiom::DataType::MXFP4, dev);
+                        amiom::Tensor y = amiom::zeros(amiom::Shape{m, kDim}, amiom::DataType::BF16, dev);
+
+                        // Realistic non-zero expert_ids distribution (distinct per token, mix of hot + spread experts).
+                        std::vector<std::int32_t> hids(m * kTopK);
+                        std::vector<float> hrw(m * kTopK, 1.0f / static_cast<float>(kTopK));
+                        for (std::size_t tok = 0u; tok < m; ++tok) {
+                            for (std::size_t slot = 0u; slot < kTopK; ++slot) {
+                                const std::size_t eid = (slot < 2u) ? ((tok * 3u + slot * 7u) % 24u)
+                                                                    : ((tok * 13u + slot * 61u + 17u) % kExperts);
+                                hids[tok * kTopK + slot] = static_cast<std::int32_t>(eid);
+                            }
+                        }
+                        amiom::Tensor ids = amiom::Tensor::from_vector(
+                            std::span<const std::int32_t>{hids}, amiom::Shape{m, kTopK}, amiom::DataType::I32, dev);
+                        amiom::Tensor rw = amiom::Tensor::from_vector(
+                            std::span<const float>{hrw}, amiom::Shape{m, kTopK}, amiom::DataType::F32, dev);
+                        const std::size_t ws_bytes =
+                            amiom::ops::moe_mxfp4_workspace_bytes(m, kTopK, kDim, kInter, kExperts);
+                        amiom::Tensor ws =
+                            amiom::create_device_tensor(amiom::Shape{ws_bytes}, amiom::DataType::U8, dev);
+
+                        return Case{
+                            .run =
+                                [x, w1, w3, w2, ids, rw, y, ws, &dev]() mutable {
+                                    amiom::ops::moe_mxfp4(x, w1, w3, w2, ids, rw, y, ws, {}, &dev.compute_stream());
+                                },
+                        };
+                    },
+            });
+    }
+}
+
 Table build_benches() {
     Table table;
     add_add_benches(table);
@@ -917,6 +1038,7 @@ Table build_benches() {
     add_matmul_benches(table);
     add_linear_benches(table);
     add_mhc_benches(table);
+    add_moe_mxfp4_benches(table);
     add_rmsnorm_benches(table);
     add_rope_benches(table);
     add_rounding_benches(table);
