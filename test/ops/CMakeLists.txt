@@ -119,3 +119,10 @@ target_link_libraries(test_op_index_candidates PRIVATE libamiom amiom_test_main)
 
 amiom_add_test(NAME host_op_index_candidates COMMAND test_op_index_candidates --test-suite=host LABEL host)
 amiom_add_test(NAME device_op_index_candidates COMMAND test_op_index_candidates --test-suite=device LABEL device GPUS 1)
+
+add_executable(test_op_topk test_topk.cpp)
+target_include_directories(test_op_topk PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test_op_topk PRIVATE libamiom amiom_test_main)
+
+amiom_add_test(NAME host_op_topk COMMAND test_op_topk --test-suite=host LABEL host)
+amiom_add_test(NAME device_op_topk COMMAND test_op_topk --test-suite=device LABEL device GPUS 1)

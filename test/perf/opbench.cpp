@@ -8,11 +8,14 @@
 #include <functional>
 #include <iostream>
 #include <numeric>
+#include <random>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "amiom/amiom.hpp"
+#include "amiom/bf16.hpp"
 #include "amiom/device.hpp"
 #include "amiom/dtype.hpp"
 #include "amiom/event.hpp"
@@ -25,6 +28,7 @@
 #include "amiom/ops/rope.hpp"
 #include "amiom/ops/rounding.hpp"
 #include "amiom/ops/silu_glu.hpp"
+#include "amiom/ops/topk.hpp"
 #include "amiom/shape.hpp"
 #include "amiom/stream.hpp"
 #include "amiom/tensor.hpp"
@@ -726,6 +730,96 @@ void add_rmsnorm_benches(Table& out) {
     }
 }
 
+void add_topk_benches(Table& out) {
+    struct TopkBenchSpec {
+        const char* name;
+        amiom::DataType dtype;
+        std::size_t rows;
+        std::size_t cols;
+        std::size_t k;
+        bool masked;
+        int reps;
+    };
+    constexpr TopkBenchSpec kSpecs[] = {
+        {"topk/f32-1x4096-k512", amiom::DataType::F32, 1u, 4096u, 512u, false, 100},
+        {"topk/f32-1x65536-k512", amiom::DataType::F32, 1u, 65536u, 512u, false, 50},
+        {"topk/f32-1x131072-k512", amiom::DataType::F32, 1u, 131072u, 512u, false, 50},
+        {"topk/f32_masked-1x131072-k512", amiom::DataType::F32, 1u, 131072u, 512u, true, 50},
+        {"topk/bf16-64x4096-k512", amiom::DataType::BF16, 64u, 4096u, 512u, false, 20},
+    };
+
+    for (const TopkBenchSpec& s : kSpecs) {
+        const std::size_t elem_bytes = amiom::dtype_info(s.dtype).block_bytes;
+        const std::size_t num_blocks =
+            (s.cols + amiom::ops::kDefaultTopkBlockSize - 1u) / amiom::ops::kDefaultTopkBlockSize;
+        const std::size_t mask_words = (num_blocks + 31u) / 32u;
+        const std::size_t mask_bytes = s.masked ? (s.rows * mask_words * sizeof(std::uint32_t)) : 0u;
+        const double bytes =
+            static_cast<double>(s.rows * s.cols * elem_bytes + mask_bytes + s.rows * s.k * sizeof(std::int32_t));
+        out.push_back(
+            Bench{
+                .name = s.name,
+                .reps = s.reps,
+                .bytes = bytes,
+                .flops = 0.0,
+                .make =
+                    [s, mask_words](amiom::Device& dev) {
+                        std::mt19937 rng(0x51A7C0DEu ^ static_cast<std::uint32_t>(s.cols));
+                        std::uniform_real_distribution<float> dist(-20.0f, 20.0f);
+                        const std::size_t numel = s.rows * s.cols;
+                        amiom::Tensor scores;
+                        if (s.dtype == amiom::DataType::F32) {
+                            std::vector<float> host(numel);
+                            for (float& v : host) {
+                                v = dist(rng);
+                            }
+                            scores = amiom::Tensor::from_vector(
+                                std::span<const float>{host}, amiom::Shape{s.rows, s.cols}, s.dtype, dev);
+                        } else {
+                            std::vector<amiom::BFloat16> host(numel);
+                            for (amiom::BFloat16& v : host) {
+                                v = amiom::BFloat16::from_float_rne(dist(rng));
+                            }
+                            scores = amiom::Tensor::from_vector(
+                                std::span<const amiom::BFloat16>{host}, amiom::Shape{s.rows, s.cols}, s.dtype, dev);
+                        }
+
+                        amiom::Tensor out_t = amiom::zeros(amiom::Shape{s.rows, s.k}, amiom::DataType::I32, dev);
+                        const std::size_t scr_bytes = amiom::ops::index_topk_scratch_bytes(s.rows, s.cols, s.k);
+                        amiom::Tensor scratch = amiom::create_device_tensor(
+                            amiom::Shape{scr_bytes > 0u ? scr_bytes : 64u}, amiom::DataType::U8, dev);
+
+                        amiom::Tensor mask;
+                        if (s.masked) {
+                            // 4 bits per 32-bit word * 512 words = 2048 active blocks (L20 candidate mask density).
+                            std::vector<std::uint32_t> mask_host(s.rows * mask_words, 0x11111111u);
+                            mask = amiom::Tensor::from_vector(
+                                std::span<const std::uint32_t>{mask_host},
+                                amiom::Shape{s.rows, mask_words},
+                                amiom::DataType::U32,
+                                dev);
+                        }
+
+                        return Case{
+                            .run =
+                                [scores, out_t, scratch, mask, scr_bytes, masked = s.masked, &dev]() mutable {
+                                    amiom::ops::TopkOptions opts{};
+                                    if (masked) {
+                                        opts.candidate_mask = &mask;
+                                    }
+                                    amiom::ops::index_topk(
+                                        scores,
+                                        out_t,
+                                        opts,
+                                        scr_bytes > 0u ? &scratch : nullptr,
+                                        &dev.compute_stream());
+                                },
+                        };
+                    },
+            });
+    }
+}
+
 Table build_benches() {
     Table table;
     add_add_benches(table);
@@ -736,6 +830,7 @@ Table build_benches() {
     add_rope_benches(table);
     add_rounding_benches(table);
     add_silu_glu_benches(table);
+    add_topk_benches(table);
     return table;
 }
 
