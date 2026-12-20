@@ -22,6 +22,7 @@
 #include "models/deepseek/kv_policy.hpp"
 #include "amiom/engine/backend.hpp"
 #include "amiom/engine/codec.hpp"
+#include "amiom/engine/prefill_coalescer.hpp"
 #include "amiom/engine/smart_points.hpp"
 #include "amiom/prompt_cache/key.hpp"
 #include "amiom/prompt_cache/retention.hpp"
@@ -223,6 +224,24 @@ public:
     // Any thread: the lowest idle Session whose fed ids are the head's KV rows, tokens[0, kv_tokens). A running
     // Session holds only its restored rows and is never resident.
     std::optional<std::int32_t> resident(std::span<const std::int32_t> tokens, std::int32_t kv_tokens) const;
+
+    // Prefill coalescing (PREFILL-COALESCING): publishes missing 512-token Cache Blocks [0, shared_prefix_tokens) and
+    // the Restore Point at shared_prefix_tokens under ExactnessGuard alignment, returning an atomically pinned Hold.
+    // Returns an empty Hold if alignment/reachability fails or the host Tier lacks room.
+    prompt_cache::Hold publish_shared_prefix(
+        Backend& backend,
+        std::int32_t session,
+        std::span<const std::int32_t> prefix_tokens,
+        std::int64_t shared_prefix_tokens);
+
+    // Restores a woken coalesced follower (or promoted leader) from its pinned CoalesceAttach Hold into `session`,
+    // validating ExactnessGuard contiguity and payload sizes, writing KV rows + Restore Point, and publishing Resident.
+    bool restore_from_hold(
+        Backend& backend,
+        std::int32_t session,
+        std::span<const std::int32_t> prompt,
+        const CoalesceAttach& attach,
+        std::uint64_t admission);
 
     // cache.check_render (006-CACHE/RENDER-CHECK/CHECK-ENGINE): the last turn end() committed to a named Entry.
     struct LastTurn {

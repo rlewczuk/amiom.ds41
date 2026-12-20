@@ -229,6 +229,9 @@ std::optional<std::int32_t> MultiSessionScheduler::admit(
         .fed = restored_pos,
         .cut_boundary = cut_boundary,
         .waiting = false,
+        .coalesce_registered = false,
+        .coalesce_woken = false,
+        .coalesce_role = CoalesceRole::standalone,
         .ready_since = impl_->step_counter,
     };
     ++impl_->active_count;
@@ -237,9 +240,28 @@ std::optional<std::int32_t> MultiSessionScheduler::admit(
 
 void MultiSessionScheduler::release(std::int32_t session) {
     Impl::SessionSlot& slot = impl_->active_slot(session, "MultiSessionScheduler::release");
+    const std::uint64_t rid = slot.request_id;
+    const bool was_reg = slot.coalesce_registered;
     slot = Impl::SessionSlot{};
     impl_->used[static_cast<std::size_t>(session)] = false;
     --impl_->active_count;
+    if (impl_->coalescer != nullptr && was_reg) {
+        impl_->coalescer->cancel(rid);
+    }
+}
+
+void MultiSessionScheduler::advance_restored(std::int32_t session, std::int64_t restored_pos) {
+    Impl::SessionSlot& slot = impl_->active_slot(session, "MultiSessionScheduler::advance_restored");
+    if (restored_pos < slot.fed || restored_pos > slot.prompt_tokens) {
+        throw std::invalid_argument(
+            "MultiSessionScheduler::advance_restored: restored_pos (" + std::to_string(restored_pos) + ") outside [" +
+            std::to_string(slot.fed) + ", " + std::to_string(slot.prompt_tokens) + "]");
+    }
+    slot.fed = restored_pos;
+    slot.ready_since = impl_->step_counter;
+    if (slot.cut_boundary && slot.fed >= *slot.cut_boundary) {
+        slot.cut_boundary.reset();
+    }
 }
 
 void MultiSessionScheduler::set_waiting(std::int32_t session, bool waiting) {
@@ -252,6 +274,73 @@ void MultiSessionScheduler::set_cut_boundary(std::int32_t session, std::optional
             "MultiSessionScheduler::set_cut_boundary: boundary must be positive, got " + std::to_string(*boundary));
     }
     impl_->active_slot(session, "MultiSessionScheduler::set_cut_boundary").cut_boundary = boundary;
+}
+
+void MultiSessionScheduler::set_prefill_coalescer(PrefillCoalescer* coalescer) { impl_->coalescer = coalescer; }
+
+std::optional<CoalescedAdmission> MultiSessionScheduler::admit_with_coalescing(
+    std::uint64_t request_id,
+    std::span<const std::int32_t> tokens,
+    std::int64_t restored_pos,
+    std::optional<std::int64_t> cut_boundary) {
+    const std::optional<std::int32_t> session =
+        admit(request_id, static_cast<std::int64_t>(tokens.size()), restored_pos, cut_boundary);
+    if (!session) {
+        return std::nullopt;
+    }
+    if (impl_->coalescer == nullptr) {
+        return CoalescedAdmission{
+            .session = *session,
+            .decision = CoalesceDecision{.role = CoalesceRole::standalone},
+        };
+    }
+
+    CoalesceDecision dec;
+    try {
+        dec = impl_->coalescer->register_inflight(request_id, tokens, restored_pos);
+    } catch (...) {
+        release(*session);
+        throw;
+    }
+
+    Impl::SessionSlot& slot = impl_->slots[static_cast<std::size_t>(*session)];
+    slot.coalesce_registered = dec.role != CoalesceRole::standalone;
+    slot.coalesce_role = dec.role;
+    if (dec.role == CoalesceRole::follower) {
+        slot.waiting = true;
+    }
+    return CoalescedAdmission{.session = *session, .decision = dec};
+}
+
+std::vector<CoalescedWake> MultiSessionScheduler::poll_coalesced_followers() {
+    std::vector<CoalescedWake> woken;
+    if (impl_->coalescer == nullptr) {
+        return woken;
+    }
+    for (std::int32_t s = 0; s < impl_->cfg.max_sessions; ++s) {
+        Impl::SessionSlot& slot = impl_->slots[static_cast<std::size_t>(s)];
+        if (!slot.active || !slot.waiting || slot.coalesce_woken || slot.coalesce_role != CoalesceRole::follower) {
+            continue;
+        }
+        CoalesceAttach att = impl_->coalescer->poll_attach(slot.request_id);
+        if (att.state == AttachState::waiting) {
+            continue;
+        }
+        slot.coalesce_woken = true;
+        if (att.state == AttachState::promoted_to_leader) {
+            slot.coalesce_role = CoalesceRole::leader;
+        } else if (att.state == AttachState::fallback_standalone) {
+            slot.coalesce_role = CoalesceRole::standalone;
+            slot.waiting = false;
+        }
+        woken.push_back(
+            CoalescedWake{
+                .session = s,
+                .request_id = slot.request_id,
+                .attach = std::move(att),
+            });
+    }
+    return woken;
 }
 
 void MultiSessionScheduler::set_ragged_draft_hook(DraftLengthFn fn) { impl_->draft_hook = std::move(fn); }
@@ -294,6 +383,12 @@ ScheduledStep MultiSessionScheduler::next_step() {
             std::int64_t end_limit = slot.prompt_tokens;
             if (slot.cut_boundary && *slot.cut_boundary > slot.fed) {
                 end_limit = std::min(end_limit, *slot.cut_boundary);
+            }
+            if (impl_->coalescer != nullptr) {
+                if (const auto target = impl_->coalescer->leader_target_boundary(slot.request_id);
+                    target && *target > slot.fed) {
+                    end_limit = std::min(end_limit, *target);
+                }
             }
             lane.chunk = end_limit - slot.fed;
         } else {

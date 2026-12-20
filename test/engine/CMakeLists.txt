@@ -119,8 +119,27 @@ amiom_add_test(NAME host_smart_points_and_keys
                COMMAND test_smart_points_and_keys
                LABEL host)
 
+# Pure-host PrefillCoalescer test executable: links only amiom_engine + amiom_prompt_cache (proves HIP-free isolation).
+add_executable(test_prefill_coalescing_host test_prefill_coalescing.cpp)
+target_include_directories(test_prefill_coalescing_host
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(test_prefill_coalescing_host
+    PRIVATE
+        amiom_test_main
+        amiom_engine
+        amiom_prompt_cache
+)
+amiom_add_test(NAME host_prefill_coalescing
+               COMMAND test_prefill_coalescing_host --test-suite=host
+               LABEL host)
+
 # 1-GPU device test executable for MultiSessionRunner (links amiom_engine_device).
-add_executable(test_multi_session_sched_device test_multi_session_sched.cpp)
+add_executable(test_multi_session_sched_device
+    test_multi_session_sched.cpp
+    support/synthetic_6l_fixture.hpp
+)
 target_compile_definitions(test_multi_session_sched_device PRIVATE AMIOM_WITH_DEVICE_RUNNER)
 target_link_libraries(test_multi_session_sched_device
     PRIVATE
@@ -129,4 +148,24 @@ target_link_libraries(test_multi_session_sched_device
 )
 amiom_add_test(NAME device_multi_session_sched
                COMMAND test_multi_session_sched_device --test-suite=device
+               LABEL device GPUS 1)
+
+# 1-GPU device test executable for PrefillCoalescer + MultiSessionRunner (links amiom_engine_device).
+add_executable(test_prefill_coalescing_device
+    test_prefill_coalescing.cpp
+    support/synthetic_6l_fixture.hpp
+)
+target_include_directories(test_prefill_coalescing_device
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+target_compile_definitions(test_prefill_coalescing_device PRIVATE AMIOM_WITH_DEVICE_RUNNER)
+target_link_libraries(test_prefill_coalescing_device
+    PRIVATE
+        amiom_test_main
+        amiom_engine_device
+        amiom_prompt_cache
+)
+amiom_add_test(NAME device_prefill_coalescing
+               COMMAND test_prefill_coalescing_device --test-suite=device
                LABEL device GPUS 1)

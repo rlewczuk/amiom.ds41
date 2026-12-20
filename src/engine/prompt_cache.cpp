@@ -1029,4 +1029,172 @@ std::optional<std::int32_t> PromptCache::resident(std::span<const std::int32_t> 
     return std::nullopt;
 }
 
+prompt_cache::Hold PromptCache::publish_shared_prefix(
+    Backend& backend,
+    std::int32_t session,
+    std::span<const std::int32_t> prefix_tokens,
+    std::int64_t shared_prefix_tokens) {
+    if (shared_prefix_tokens < kBlock || shared_prefix_tokens % kBlock != 0 ||
+        shared_prefix_tokens > static_cast<std::int64_t>(prefix_tokens.size())) {
+        return {};
+    }
+    if (smart_cfg_ && smart_cfg_->strict_exactness) {
+        if (!ExactnessGuard::is_valid_align(smart_cfg_->prefill_m_align, kBlock) ||
+            !ExactnessGuard::is_m_aligned(shared_prefix_tokens, smart_cfg_->prefill_m_align)) {
+            return {};
+        }
+    }
+    const std::int64_t F = backend.position(session);
+    if (shared_prefix_tokens > F || shared_prefix_tokens < backend.point_reach(session) ||
+        !policy_.readable(shared_prefix_tokens, F)) {
+        return {};
+    }
+
+    const pc::Chain chain(store_->ns(), prefix_tokens.first(static_cast<std::size_t>(shared_prefix_tokens)));
+    constexpr pc::Tiers host_bit = pc::tier_bit(pc::Tier::host);
+
+    // Attempt 0 reuses already-resident host blocks/point; if tight host_bytes pressure self-evicted an
+    // unpinned prefix object during allocate(), attempt 1 re-reads all unpinned prefix objects fresh.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const bool reuse_unpinned = (attempt == 0);
+        bool skipped_unpinned = false;
+        std::vector<pc::NewObject> objects;
+
+        for (std::int64_t end_pos = kBlock; end_pos <= shared_prefix_tokens; end_pos += kBlock) {
+            const pc::Key key = chain.at(static_cast<std::int32_t>(end_pos));
+            if (const auto existing = store_->object(pc::ObjectKind::block, key);
+                existing && existing->object.host && (existing->object.tiers & host_bit) != 0) {
+                if (existing->pinned || reuse_unpinned) {
+                    skipped_unpinned = skipped_unpinned || !existing->pinned;
+                    continue;
+                }
+            }
+            std::optional<pc::Buffer> buf = store_->allocate(policy_.rows_bytes(end_pos - kBlock, end_pos));
+            if (!buf) {
+                return {};
+            }
+            backend.read_rows(session, end_pos - kBlock, end_pos, buf->span());
+            objects.push_back(
+                pc::NewObject{
+                    .kind = pc::ObjectKind::block,
+                    .position = static_cast<std::int32_t>(end_pos),
+                    .payload = std::move(*buf),
+                });
+        }
+
+        const pc::Key pt_key = chain.at(static_cast<std::int32_t>(shared_prefix_tokens));
+        bool need_point = true;
+        if (const auto existing = store_->object(pc::ObjectKind::point, pt_key);
+            existing && existing->object.host && (existing->object.tiers & host_bit) != 0) {
+            if (existing->pinned || reuse_unpinned) {
+                skipped_unpinned = skipped_unpinned || !existing->pinned;
+                need_point = false;
+            }
+        }
+        if (need_point) {
+            const std::uint64_t ring = policy_.point_bytes(shared_prefix_tokens);
+            std::optional<pc::Buffer> buf =
+                store_->allocate(point_payload_bytes(policy_, shared_prefix_tokens, kBlock));
+            if (!buf) {
+                return {};
+            }
+            backend.read_point(session, shared_prefix_tokens, buf->span().first(ring));
+            objects.push_back(
+                pc::NewObject{
+                    .kind = pc::ObjectKind::point,
+                    .position = static_cast<std::int32_t>(shared_prefix_tokens),
+                    .payload = std::move(*buf),
+                });
+        }
+
+        pc::Hold hold =
+            store_->publish_pinned(chain, static_cast<std::int32_t>(shared_prefix_tokens), std::move(objects));
+        if (!hold.empty() || !skipped_unpinned) {
+            return hold;
+        }
+    }
+    return {};
+}
+
+bool PromptCache::restore_from_hold(
+    Backend& backend,
+    std::int32_t session,
+    std::span<const std::int32_t> prompt,
+    const CoalesceAttach& attach,
+    std::uint64_t admission) {
+    if ((attach.state != AttachState::ready && attach.state != AttachState::promoted_to_leader) ||
+        attach.hold == nullptr || attach.hold->empty()) {
+        return false;
+    }
+    const std::int64_t R = attach.attach_position;
+    if (R < kBlock || R % kBlock != 0 || R > static_cast<std::int64_t>(prompt.size())) {
+        return false;
+    }
+    if (smart_cfg_ && smart_cfg_->strict_exactness) {
+        if (!ExactnessGuard::is_valid_align(smart_cfg_->prefill_m_align, kBlock) ||
+            !ExactnessGuard::is_m_aligned(R, smart_cfg_->prefill_m_align)) {
+            return false;
+        }
+    }
+    if (!policy_.readable(R, R) || !ExactnessGuard::has_contiguous_blocks(*attach.hold, 0, R, kBlock)) {
+        return false;
+    }
+
+    const auto objects = attach.hold->objects();
+    const pc::ObjectRef* point_obj = nullptr;
+    for (std::size_t i = 0; i < objects.size(); ++i) {
+        const pc::ObjectRef& o = objects[i];
+        if (o.kind == pc::ObjectKind::block) {
+            if (o.position < kBlock || o.position > R || (o.position % kBlock) != 0) {
+                return false;
+            }
+            const std::uint64_t want = policy_.rows_bytes(o.position - kBlock, o.position);
+            if (!o.host || o.host->size() != want ||
+                !std::ranges::equal(
+                    attach.hold->tokens(i), prompt.subspan(static_cast<std::size_t>(o.position - kBlock), kBlock))) {
+                return false;
+            }
+        } else {
+            if (o.position < 1 || o.position > R) {
+                return false;
+            }
+            const std::uint64_t want = point_payload_bytes(policy_, o.position, kBlock);
+            if (!o.host || o.host->size() != want) {
+                return false;
+            }
+            if (o.position == R) {
+                point_obj = &o;
+            }
+        }
+    }
+    if (point_obj == nullptr) {
+        return false;
+    }
+
+    {
+        const std::lock_guard lock(resident_mutex_);
+        residents_.at(static_cast<std::size_t>(session)).busy = true;
+    }
+    for (const pc::ObjectRef& o : objects) {
+        if (o.kind == pc::ObjectKind::block) {
+            backend.write_rows(session, o.position - kBlock, o.position, o.host->span());
+        }
+    }
+    const std::int64_t from = std::max<std::int64_t>(0, R - restore_ids_);
+    const auto tail = prompt.subspan(static_cast<std::size_t>(from), static_cast<std::size_t>(R - from));
+    const std::span<const std::byte> ring = point_obj->host->span().first(policy_.point_bytes(R));
+    backend.restore(session, R, tail, ring);
+
+    const auto tokens = prompt.first(static_cast<std::size_t>(R));
+    publish(
+        session,
+        {.tokens = std::make_shared<const std::vector<std::int32_t>>(tokens.begin(), tokens.end()),
+         .position = R,
+         .reach = backend.point_reach(session),
+         .busy = true,
+         .last_used = static_cast<std::int64_t>(admission),
+         .stored = 0});
+    return true;
+}
+
 }  // namespace amiom::engine::detail

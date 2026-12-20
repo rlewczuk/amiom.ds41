@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "amiom/engine/backend.hpp"
+#include "amiom/engine/prefill_coalescer.hpp"
 
 namespace amiom::engine {
 
@@ -73,6 +74,17 @@ struct MultiSessionSchedulerConfig {
     bool reproducible_mode = false;
 };
 
+struct CoalescedAdmission {
+    std::int32_t session = -1;
+    CoalesceDecision decision{};
+};
+
+struct CoalescedWake {
+    std::int32_t session = -1;
+    std::uint64_t request_id = 0;
+    CoalesceAttach attach{};
+};
+
 class MultiSessionScheduler {
 public:
     explicit MultiSessionScheduler(const MultiSessionSchedulerConfig& cfg);
@@ -92,8 +104,16 @@ public:
         std::int64_t restored_pos = 0,
         std::optional<std::int64_t> cut_boundary = std::nullopt);
     void release(std::int32_t session);
+    void advance_restored(std::int32_t session, std::int64_t restored_pos);
     void set_waiting(std::int32_t session, bool waiting);  // PREFILL-COALESCING follower pause
     void set_cut_boundary(std::int32_t session, std::optional<std::int64_t> boundary);
+    void set_prefill_coalescer(PrefillCoalescer* coalescer);
+    [[nodiscard]] std::optional<CoalescedAdmission> admit_with_coalescing(
+        std::uint64_t request_id,
+        std::span<const std::int32_t> tokens,
+        std::int64_t restored_pos = 0,
+        std::optional<std::int64_t> cut_boundary = std::nullopt);
+    [[nodiscard]] std::vector<CoalescedWake> poll_coalesced_followers();
     void set_ragged_draft_hook(DraftLengthFn fn);  // DSPARK-MTP ragged Draft Length (0..5)
     [[nodiscard]] std::int32_t active_session_count() const;
     [[nodiscard]] std::int32_t active_decoder_count() const;

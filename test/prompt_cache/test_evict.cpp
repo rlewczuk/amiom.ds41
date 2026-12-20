@@ -2,7 +2,9 @@
 
 #include <map>
 #include <random>
+#include <stdexcept>
 
+#include "amiom/prompt_cache/retention.hpp"
 #include "support.hpp"
 
 using namespace amiom::prompt_cache;
@@ -131,4 +133,171 @@ TEST_CASE("eviction: a pool of 40 objects filled with 200 over 5 chains evicts L
         }
     }
     CHECK(hooks.stored_count == 200);
+}
+
+TEST_CASE("publish_pinned: atomically pins below min_tokens, survives pressure, and evicts once Hold drops") {
+    Clock clock;
+    const std::int32_t block_toks = 512;
+    const Key ns = namespace_key({.files = {{"m", "01"}}, .host_form = "test", .block_tokens = block_toks});
+    // Pool holds exactly 4 objects (4 * charge): 2 pinned (block@512 + point@512) + 2 headroom.
+    Store s(
+        ns,
+        Config{.host_bytes = 4 * charge, .block_tokens = block_toks, .now = clock.fn(), .sweeper = false},
+        std::make_unique<RetentionPolicy>(RetentionConfig{.min_tokens = 1024}));
+    Recorder hooks;
+    s.set_hooks(&hooks);
+
+    const Chain c(ns, ids(1024, 1));
+    // Validation rejects off-boundary, zero, or out-of-range positions.
+    CHECK_THROWS_AS((void)s.publish_pinned(c, 0, {}), std::invalid_argument);
+    CHECK_THROWS_AS((void)s.publish_pinned(c, 256, {}), std::invalid_argument);
+    CHECK_THROWS_AS((void)s.publish_pinned(c, 1536, {}), std::invalid_argument);
+
+    // Publish P_shared = 512 (< min_tokens = 1024): succeeds without polluting entries().
+    std::vector<NewObject> objs;
+    objs.push_back({.kind = ObjectKind::block, .position = 512, .payload = buffer(s)});
+    objs.push_back({.kind = ObjectKind::point, .position = 512, .payload = buffer(s)});
+    std::optional<Hold> hold = s.publish_pinned(c, 512, std::move(objs));
+    REQUIRE_FALSE(hold->empty());
+    REQUIRE(hold->objects().size() == 2u);
+    CHECK(hold->objects()[0].kind == ObjectKind::block);
+    CHECK(hold->objects()[0].position == 512);
+    CHECK(hold->objects()[0].host != nullptr);
+    CHECK(hold->tokens(0).size() == 512u);
+    CHECK(hold->objects()[1].kind == ObjectKind::point);
+    CHECK(hold->objects()[1].position == 512);
+    CHECK(hold->objects()[1].host != nullptr);
+    CHECK(hold->tokens(1).empty());
+    CHECK(s.entries().empty());
+    CHECK(hooks.stored_count == 2);
+    REQUIRE(s.object(ObjectKind::block, c.at(512)).has_value());
+    CHECK(s.object(ObjectKind::block, c.at(512))->pinned);
+    REQUIRE(s.object(ObjectKind::point, c.at(512)).has_value());
+    CHECK(s.object(ObjectKind::point, c.at(512))->pinned);
+
+    // Unrelated allocations/commits fill the remaining 2 slots and try to force eviction:
+    // pinned block@512 and point@512 stay resident and untouched.
+    const Chain other(ns, ids(1024, 90000));
+    clock.t += 1;
+    std::vector<Buffer> live;
+    live.push_back(buffer(s));
+    live.push_back(buffer(s));
+    CHECK_FALSE(s.allocate(1).has_value());  // all 4 slots occupied (2 pinned + 2 live)
+    live.clear();
+
+    // Commit an unrelated 1024-token entry with 1 block + 1 point (2 slots), then push 2 more allocations.
+    {
+        Turn t{.id = "other", .chain = &other, .prompt_tokens = 1024, .kv_tokens = 1024};
+        t.objects.push_back({.kind = ObjectKind::block, .position = 512, .payload = buffer(s)});
+        t.points.push_back({.position = 512, .kind = PointKind::prompt_end});
+        t.objects.push_back({.kind = ObjectKind::point, .position = 512, .payload = buffer(s)});
+        s.commit(std::move(t));
+    }
+    clock.t += 1;
+    live.push_back(buffer(s));
+    live.push_back(buffer(s));
+    // Unrelated entry's objects were evicted, while pinned objects remain resident in host.
+    CHECK(in_host(s, ObjectKind::block, c.at(512)));
+    CHECK(in_host(s, ObjectKind::point, c.at(512)));
+    CHECK_FALSE(in_host(s, ObjectKind::block, other.at(512)));
+    CHECK_FALSE(in_host(s, ObjectKind::point, other.at(512)));
+
+    // Release Hold: objects unpin and become immediately evictable.
+    hold.reset();
+    REQUIRE(s.object(ObjectKind::block, c.at(512)).has_value());
+    CHECK_FALSE(s.object(ObjectKind::block, c.at(512))->pinned);
+    REQUIRE(s.object(ObjectKind::point, c.at(512)).has_value());
+    CHECK_FALSE(s.object(ObjectKind::point, c.at(512))->pinned);
+
+    live.push_back(buffer(s));
+    live.push_back(buffer(s));
+    CHECK_FALSE(in_host(s, ObjectKind::block, c.at(512)));
+    CHECK_FALSE(in_host(s, ObjectKind::point, c.at(512)));
+}
+
+TEST_CASE("publish_pinned: reuses already-stored prefix blocks and pins full range [B..position]") {
+    Clock clock;
+    Store s(test_ns(), config(clock, 16 * charge));
+    const Chain c(test_ns(), ids(32, 10));
+
+    // Publish first block at position B=8.
+    std::vector<NewObject> first;
+    first.push_back({.kind = ObjectKind::block, .position = B, .payload = buffer(s)});
+    first.push_back({.kind = ObjectKind::point, .position = B, .payload = buffer(s)});
+    Hold h1 = s.publish_pinned(c, B, std::move(first));
+    REQUIRE(h1.objects().size() == 2u);
+
+    // Publish at position 2*B=16 passing only missing block@16 and point@16; block@8 is reused.
+    std::vector<NewObject> second;
+    second.push_back({.kind = ObjectKind::block, .position = 2 * B, .payload = buffer(s)});
+    second.push_back({.kind = ObjectKind::point, .position = 2 * B, .payload = buffer(s)});
+    Hold h2 = s.publish_pinned(c, 2 * B, std::move(second));
+    REQUIRE(h2.objects().size() == 3u);
+    CHECK(h2.objects()[0].kind == ObjectKind::block);
+    CHECK(h2.objects()[0].position == B);
+    CHECK(std::ranges::equal(h2.tokens(0), c.tokens().subspan(0, B)));
+    CHECK(h2.objects()[1].kind == ObjectKind::block);
+    CHECK(h2.objects()[1].position == 2 * B);
+    CHECK(std::ranges::equal(h2.tokens(1), c.tokens().subspan(B, B)));
+    CHECK(h2.objects()[2].kind == ObjectKind::point);
+    CHECK(h2.objects()[2].position == 2 * B);
+    CHECK(h2.tokens(2).empty());
+
+    // Dropping h1 leaves block@8 still pinned by h2.
+    h1 = Hold{};
+    REQUIRE(s.object(ObjectKind::block, c.at(B)).has_value());
+    CHECK(s.object(ObjectKind::block, c.at(B))->pinned);
+    h2 = Hold{};
+    CHECK_FALSE(s.object(ObjectKind::block, c.at(B))->pinned);
+}
+
+TEST_CASE("publish_pinned: rejects SSD-only records without host payload and leaves zero orphans on incomplete chain") {
+    Clock clock;
+    Store s(test_ns(), config(clock, 16 * charge));
+    Recorder hooks;
+    s.set_hooks(&hooks);
+
+    const Chain c(test_ns(), ids(32, 200));
+    // Insert an SSD-only block@B with no host payload.
+    s.insert_lower(Tier::ssd, ObjectKind::block, c.at(B), B, 1, clock.t);
+    REQUIRE(s.object(ObjectKind::block, c.at(B)).has_value());
+    CHECK(s.object(ObjectKind::block, c.at(B))->object.host == nullptr);
+
+    // Passing only point@B must fail (SSD-only block has no host payload) and must not insert point@B.
+    {
+        std::vector<NewObject> objs;
+        objs.push_back({.kind = ObjectKind::point, .position = B, .payload = buffer(s)});
+        const Hold h = s.publish_pinned(c, B, std::move(objs));
+        CHECK(h.empty());
+        CHECK_FALSE(s.object(ObjectKind::point, c.at(B)).has_value());
+        CHECK(hooks.stored_count == 0);
+    }
+
+    // Supplying a host payload for the SSD-only block@B alongside point@B upgrades it and succeeds.
+    {
+        std::vector<NewObject> objs;
+        objs.push_back({.kind = ObjectKind::block, .position = B, .payload = buffer(s)});
+        objs.push_back({.kind = ObjectKind::point, .position = B, .payload = buffer(s)});
+        const Hold h = s.publish_pinned(c, B, std::move(objs));
+        REQUIRE_FALSE(h.empty());
+        REQUIRE(h.objects().size() == 2u);
+        CHECK(h.objects()[0].host != nullptr);
+        CHECK(h.objects()[1].host != nullptr);
+        CHECK(in_host(s, ObjectKind::block, c.at(B)));
+        CHECK(in_host(s, ObjectKind::point, c.at(B)));
+    }
+
+    // Missing earlier block@B on a fresh chain must fail without leaving unpinned orphan objects.
+    const int stored_before = hooks.stored_count;
+    const Chain c2(test_ns(), ids(32, 400));
+    {
+        std::vector<NewObject> objs;
+        objs.push_back({.kind = ObjectKind::block, .position = 2 * B, .payload = buffer(s)});
+        objs.push_back({.kind = ObjectKind::point, .position = 2 * B, .payload = buffer(s)});
+        const Hold h = s.publish_pinned(c2, 2 * B, std::move(objs));
+        CHECK(h.empty());
+        CHECK_FALSE(s.object(ObjectKind::block, c2.at(2 * B)).has_value());
+        CHECK_FALSE(s.object(ObjectKind::point, c2.at(2 * B)).has_value());
+        CHECK(hooks.stored_count == stored_before);
+    }
 }

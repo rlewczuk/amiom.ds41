@@ -27,6 +27,8 @@ add_library(amiom_engine STATIC
     memory_ledger.hpp
     multi_session_scheduler.cpp
     multi_session_scheduler.hpp
+    prefill_coalescer.cpp
+    prefill_coalescer.hpp
     prompt_cache.cpp
     prompt_cache.hpp
     prompt_check.cpp
@@ -49,6 +51,7 @@ add_library(amiom_engine STATIC
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/fake_backend.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/hardware_defaults.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/multi_session_scheduler.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engine/prefill_coalescer.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/reports.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/smart_points.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/watchdog.hpp

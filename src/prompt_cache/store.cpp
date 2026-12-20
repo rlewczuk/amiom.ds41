@@ -1873,4 +1873,154 @@ bool Store::is_dag_protected(Key point_key) const {
     return st.is_dag_protected_at(it->second, st.now());
 }
 
+Hold Store::publish_pinned(const Chain& c, std::int32_t position, std::vector<NewObject> objects) {
+    State& st = *state_;
+    const std::int32_t B = st.block();
+    if (position < B || position % B != 0 || position > c.size()) {
+        throw std::invalid_argument(
+            "prompt_cache: publish_pinned position must be a positive multiple of block_tokens within chain");
+    }
+    if (!objects_valid(objects, B, position)) {
+        throw std::invalid_argument(
+            "prompt_cache: publish_pinned object outside [1, position] or Block off its boundary");
+    }
+
+    std::vector<Key> block_keys;
+    block_keys.reserve(static_cast<std::size_t>(position / B));
+    for (std::int32_t p = B; p <= position; p += B) {
+        block_keys.push_back(c.at(p));
+    }
+    const Key point_key = c.at(position);
+    std::vector<Key> obj_keys;
+    std::vector<Key> obj_bounds;
+    obj_keys.reserve(objects.size());
+    obj_bounds.reserve(objects.size());
+    for (const NewObject& o : objects) {
+        obj_keys.push_back(c.at(o.position));
+        obj_bounds.push_back(c.at(o.position / B * B));
+    }
+
+    Hold h;
+    bool changed = false;
+    {
+        const std::lock_guard lock(st.mu);
+        st.sweep();
+
+        const auto toks = c.tokens();
+        const auto supplied = [&](ObjectKind kind, Key key) {
+            for (std::size_t i = 0; i < objects.size(); ++i) {
+                if (objects[i].kind == kind && obj_keys[i] == key && objects[i].payload.charge() > 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // Confirm every required block in [B..position] and the point at position is either already
+        // host-resident (with matching token IDs) or supplied in `objects` before mutating st.records.
+        for (std::size_t i = 0; i < block_keys.size(); ++i) {
+            const std::int32_t p = static_cast<std::int32_t>(i + 1) * B;
+            const auto want_ids = toks.subspan(static_cast<std::size_t>(p - B), static_cast<std::size_t>(B));
+            const auto it = st.records.find({ObjectKind::block, block_keys[i]});
+            if (it != st.records.end()) {
+                if (!State::ids_match(it->second, want_ids)) {
+                    return h;
+                }
+                if ((!it->second.host || (it->second.tiers & host_bit) == 0) &&
+                    !supplied(ObjectKind::block, block_keys[i])) {
+                    return h;
+                }
+            } else if (!supplied(ObjectKind::block, block_keys[i])) {
+                return h;
+            }
+        }
+        {
+            const auto pit = st.records.find({ObjectKind::point, point_key});
+            if (pit != st.records.end()) {
+                if (!State::ids_match(pit->second, std::span<const std::int32_t>{})) {
+                    return h;
+                }
+                if ((!pit->second.host || (pit->second.tiers & host_bit) == 0) &&
+                    !supplied(ObjectKind::point, point_key)) {
+                    return h;
+                }
+            } else if (!supplied(ObjectKind::point, point_key)) {
+                return h;
+            }
+        }
+
+        std::vector<RecKey> fresh;
+        bool point_touched = false;
+        for (std::size_t i = 0; i < objects.size(); ++i) {
+            NewObject& o = objects[i];
+            if (o.kind == ObjectKind::point) {
+                point_touched = true;
+            }
+            if (st.insert_object(
+                    o.kind,
+                    obj_keys[i],
+                    o.position,
+                    std::move(o.payload),
+                    object_ids(c, o.kind, o.position, B),
+                    obj_bounds[i])) {
+                fresh.push_back({o.kind, obj_keys[i]});
+            }
+        }
+        changed = !fresh.empty();
+        if (point_touched) {
+            st.rebuild_point_dag();
+        }
+        if (st.hooks) {
+            for (const RecKey& rk : fresh) {
+                const Record& r = st.records.at(rk);
+                st.hooks->stored(st.facts(r), r.host);
+            }
+        }
+
+        std::vector<Record*> blk_recs;
+        blk_recs.reserve(block_keys.size());
+        for (std::size_t i = 0; i < block_keys.size(); ++i) {
+            const std::int32_t p = static_cast<std::int32_t>(i + 1) * B;
+            const auto it = st.records.find({ObjectKind::block, block_keys[i]});
+            if (it == st.records.end() || !it->second.host || (it->second.tiers & host_bit) == 0 ||
+                !State::ids_match(
+                    it->second, toks.subspan(static_cast<std::size_t>(p - B), static_cast<std::size_t>(B)))) {
+                blk_recs.clear();
+                break;
+            }
+            blk_recs.push_back(&it->second);
+        }
+
+        Record* pt_rec = nullptr;
+        if (!blk_recs.empty()) {
+            const auto pit = st.records.find({ObjectKind::point, point_key});
+            if (pit != st.records.end() && pit->second.host && (pit->second.tiers & host_bit) != 0 &&
+                State::ids_match(pit->second, std::span<const std::int32_t>{})) {
+                pt_rec = &pit->second;
+            }
+        }
+
+        if (!blk_recs.empty() && pt_rec != nullptr) {
+            const double t = st.now();
+            h.state_ = state_;
+            h.tokens_.assign(toks.begin(), toks.begin() + position);
+            const auto add = [&](Record& r, std::int32_t begin) {
+                r.last_used = t;
+                ++r.pins;
+                h.objects_.push_back(ref_of(r));
+                h.serials_.push_back(r.serial);
+                h.ranges_.emplace_back(begin, r.position);
+            };
+            for (std::size_t i = 0; i < blk_recs.size(); ++i) {
+                add(*blk_recs[i], static_cast<std::int32_t>(i) * B);
+            }
+            add(*pt_rec, position);
+        }
+    }
+    if (changed) {
+        st.cv.notify_all();
+    }
+    return h;
+}
+
 }  // namespace amiom::prompt_cache

@@ -320,6 +320,7 @@ public:
     std::vector<ObjectSummary> objects(Tier) const;  // in eviction order
     std::optional<PointDagNode> point_dag(Key point_key) const;
     bool is_dag_protected(Key point_key) const;
+    Hold publish_pinned(const Chain&, std::int32_t position, std::vector<NewObject>);
 
 private:
     std::shared_ptr<detail::State> state_;

@@ -20,6 +20,9 @@ struct MultiSessionScheduler::Impl {
         std::int64_t fed = 0;
         std::optional<std::int64_t> cut_boundary{};
         bool waiting = false;
+        bool coalesce_registered = false;
+        bool coalesce_woken = false;
+        CoalesceRole coalesce_role = CoalesceRole::standalone;
         std::uint64_t ready_since = 0;
     };
 
@@ -30,6 +33,7 @@ struct MultiSessionScheduler::Impl {
     std::vector<SessionSlot> slots;
     std::vector<bool> used;
     DraftLengthFn draft_hook{};
+    PrefillCoalescer* coalescer = nullptr;
     std::uint64_t next_admission = 0;
     std::uint64_t step_counter = 0;
     std::int32_t active_count = 0;
