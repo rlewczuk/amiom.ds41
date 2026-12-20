@@ -30,6 +30,7 @@
 #include "amiom/ops/rope.hpp"
 #include "amiom/ops/rounding.hpp"
 #include "amiom/ops/silu_glu.hpp"
+#include "amiom/ops/sparse_attn.hpp"
 #include "amiom/ops/topk.hpp"
 #include "amiom/shape.hpp"
 #include "amiom/stream.hpp"
@@ -1031,6 +1032,184 @@ void add_moe_mxfp4_benches(Table& out) {
     }
 }
 
+void add_sparse_attn_benches(Table& out) {
+    struct SingleSpec {
+        const char* name;
+        std::size_t m;
+        std::size_t h;
+        std::size_t n_kv;
+        std::size_t k_idx;
+        int reps;
+        amiom::ops::KvEncoding enc;
+    };
+    constexpr SingleSpec kSingleSpecs[] = {
+        {"sparse_attn/bf16-dec-h16-k640", 1u, 16u, 4096u, 640u, 50, amiom::ops::KvEncoding::Bf16},
+        {"sparse_attn/bf16-dec-h64-k640", 1u, 64u, 4096u, 640u, 50, amiom::ops::KvEncoding::Bf16},
+        {"sparse_attn/fp8-dec-h16-k640", 1u, 16u, 4096u, 640u, 50, amiom::ops::KvEncoding::Fp8E8m0},
+        {"sparse_attn/fp8-dec-h64-k640", 1u, 64u, 4096u, 640u, 50, amiom::ops::KvEncoding::Fp8E8m0},
+        {"sparse_attn/fp4-dec-h16-k640", 1u, 16u, 4096u, 640u, 50, amiom::ops::KvEncoding::Fp4E4m3},
+        {"sparse_attn/fp4-dec-h64-k640", 1u, 64u, 4096u, 640u, 50, amiom::ops::KvEncoding::Fp4E4m3},
+        {"sparse_attn/bf16-pre64-h16-k640", 64u, 16u, 4096u, 640u, 10, amiom::ops::KvEncoding::Bf16},
+        {"sparse_attn/bf16-pre64-h64-k640", 64u, 64u, 4096u, 640u, 10, amiom::ops::KvEncoding::Bf16},
+        {"sparse_attn/fp8-pre64-h16-k640", 64u, 16u, 4096u, 640u, 10, amiom::ops::KvEncoding::Fp8E8m0},
+        {"sparse_attn/fp4-pre64-h16-k640", 64u, 16u, 4096u, 640u, 10, amiom::ops::KvEncoding::Fp4E4m3},
+    };
+
+    for (const SingleSpec& s : kSingleSpecs) {
+        const std::size_t kv_row_bytes =
+            (s.enc == amiom::ops::KvEncoding::Bf16)
+                ? (amiom::ops::kSparseAttnHeadDim * 2u)
+                : ((s.enc == amiom::ops::KvEncoding::Fp4E4m3) ? amiom::ops::kKvFp4E4m3RowBytes
+                                                              : amiom::ops::kKvFp8E8m0RowBytes);
+        const bool is_decode = (s.m == 1u);
+        const double bytes =
+            is_decode ? static_cast<double>(s.k_idx * kv_row_bytes + 2u * s.h * amiom::ops::kSparseAttnHeadDim * 2u)
+                      : 0.0;
+        const double flops = is_decode
+                                 ? 0.0
+                                 : (4.0 * static_cast<double>(s.m) * static_cast<double>(s.h) *
+                                    static_cast<double>(s.k_idx) * static_cast<double>(amiom::ops::kSparseAttnHeadDim));
+        out.push_back(
+            Bench{
+                .name = s.name,
+                .reps = s.reps,
+                .bytes = bytes,
+                .flops = flops,
+                .make =
+                    [s](amiom::Device& dev) {
+                        amiom::Tensor q = amiom::zeros(
+                            amiom::Shape{s.m, s.h, amiom::ops::kSparseAttnHeadDim}, amiom::DataType::BF16, dev);
+                        amiom::Tensor kv =
+                            (s.enc == amiom::ops::KvEncoding::Bf16)
+                                ? amiom::zeros(
+                                      amiom::Shape{s.n_kv, amiom::ops::kSparseAttnHeadDim}, amiom::DataType::BF16, dev)
+                                : amiom::zeros(
+                                      amiom::Shape{
+                                          s.n_kv,
+                                          (s.enc == amiom::ops::KvEncoding::Fp4E4m3) ? amiom::ops::kKvFp4E4m3RowBytes
+                                                                                     : amiom::ops::kKvFp8E8m0RowBytes},
+                                      amiom::DataType::U8,
+                                      dev);
+                        amiom::Tensor sink = amiom::zeros(amiom::Shape{s.h}, amiom::DataType::F32, dev);
+                        std::vector<std::int32_t> h_idxs(s.m * s.k_idx);
+                        for (std::size_t row = 0; row < s.m; ++row) {
+                            for (std::size_t k = 0; k < s.k_idx; ++k) {
+                                h_idxs[row * s.k_idx + k] = static_cast<std::int32_t>((row * 17u + k) % s.n_kv);
+                            }
+                        }
+                        amiom::Tensor idxs = amiom::Tensor::from_vector(
+                            std::span<const std::int32_t>{h_idxs},
+                            amiom::Shape{s.m, s.k_idx},
+                            amiom::DataType::I32,
+                            dev);
+                        amiom::Tensor y = amiom::zeros(
+                            amiom::Shape{s.m, s.h, amiom::ops::kSparseAttnHeadDim}, amiom::DataType::BF16, dev);
+                        const std::size_t ws_bytes = amiom::ops::sparse_attn_workspace_bytes(1u, s.m, s.k_idx, s.h);
+                        amiom::Tensor ws = amiom::create_device_tensor(
+                            amiom::Shape{ws_bytes > 0u ? ws_bytes : 64u}, amiom::DataType::U8, dev);
+                        return Case{
+                            .run =
+                                [q, kv, sink, idxs, y, ws, ws_bytes, enc = s.enc, &dev]() mutable {
+                                    amiom::ops::sparse_attn(
+                                        q,
+                                        kv,
+                                        sink,
+                                        idxs,
+                                        y,
+                                        enc,
+                                        amiom::ops::kSparseAttnDefaultScale,
+                                        ws_bytes > 0u ? &ws : nullptr,
+                                        &dev.compute_stream());
+                                },
+                        };
+                    },
+            });
+    }
+
+    struct DualSpec {
+        const char* name;
+        std::size_t m;
+        std::size_t h;
+        std::size_t n_swa;
+        std::size_t n_global;
+        std::size_t k_idx;
+        int reps;
+    };
+    constexpr DualSpec kDualSpecs[] = {
+        {"sparse_attn/dual-dec-h16-k640", 1u, 16u, 128u, 4096u, 640u, 50},
+        {"sparse_attn/dual-dec-h64-k640", 1u, 64u, 128u, 4096u, 640u, 50},
+        {"sparse_attn/dual-pre64-h16-k640", 64u, 16u, 128u, 4096u, 640u, 10},
+        {"sparse_attn/dual-pre64-h64-k640", 64u, 64u, 128u, 4096u, 640u, 10},
+    };
+
+    for (const DualSpec& s : kDualSpecs) {
+        const bool is_decode = (s.m == 1u);
+        const std::size_t swa_slots = std::min(s.n_swa, s.k_idx);
+        const std::size_t glob_slots = s.k_idx - swa_slots;
+        const double bytes =
+            is_decode ? static_cast<double>(
+                            swa_slots * amiom::ops::kKvFp8E8m0RowBytes + glob_slots * amiom::ops::kKvFp4E4m3RowBytes +
+                            2u * s.h * amiom::ops::kSparseAttnHeadDim * 2u)
+                      : 0.0;
+        const double flops = is_decode
+                                 ? 0.0
+                                 : (4.0 * static_cast<double>(s.m) * static_cast<double>(s.h) *
+                                    static_cast<double>(s.k_idx) * static_cast<double>(amiom::ops::kSparseAttnHeadDim));
+        out.push_back(
+            Bench{
+                .name = s.name,
+                .reps = s.reps,
+                .bytes = bytes,
+                .flops = flops,
+                .make =
+                    [s](amiom::Device& dev) {
+                        amiom::Tensor q = amiom::zeros(
+                            amiom::Shape{s.m, s.h, amiom::ops::kSparseAttnHeadDim}, amiom::DataType::BF16, dev);
+                        amiom::Tensor swa = amiom::zeros(
+                            amiom::Shape{s.n_swa, amiom::ops::kKvFp8E8m0RowBytes}, amiom::DataType::U8, dev);
+                        amiom::Tensor glob = amiom::zeros(
+                            amiom::Shape{s.n_global, amiom::ops::kKvFp4E4m3RowBytes}, amiom::DataType::U8, dev);
+                        amiom::Tensor sink = amiom::zeros(amiom::Shape{s.h}, amiom::DataType::F32, dev);
+                        std::vector<std::int32_t> h_idxs(s.m * s.k_idx);
+                        const std::size_t total_kv = s.n_swa + s.n_global;
+                        for (std::size_t row = 0; row < s.m; ++row) {
+                            for (std::size_t k = 0; k < s.k_idx; ++k) {
+                                h_idxs[row * s.k_idx + k] = static_cast<std::int32_t>((row * 17u + k) % total_kv);
+                            }
+                        }
+                        amiom::Tensor idxs = amiom::Tensor::from_vector(
+                            std::span<const std::int32_t>{h_idxs},
+                            amiom::Shape{s.m, s.k_idx},
+                            amiom::DataType::I32,
+                            dev);
+                        amiom::Tensor y = amiom::zeros(
+                            amiom::Shape{s.m, s.h, amiom::ops::kSparseAttnHeadDim}, amiom::DataType::BF16, dev);
+                        const std::size_t ws_bytes = amiom::ops::sparse_attn_workspace_bytes(1u, s.m, s.k_idx, s.h);
+                        amiom::Tensor ws = amiom::create_device_tensor(
+                            amiom::Shape{ws_bytes > 0u ? ws_bytes : 64u}, amiom::DataType::U8, dev);
+                        return Case{
+                            .run =
+                                [q, swa, glob, sink, idxs, y, ws, ws_bytes, n_swa = s.n_swa, &dev]() mutable {
+                                    amiom::ops::sparse_attn_dual(
+                                        q,
+                                        swa,
+                                        glob,
+                                        sink,
+                                        idxs,
+                                        n_swa,
+                                        y,
+                                        amiom::ops::KvEncoding::Fp8E8m0,
+                                        amiom::ops::KvEncoding::Fp4E4m3,
+                                        amiom::ops::kSparseAttnDefaultScale,
+                                        ws_bytes > 0u ? &ws : nullptr,
+                                        &dev.compute_stream());
+                                },
+                        };
+                    },
+            });
+    }
+}
+
 Table build_benches() {
     Table table;
     add_add_benches(table);
@@ -1043,6 +1222,7 @@ Table build_benches() {
     add_rope_benches(table);
     add_rounding_benches(table);
     add_silu_glu_benches(table);
+    add_sparse_attn_benches(table);
     add_topk_benches(table);
     return table;
 }
