@@ -29,3 +29,31 @@ target_link_libraries(amiom_engram
     PRIVATE
         Threads::Threads
 )
+
+# Device-aware asynchronous NVMe Engram streamer, RowCache, and direct-syscall io_uring reader.
+# Keeps amiom_engram strictly HIP-free while wiring HIP pinned staging and Device/Stream/Event sync here.
+add_library(amiom_engram_stream STATIC
+    io_uring_reader.cpp
+    io_uring_reader.hpp
+    row_cache.cpp
+    row_cache.hpp
+    streamer.cpp
+    streamer.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engram/streamer.hpp
+)
+
+target_include_directories(amiom_engram_stream
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/include
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(amiom_engram_stream
+    PUBLIC
+        libamiom
+        amiom_engram
+        amiom_loader
+    PRIVATE
+        Threads::Threads
+)

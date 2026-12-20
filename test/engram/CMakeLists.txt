@@ -19,3 +19,22 @@ target_link_libraries(test_engram
 )
 
 amiom_add_test(NAME host_engram COMMAND test_engram LABEL host)
+
+add_executable(test_engram_stream
+    test_engram_stream.cpp
+)
+
+target_include_directories(test_engram_stream
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+)
+
+target_link_libraries(test_engram_stream
+    PRIVATE
+        amiom_test_main
+        amiom_engram_stream
+)
+
+amiom_add_test(NAME host_engram_stream COMMAND test_engram_stream --test-suite=host LABEL host)
+amiom_add_test(NAME device_engram_stream COMMAND test_engram_stream --test-suite=device LABEL device GPUS 1)
