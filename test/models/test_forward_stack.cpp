@@ -1707,6 +1707,132 @@ TEST_SUITE("device") {
         CHECK(multi_b_dec_logits.to_vector<std::uint16_t>() == ref_b_dec_vec);
     }
 
+    TEST_CASE("back_to_back_unsynchronized_forward_step large_to_small preserves row35 and row0 logits bit-for-bit") {
+        amiom::Device dev(0);
+        const amiom::model::BackboneWeights bw = make_synthetic_40l_weights(dev);
+        const auto V = static_cast<std::size_t>(bw.args.vocab_size);
+        amiom::model::Backbone backbone(bw, 512);
+
+        std::vector<std::int32_t> chunk_toks(36);
+        for (std::size_t i = 0u; i < chunk_toks.size(); ++i) {
+            chunk_toks[i] = static_cast<std::int32_t>((i * 11u + 53u) % V);
+        }
+        const std::array<std::int32_t, 1> dec_tok{77};
+
+        amiom::model::KvCache kv(
+            bw.args,
+            {&dev},
+            amiom::model::KvCacheConfig{
+                .world_size = 1,
+                .max_sessions = 1,
+                .context_length = 256,
+                .chunk_tokens = 64,
+                .mode = amiom::model::KvMode::CompactFp4Fp8,
+            });
+        amiom::model::BackboneStepBuffers bufs = amiom::model::BackboneStepBuffers::allocate(
+            bw, kv, amiom::model::BackboneStepConfig{.max_rows = 40, .max_logit_rows = 4, .indexer_tile_rows = 16});
+        amiom::model::BaselineColdExpertHook hook(
+            nullptr,
+            bw.expert_slots,
+            bw.args,
+            &dev,
+            amiom::model::BaselineColdExpertConfig{.staging_slots = 2, .max_rows = 40});
+
+        amiom::Tensor chunk_logits = amiom::zeros(amiom::Shape{1u, V}, amiom::DataType::BF16, dev);
+        amiom::Tensor dec_logits = amiom::zeros(amiom::Shape{1u, V}, amiom::DataType::BF16, dev);
+
+        // Synchronized reference logits for row 35, row 0, and following 1-row decode step.
+        backbone.forward_step(
+            bufs,
+            kv,
+            nullptr,
+            hook,
+            StepInputs{.step_id = 1, .bucket_rows = 36, .token_ids = chunk_toks, .start_pos = 0},
+            amiom::model::HeadOutputs{
+                .logit_start_row = 35u,
+                .logit_row_count = 1u,
+                .logits_rank0 = &chunk_logits,
+                .compute_argmax = false,
+            });
+        dev.compute_stream().synchronize();
+        const std::vector<std::uint16_t> ref_row35_vec = chunk_logits.to_vector<std::uint16_t>();
+
+        backbone.forward_step(
+            bufs,
+            kv,
+            nullptr,
+            hook,
+            StepInputs{.step_id = 2, .bucket_rows = 1, .token_ids = dec_tok, .start_pos = 36},
+            amiom::model::HeadOutputs{
+                .logit_start_row = 0u,
+                .logit_row_count = 1u,
+                .logits_rank0 = &dec_logits,
+                .compute_argmax = false,
+            });
+        dev.compute_stream().synchronize();
+        const std::vector<std::uint16_t> ref_dec_vec = dec_logits.to_vector<std::uint16_t>();
+
+        kv.reset_session(0);
+        dev.compute_stream().synchronize();
+        backbone.forward_step(
+            bufs,
+            kv,
+            nullptr,
+            hook,
+            StepInputs{.step_id = 3, .bucket_rows = 36, .token_ids = chunk_toks, .start_pos = 0},
+            amiom::model::HeadOutputs{
+                .logit_start_row = 0u,
+                .logit_row_count = 1u,
+                .logits_rank0 = &chunk_logits,
+                .compute_argmax = false,
+            });
+        dev.compute_stream().synchronize();
+        const std::vector<std::uint16_t> ref_row0_vec = chunk_logits.to_vector<std::uint16_t>();
+
+        // Repeated back-to-back unsynchronized 36-row -> 1-row step pairs on shared BackboneStepBuffers.
+        // Without a compute_stream -> transfer_stream fence in run_embed_and_engram_start, the 1-row step's
+        // metadata H2D overwrites active_tokens_dev (36 -> 1) and prev_ffn_pre[0] before layer-39 MoE / head finish.
+        std::uint64_t step_id = 10u;
+        for (int iter = 0; iter < 24; ++iter) {
+            const bool check_row35 = (iter % 2 == 0);
+            const std::uint32_t target_row = check_row35 ? 35u : 0u;
+
+            kv.reset_session(0);
+            dev.compute_stream().synchronize();
+
+            backbone.forward_step(
+                bufs,
+                kv,
+                nullptr,
+                hook,
+                StepInputs{.step_id = step_id++, .bucket_rows = 36, .token_ids = chunk_toks, .start_pos = 0},
+                amiom::model::HeadOutputs{
+                    .logit_start_row = target_row,
+                    .logit_row_count = 1u,
+                    .logits_rank0 = &chunk_logits,
+                    .compute_argmax = false,
+                });
+            backbone.forward_step(
+                bufs,
+                kv,
+                nullptr,
+                hook,
+                StepInputs{.step_id = step_id++, .bucket_rows = 1, .token_ids = dec_tok, .start_pos = 36},
+                amiom::model::HeadOutputs{
+                    .logit_start_row = 0u,
+                    .logit_row_count = 1u,
+                    .logits_rank0 = &dec_logits,
+                    .compute_argmax = false,
+                });
+            dev.compute_stream().synchronize();
+
+            const auto& expected_chunk = check_row35 ? ref_row35_vec : ref_row0_vec;
+            REQUIRE_MESSAGE(
+                chunk_logits.to_vector<std::uint16_t>() == expected_chunk, "iter=", iter, " target_row=", target_row);
+            REQUIRE_MESSAGE(dec_logits.to_vector<std::uint16_t>() == ref_dec_vec, "iter=", iter);
+        }
+    }
+
     TEST_CASE(
         "debug_tap_points fires post-AR ffn.out, out, attn.pre_mix, attn.topk in RefDump order and supports mut") {
         amiom::Device dev(0);

@@ -979,8 +979,10 @@ BackboneStepBuffers BackboneStepBuffers::allocate(
         rb.kv_scratch = KvCacheScratch::allocate(dev, R, KvMode::CompactFp4Fp8);
 
         rb.meta_ready_event = std::make_unique<Event>(dev, false);
+        rb.step_done_event = std::make_unique<Event>(dev, false);
         rb.routing_ready_event = std::make_unique<Event>(dev, false);
         rb.hot_ids_ready_event = std::make_unique<Event>(dev, false);
+        rb.hot_ids_consumed_event = std::make_unique<Event>(dev, false);
         rb.peer_ready_event = std::make_unique<Event>(dev, false);
         rb.head_ready_event = std::make_unique<Event>(dev, false);
 
@@ -1213,6 +1215,13 @@ void Backbone::run_embed_and_engram_start(
         detail::RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(r)];
         Stream& xfer = rb.device->transfer_stream();
         Stream& comp = rb.device->compute_stream();
+
+        // Fence transfer_stream behind prior compute_stream work so step N+1 metadata H2D
+        // (e.g. active_tokens_dev, prev_ffn_pre) cannot overwrite buffers still read by step N.
+        if (st.step_started) {
+            rb.step_done_event->record(comp);
+            rb.step_done_event->wait(xfer);
+        }
 
         Tensor embed_v = rb.embed_bf16.view(0u, Shape{R, D}, DataType::BF16);
         Tensor pos_v = rb.positions.view(0u, Shape{R}, DataType::I32);

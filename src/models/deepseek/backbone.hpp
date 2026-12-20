@@ -281,8 +281,10 @@ struct RankStepBuffers {
 
     // Cross-stream sync events
     std::unique_ptr<Event> meta_ready_event;
+    std::unique_ptr<Event> step_done_event;
     std::unique_ptr<Event> routing_ready_event;
     std::unique_ptr<Event> hot_ids_ready_event;
+    std::unique_ptr<Event> hot_ids_consumed_event;
     std::unique_ptr<Event> peer_ready_event;
     std::unique_ptr<Event> head_ready_event;
 
@@ -321,6 +323,7 @@ struct BackboneStepBuffers::State {
     std::vector<std::vector<std::int32_t>> local_hot_ids_host;
     bool step_started = false;
     bool hot_ids_uploaded = false;
+    bool hot_ids_consumed = false;
 };
 
 }  // namespace amiom::model

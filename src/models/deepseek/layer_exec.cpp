@@ -1152,6 +1152,9 @@ void exec_layer_routing_and_cold(
         RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(r)];
         Stream& xfer = rb.device->transfer_stream();
         Stream& comp = rb.device->compute_stream();
+        if (st.hot_ids_consumed) {
+            rb.hot_ids_consumed_event->wait(xfer);
+        }
         Tensor local_hot_v = rb.local_hot_ids.view(0u, Shape{R, top_k}, DataType::I32);
         copy_to_device(
             xfer,
@@ -1278,6 +1281,11 @@ void exec_layer_segment_b_graph(
 void exec_layer_segment_b(
     const BackboneImpl& impl, int layer, BackboneStepBuffers::State& st, const DebugTapHook* debug) {
     exec_layer_segment_b_graph(impl, layer, st, true, debug);
+    for (int r = 0; r < impl.weights->world_size; ++r) {
+        RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(r)];
+        rb.hot_ids_consumed_event->record(rb.device->compute_stream());
+    }
+    st.hot_ids_consumed = true;
 }
 
 }  // namespace amiom::model::detail
