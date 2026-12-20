@@ -977,6 +977,7 @@ BackboneStepBuffers BackboneStepBuffers::allocate(
         rb.routing_ready_event = std::make_unique<Event>(dev, false);
         rb.hot_ids_ready_event = std::make_unique<Event>(dev, false);
         rb.peer_ready_event = std::make_unique<Event>(dev, false);
+        rb.head_ready_event = std::make_unique<Event>(dev, false);
 
         rb.total_vram_bytes = sum_rank_vram(rb);
         dev.compute_stream().synchronize();
@@ -1285,12 +1286,16 @@ void Backbone::run_layer_segment_b(int layer, BackboneStepBuffers& bufs, const D
     }
     detail::exec_layer_segment_b(*impl_, layer, *bufs.state, debug);
 }
-void Backbone::run_head_segment(BackboneStepBuffers& bufs, const HeadOutputs& out, const DebugTapHook* debug) const {
-    if (!bufs.state || !bufs.state->step_started) {
-        throw std::logic_error("Backbone::run_head_segment: run_embed_and_engram_start must be called first");
-    }
-    BackboneStepBuffers::State& st = *bufs.state;
-    const BackboneWeights& bw = *impl_->weights;
+namespace detail {
+
+void exec_head_segment_compute(
+    const BackboneImpl& impl,
+    BackboneStepBuffers::State& st,
+    std::uint32_t logit_start_row,
+    std::uint32_t logit_row_count,
+    bool compute_argmax,
+    const DebugTapHook* debug) {
+    const BackboneWeights& bw = *impl.weights;
     const ModelArgs& args = bw.args;
     const int ws = bw.world_size;
     const auto R = static_cast<std::size_t>(st.host_meta.bucket_rows);
@@ -1298,25 +1303,25 @@ void Backbone::run_head_segment(BackboneStepBuffers& bufs, const HeadOutputs& ou
     const auto hc_mult = static_cast<std::size_t>(args.hc_mult > 0 ? args.hc_mult : 4);
     const float norm_eps = static_cast<float>(args.norm_eps);
 
-    const detail::ArMode head_ar = detail::select_head_ar_mode(args, ws, R, st.config.decode_ar_max_bytes);
-    if (head_ar != detail::ArMode::None) {
-        detail::run_p2p_ar_all_ranks(
+    const ArMode head_ar = select_head_ar_mode(args, ws, R, st.config.decode_ar_max_bytes);
+    if (head_ar != ArMode::None) {
+        run_p2p_ar_all_ranks(
             st,
             ws,
             R,
             D,
-            [](const detail::RankStepBuffers& rb) -> const Tensor& { return rb.ffn_partial; },
-            [](detail::RankStepBuffers& rb) -> Tensor& { return rb.ar_buf; });
+            [](const RankStepBuffers& rb) -> const Tensor& { return rb.ffn_partial; },
+            [](RankStepBuffers& rb) -> Tensor& { return rb.ar_buf; });
     }
 
     const int last_layer = args.n_layers - 1;
-    detail::fire_replicated_debug_tap(debug, last_layer, "ffn.out", st, ws, [&](int r) {
+    fire_replicated_debug_tap(debug, last_layer, "ffn.out", st, ws, [&](int r) {
         const auto& rb = st.ranks[static_cast<std::size_t>(r)];
         return (ws == 4 ? rb.ar_buf : rb.ffn_partial).view(0u, Shape{R, D}, DataType::BF16);
     });
 
     for (int r = 0; r < ws; ++r) {
-        detail::RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(r)];
+        RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(r)];
         Stream& comp = rb.device->compute_stream();
         Tensor ffn_red_v = (ws == 4 ? rb.ar_buf : rb.ffn_partial).view(0u, Shape{R, D}, DataType::BF16);
         Tensor streams_b_v = rb.streams_b.view(0u, Shape{R, hc_mult, D}, DataType::F32);
@@ -1325,34 +1330,74 @@ void Backbone::run_head_segment(BackboneStepBuffers& bufs, const HeadOutputs& ou
         Tensor streams_a_v = rb.streams_a.view(0u, Shape{R, hc_mult, D}, DataType::F32);
         ops::hc_post(ffn_red_v, streams_b_v, post_v, comb_v, streams_a_v, &comp);
     }
-    detail::fire_replicated_debug_tap(debug, last_layer, "out", st, ws, [&](int r) {
+    fire_replicated_debug_tap(debug, last_layer, "out", st, ws, [&](int r) {
         return st.ranks[static_cast<std::size_t>(r)].streams_a.view(0u, Shape{R, hc_mult, D}, DataType::F32);
     });
 
     for (int r = 0; r < ws; ++r) {
-        detail::RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(r)];
+        RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(r)];
         Stream& comp = rb.device->compute_stream();
         Tensor streams_a_v = rb.streams_a.view(0u, Shape{R, hc_mult, D}, DataType::F32);
         Tensor pre_v = rb.prev_ffn_pre.view(0u, Shape{R, hc_mult}, DataType::F32);
         Tensor hc_pre_v = rb.hc_pre_f32.view(0u, Shape{R, D}, DataType::F32);
         ops::hc_pre(streams_a_v, pre_v, hc_pre_v, &comp);
     }
-    detail::fire_replicated_debug_tap(debug, -1, "final.x", st, ws, [&](int r) {
+    fire_replicated_debug_tap(debug, -1, "final.x", st, ws, [&](int r) {
         return st.ranks[static_cast<std::size_t>(r)].hc_pre_f32.view(0u, Shape{R, D}, DataType::F32);
     });
 
     for (int r = 0; r < ws; ++r) {
         const RankWeights& rw = bw.ranks[static_cast<std::size_t>(r)];
-        detail::RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(r)];
+        RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(r)];
         Stream& comp = rb.device->compute_stream();
         Tensor hc_pre_v = rb.hc_pre_f32.view(0u, Shape{R, D}, DataType::F32);
         Tensor final_norm_v = rb.final_norm.view(0u, Shape{R, D}, DataType::BF16);
         ops::rmsnorm(hc_pre_v, rw.output_norm, final_norm_v, norm_eps, &comp);
     }
-    detail::fire_replicated_debug_tap(debug, -1, "final.norm", st, ws, [&](int r) {
+    fire_replicated_debug_tap(debug, -1, "final.norm", st, ws, [&](int r) {
         return st.ranks[static_cast<std::size_t>(r)].final_norm.view(0u, Shape{R, D}, DataType::BF16);
     });
 
+    if (logit_row_count == 0u) {
+        return;
+    }
+
+    const std::size_t start = static_cast<std::size_t>(logit_start_row);
+    const std::size_t count = static_cast<std::size_t>(logit_row_count);
+    if (start > R || count > R - start) {
+        throw std::invalid_argument(
+            "Backbone::run_head_segment: logit row range [" + std::to_string(start) + ", " +
+            std::to_string(start + count) + ") exceeds bucket_rows (" + std::to_string(R) + ")");
+    }
+    if (count > st.config.max_logit_rows) {
+        throw std::invalid_argument(
+            "Backbone::run_head_segment: row count (" + std::to_string(count) + ") exceeds max_logit_rows (" +
+            std::to_string(st.config.max_logit_rows) + ")");
+    }
+
+    const std::size_t byte_off = start * D * sizeof(std::uint16_t);
+    for (int r = 0; r < ws; ++r) {
+        const RankWeights& rw = bw.ranks[static_cast<std::size_t>(r)];
+        RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(r)];
+        Stream& comp = rb.device->compute_stream();
+        const auto vloc = static_cast<std::size_t>(rw.vocab_local);
+
+        Tensor normed_slice = rb.final_norm.view(byte_off, Shape{count, D}, DataType::BF16);
+        Tensor logits_v = rb.logits_local.view(0u, Shape{count, vloc}, DataType::BF16);
+        run_dense_linear_op(normed_slice, normed_slice, rw.output_weight, logits_v, rb, comp);
+        if (compute_argmax) {
+            Tensor argmax_v = rb.argmax_local_ids.view(0u, Shape{count}, DataType::I32);
+            ops::argmax(logits_v, argmax_v, &comp);
+        }
+    }
+}
+
+void exec_head_segment_epilogue(
+    const BackboneImpl& impl,
+    BackboneStepBuffers::State& st,
+    const HeadOutputs& out,
+    const DebugTapHook* debug,
+    const HeadEpilogueScratch* pinned_scratch) {
     if (out.logit_row_count == 0u) {
         if (out.argmax_ids_host != nullptr) {
             out.argmax_ids_host->clear();
@@ -1360,25 +1405,146 @@ void Backbone::run_head_segment(BackboneStepBuffers& bufs, const HeadOutputs& ou
         return;
     }
 
-    const std::size_t start = static_cast<std::size_t>(out.logit_start_row);
-    const std::size_t count = static_cast<std::size_t>(out.logit_row_count);
-    if (start > R || count > R - start) {
-        throw std::invalid_argument(
-            "Backbone::run_head_segment: logit row range [" + std::to_string(start) + ", " +
-            std::to_string(start + count) + ") exceeds bucket_rows (" + std::to_string(R) + ")");
-    }
+    const BackboneWeights& bw = *impl.weights;
+    const int ws = bw.world_size;
+    const auto V = static_cast<std::size_t>(bw.args.vocab_size);
+    const std::size_t M = static_cast<std::size_t>(out.logit_row_count);
 
-    std::array<Tensor, 4> normed_slices{};
-    const std::size_t byte_off = start * D * sizeof(std::uint16_t);
-    for (int r = 0; r < ws; ++r) {
-        normed_slices[static_cast<std::size_t>(r)] =
-            st.ranks[static_cast<std::size_t>(r)].final_norm.view(byte_off, Shape{count, D}, DataType::BF16);
-    }
-
-    lm_head_forward(std::span<const Tensor>{normed_slices.data(), static_cast<std::size_t>(ws)}, out, bufs);
     if (out.logits_rank0 != nullptr) {
-        detail::fire_debug_tap(debug, -1, "logits", *out.logits_rank0);
+        Tensor& dst = *out.logits_rank0;
+        if (!dst.buffer() || dst.layout() != StorageLayout::RowMajor || dst.dtype() != DataType::BF16 ||
+            dst.shape() != Shape{M, V} || &dst.device() != st.ranks[0].device) {
+            throw std::invalid_argument(
+                "Backbone::run_head_segment: logits_rank0 must be RowMajor BF16 [M, vocab_size] on rank 0");
+        }
+        RankStepBuffers& rb0 = st.ranks[0];
+        Stream& comp0 = rb0.device->compute_stream();
+        if (ws == 1) {
+            amiom::detail::ScopedDevice guard(rb0.device->ordinal());
+            AMIOM_HIP_CHECK(hipMemcpyAsync(
+                dst.data(),
+                rb0.logits_local.data(),
+                M * V * sizeof(std::uint16_t),
+                hipMemcpyDeviceToDevice,
+                comp0.raw()));
+        } else {
+            const std::size_t dst_pitch = V * sizeof(std::uint16_t);
+            for (int r = 0; r < ws; ++r) {
+                const RankWeights& rw = bw.ranks[static_cast<std::size_t>(r)];
+                RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(r)];
+                const auto vloc = static_cast<std::size_t>(rw.vocab_local);
+                const auto voff = static_cast<std::size_t>(rw.vocab_offset);
+                const std::size_t row_bytes = vloc * sizeof(std::uint16_t);
+                const std::byte* src_ptr = nullptr;
+
+                if (r == 0) {
+                    src_ptr = rb0.logits_local.data();
+                } else {
+                    rb.peer_ready_event->record(rb.device->compute_stream());
+                    rb.peer_ready_event->wait(comp0);
+                    Tensor src_v = rb.logits_local.view(0u, Shape{M, vloc}, DataType::BF16);
+                    Tensor stage_v = rb0.logits_peer_stage.view(0u, Shape{M, vloc}, DataType::BF16);
+                    copy_peer(src_v, stage_v, comp0);
+                    src_ptr = stage_v.data();
+                }
+
+                amiom::detail::ScopedDevice guard(rb0.device->ordinal());
+                AMIOM_HIP_CHECK(hipMemcpy2DAsync(
+                    dst.data() + voff * sizeof(std::uint16_t),
+                    dst_pitch,
+                    src_ptr,
+                    row_bytes,
+                    row_bytes,
+                    M,
+                    hipMemcpyDeviceToDevice,
+                    comp0.raw()));
+            }
+        }
     }
+
+    if (out.argmax_ids_host != nullptr) {
+        const bool use_pinned_ids =
+            pinned_scratch != nullptr && pinned_scratch->argmax_local_ids.size() == static_cast<std::size_t>(ws);
+        const bool use_pinned_scalar =
+            pinned_scratch != nullptr && pinned_scratch->argmax_scalar_bf16.size() == static_cast<std::size_t>(ws);
+
+        if (ws == 1) {
+            RankStepBuffers& rb0 = st.ranks[0];
+            Stream& comp0 = rb0.device->compute_stream();
+            Stream& xfer0 = rb0.device->transfer_stream();
+            Tensor argmax0_v = rb0.argmax_local_ids.view(0u, Shape{M}, DataType::I32);
+            rb0.head_ready_event->record(comp0);
+            rb0.head_ready_event->wait(xfer0);
+            if (use_pinned_ids) {
+                const std::span<std::int32_t> dst = pinned_scratch->argmax_local_ids[0].subspan(0u, M);
+                copy_to_host(xfer0, argmax0_v, std::as_writable_bytes(dst), true);
+                out.argmax_ids_host->assign(dst.begin(), dst.end());
+            } else {
+                out.argmax_ids_host->resize(M);
+                copy_to_host(
+                    xfer0, argmax0_v, std::as_writable_bytes(std::span<std::int32_t>{*out.argmax_ids_host}), true);
+            }
+        } else {
+            std::vector<std::int32_t> vocab_offsets(static_cast<std::size_t>(ws), 0);
+            std::vector<std::vector<std::int32_t>> local_ids(static_cast<std::size_t>(ws));
+            std::vector<std::vector<float>> local_scores(static_cast<std::size_t>(ws));
+
+            for (int r = 0; r < ws; ++r) {
+                const auto ru = static_cast<std::size_t>(r);
+                const RankWeights& rw = bw.ranks[ru];
+                RankStepBuffers& rb = st.ranks[ru];
+                Stream& comp = rb.device->compute_stream();
+                Stream& xfer = rb.device->transfer_stream();
+                const auto vloc = static_cast<std::size_t>(rw.vocab_local);
+                vocab_offsets[ru] = rw.vocab_offset;
+
+                rb.head_ready_event->record(comp);
+                rb.head_ready_event->wait(xfer);
+
+                Tensor argmax_v = rb.argmax_local_ids.view(0u, Shape{M}, DataType::I32);
+                if (use_pinned_ids) {
+                    const std::span<std::int32_t> dst = pinned_scratch->argmax_local_ids[ru].subspan(0u, M);
+                    copy_to_host(xfer, argmax_v, std::as_writable_bytes(dst), true);
+                    local_ids[ru].assign(dst.begin(), dst.end());
+                } else {
+                    local_ids[ru].resize(M);
+                    copy_to_host(xfer, argmax_v, std::as_writable_bytes(std::span<std::int32_t>{local_ids[ru]}), true);
+                }
+
+                local_scores[ru].resize(M);
+                for (std::size_t m = 0u; m < M; ++m) {
+                    const auto lid = static_cast<std::size_t>(local_ids[ru][m]);
+                    const std::size_t elem_off = (m * vloc + lid) * sizeof(std::uint16_t);
+                    Tensor scalar_v = rb.logits_local.view(elem_off, Shape{1u}, DataType::BF16);
+                    std::uint16_t bits = 0u;
+                    if (use_pinned_scalar) {
+                        const std::span<std::uint16_t> dst = pinned_scratch->argmax_scalar_bf16[ru].subspan(0u, 1u);
+                        copy_to_host(xfer, scalar_v, std::as_writable_bytes(dst), true);
+                        bits = dst[0];
+                    } else {
+                        copy_to_host(xfer, scalar_v, std::as_writable_bytes(std::span<std::uint16_t>{&bits, 1u}), true);
+                    }
+                    local_scores[ru][m] = BFloat16{bits}.to_float();
+                }
+            }
+            *out.argmax_ids_host = merge_sharded_argmax_host(vocab_offsets, local_ids, local_scores);
+        }
+    }
+
+    if (out.logits_rank0 != nullptr) {
+        fire_debug_tap(debug, -1, "logits", *out.logits_rank0);
+    }
+}
+
+}  // namespace detail
+
+void Backbone::run_head_segment(BackboneStepBuffers& bufs, const HeadOutputs& out, const DebugTapHook* debug) const {
+    if (!bufs.state || !bufs.state->step_started) {
+        throw std::logic_error("Backbone::run_head_segment: run_embed_and_engram_start must be called first");
+    }
+    const bool do_argmax = out.compute_argmax || (out.argmax_ids_host != nullptr);
+    detail::exec_head_segment_compute(*impl_, *bufs.state, out.logit_start_row, out.logit_row_count, do_argmax, debug);
+    detail::exec_head_segment_epilogue(*impl_, *bufs.state, out, debug);
 }
 
 void Backbone::forward_step(
@@ -1441,7 +1607,6 @@ void Backbone::lm_head_forward(
     }
 
     const auto D = static_cast<std::size_t>(bw.args.dim);
-    const auto V = static_cast<std::size_t>(bw.args.vocab_size);
     const Tensor& h0 = normed_hidden_per_rank[0];
     if (!h0.buffer() || h0.layout() != StorageLayout::RowMajor || h0.dtype() != DataType::BF16 ||
         h0.shape().rank() != 2u || h0.shape()[1] != D || &h0.device() != st.ranks[0].device) {
@@ -1490,101 +1655,9 @@ void Backbone::lm_head_forward(
         }
     }
 
-    if (out.logits_rank0 != nullptr) {
-        Tensor& dst = *out.logits_rank0;
-        if (!dst.buffer() || dst.layout() != StorageLayout::RowMajor || dst.dtype() != DataType::BF16 ||
-            dst.shape() != Shape{M, V} || &dst.device() != st.ranks[0].device) {
-            throw std::invalid_argument(
-                "Backbone::lm_head_forward: logits_rank0 must be RowMajor BF16 [M, vocab_size] on rank 0");
-        }
-        detail::RankStepBuffers& rb0 = st.ranks[0];
-        Stream& comp0 = rb0.device->compute_stream();
-        if (ws == 1) {
-            amiom::detail::ScopedDevice guard(rb0.device->ordinal());
-            AMIOM_HIP_CHECK(hipMemcpyAsync(
-                dst.data(),
-                rb0.logits_local.data(),
-                M * V * sizeof(std::uint16_t),
-                hipMemcpyDeviceToDevice,
-                comp0.raw()));
-        } else {
-            const std::size_t dst_pitch = V * sizeof(std::uint16_t);
-            for (int r = 0; r < ws; ++r) {
-                const RankWeights& rw = bw.ranks[static_cast<std::size_t>(r)];
-                detail::RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(r)];
-                const auto vloc = static_cast<std::size_t>(rw.vocab_local);
-                const auto voff = static_cast<std::size_t>(rw.vocab_offset);
-                const std::size_t row_bytes = vloc * sizeof(std::uint16_t);
-                const std::byte* src_ptr = nullptr;
-
-                if (r == 0) {
-                    src_ptr = rb0.logits_local.data();
-                } else {
-                    rb.peer_ready_event->record(rb.device->compute_stream());
-                    rb.peer_ready_event->wait(comp0);
-                    Tensor src_v = rb.logits_local.view(0u, Shape{M, vloc}, DataType::BF16);
-                    Tensor stage_v = rb0.logits_peer_stage.view(0u, Shape{M, vloc}, DataType::BF16);
-                    copy_peer(src_v, stage_v, comp0);
-                    src_ptr = stage_v.data();
-                }
-
-                amiom::detail::ScopedDevice guard(rb0.device->ordinal());
-                AMIOM_HIP_CHECK(hipMemcpy2DAsync(
-                    dst.data() + voff * sizeof(std::uint16_t),
-                    dst_pitch,
-                    src_ptr,
-                    row_bytes,
-                    row_bytes,
-                    M,
-                    hipMemcpyDeviceToDevice,
-                    comp0.raw()));
-            }
-        }
-    }
-
-    if (out.argmax_ids_host != nullptr) {
-        if (ws == 1) {
-            detail::RankStepBuffers& rb0 = st.ranks[0];
-            out.argmax_ids_host->resize(M);
-            Tensor argmax0_v = rb0.argmax_local_ids.view(0u, Shape{M}, DataType::I32);
-            copy_to_host(
-                rb0.device->compute_stream(),
-                argmax0_v,
-                std::as_writable_bytes(std::span<std::int32_t>{*out.argmax_ids_host}),
-                true);
-        } else {
-            std::vector<std::int32_t> vocab_offsets(static_cast<std::size_t>(ws), 0);
-            std::vector<std::vector<std::int32_t>> local_ids(static_cast<std::size_t>(ws));
-            std::vector<std::vector<float>> local_scores(static_cast<std::size_t>(ws));
-
-            for (int r = 0; r < ws; ++r) {
-                const RankWeights& rw = bw.ranks[static_cast<std::size_t>(r)];
-                detail::RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(r)];
-                Stream& comp = rb.device->compute_stream();
-                const auto vloc = static_cast<std::size_t>(rw.vocab_local);
-                vocab_offsets[static_cast<std::size_t>(r)] = rw.vocab_offset;
-
-                local_ids[static_cast<std::size_t>(r)].resize(M);
-                Tensor argmax_v = rb.argmax_local_ids.view(0u, Shape{M}, DataType::I32);
-                copy_to_host(
-                    comp,
-                    argmax_v,
-                    std::as_writable_bytes(std::span<std::int32_t>{local_ids[static_cast<std::size_t>(r)]}),
-                    true);
-
-                local_scores[static_cast<std::size_t>(r)].resize(M);
-                for (std::size_t m = 0u; m < M; ++m) {
-                    const auto lid = static_cast<std::size_t>(local_ids[static_cast<std::size_t>(r)][m]);
-                    const std::size_t elem_off = (m * vloc + lid) * sizeof(std::uint16_t);
-                    Tensor scalar_v = rb.logits_local.view(elem_off, Shape{1u}, DataType::BF16);
-                    std::uint16_t bits = 0u;
-                    copy_to_host(comp, scalar_v, std::as_writable_bytes(std::span<std::uint16_t>{&bits, 1u}), true);
-                    local_scores[static_cast<std::size_t>(r)][m] = BFloat16{bits}.to_float();
-                }
-            }
-            *out.argmax_ids_host = detail::merge_sharded_argmax_host(vocab_offsets, local_ids, local_scores);
-        }
-    }
+    HeadOutputs epilogue_out = out;
+    epilogue_out.logit_row_count = static_cast<std::uint32_t>(M);
+    detail::exec_head_segment_epilogue(*impl_, st, epilogue_out, nullptr, nullptr);
 }
 
 }  // namespace amiom::model

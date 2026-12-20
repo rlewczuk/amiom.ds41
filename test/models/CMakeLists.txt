@@ -104,3 +104,22 @@ target_link_libraries(test_ced_prefill
 
 amiom_add_test(NAME host_ced_prefill COMMAND test_ced_prefill --test-suite=host LABEL host)
 amiom_add_test(NAME device_ced_prefill COMMAND test_ced_prefill --test-suite=device LABEL device GPUS 1)
+
+add_executable(test_graph_runner
+    test_graph_runner.cpp
+)
+
+target_include_directories(test_graph_runner
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+)
+
+target_link_libraries(test_graph_runner
+    PRIVATE
+        amiom_test_main
+        amiom_deepseek_model
+)
+
+amiom_add_test(NAME host_graph_runner COMMAND test_graph_runner --test-suite=host LABEL host)
+amiom_add_test(NAME device_graph_runner COMMAND test_graph_runner --test-suite=device LABEL device GPUS 1)

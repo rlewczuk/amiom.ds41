@@ -50,6 +50,8 @@ add_library(amiom_deepseek_model STATIC
     cold_expert_baseline.hpp
     fp8_repack.cpp
     fp8_repack.hpp
+    graph_runner.cpp
+    graph_runner.hpp
     kv_cache.cpp
     kv_cache.hpp
     layer_exec.cpp
@@ -59,6 +61,7 @@ add_library(amiom_deepseek_model STATIC
     ${PROJECT_SOURCE_DIR}/include/amiom/model/backbone.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/ced_prefill.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/cold_expert_hook.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/model/graph_runner.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/kv_cache.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/step_state.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/weights.hpp

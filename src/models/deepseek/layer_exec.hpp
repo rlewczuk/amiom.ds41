@@ -2,6 +2,9 @@
 
 #pragma once
 
+#include <cstddef>
+#include <optional>
+
 #include "amiom/engram/streamer.hpp"
 #include "amiom/model/backbone.hpp"
 #include "amiom/model/cold_expert_hook.hpp"
@@ -58,6 +61,31 @@ void fire_replicated_debug_tap(
     }
 }
 
+void exec_layer_segment_a_pre_engram(
+    const BackboneImpl& impl,
+    int layer,
+    BackboneStepBuffers::State& st,
+    bool kv_only_for_ced,
+    const DebugTapHook* debug = nullptr);
+
+void stage_engram_rows_external(
+    const BackboneImpl& impl,
+    int layer,
+    BackboneStepBuffers::State& st,
+    engram::EngramStreamer& engram,
+    bool zero_pad_rows = true);
+
+void exec_layer_segment_a_body(
+    const BackboneImpl& impl,
+    int layer,
+    BackboneStepBuffers::State& st,
+    KvCache& kv_cache,
+    const TapCaptureConfig& taps,
+    bool kv_only_for_ced,
+    bool skip_pre_engram,
+    std::optional<std::size_t> comp_cols_override = std::nullopt,
+    const DebugTapHook* debug = nullptr);
+
 void exec_layer_segment_a(
     const BackboneImpl& impl,
     int layer,
@@ -74,6 +102,13 @@ void exec_layer_routing_and_cold(
     BackboneStepBuffers::State& st,
     ColdExpertHook& hook,
     const DebugTapHook* debug);
+
+void exec_layer_segment_b_graph(
+    const BackboneImpl& impl,
+    int layer,
+    BackboneStepBuffers::State& st,
+    bool cold_present,
+    const DebugTapHook* debug = nullptr);
 
 void exec_layer_segment_b(
     const BackboneImpl& impl, int layer, BackboneStepBuffers::State& st, const DebugTapHook* debug);

@@ -17,6 +17,7 @@ namespace amiom::model {
 
 namespace detail {
 struct BackboneImpl;
+struct BackboneAccess;
 }  // namespace detail
 
 // 40-layer DeepSeek-V4.1-Flash TP4/WS1 forward execution stack.
@@ -91,6 +92,7 @@ public:
         std::span<const Tensor> normed_hidden_per_rank, const HeadOutputs& out, BackboneStepBuffers& bufs) const;
 
 private:
+    friend struct detail::BackboneAccess;
     std::unique_ptr<detail::BackboneImpl> impl_;
 };
 

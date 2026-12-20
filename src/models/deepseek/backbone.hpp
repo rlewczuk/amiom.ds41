@@ -284,6 +284,7 @@ struct RankStepBuffers {
     std::unique_ptr<Event> routing_ready_event;
     std::unique_ptr<Event> hot_ids_ready_event;
     std::unique_ptr<Event> peer_ready_event;
+    std::unique_ptr<Event> head_ready_event;
 
     std::size_t total_vram_bytes = 0;
 };
@@ -344,5 +345,29 @@ struct BackboneImpl {
     };
     std::vector<RankRuntime> ranks;
 };
+
+struct BackboneAccess {
+    [[nodiscard]] static const BackboneImpl& impl(const Backbone& backbone) noexcept { return *backbone.impl_; }
+};
+
+void exec_head_segment_compute(
+    const BackboneImpl& impl,
+    BackboneStepBuffers::State& st,
+    std::uint32_t logit_start_row,
+    std::uint32_t logit_row_count,
+    bool compute_argmax,
+    const DebugTapHook* debug = nullptr);
+
+struct HeadEpilogueScratch {
+    std::span<std::span<std::int32_t>> argmax_local_ids;     // optional [world_size][>= M] pinned staging
+    std::span<std::span<std::uint16_t>> argmax_scalar_bf16;  // optional [world_size][>= 1] pinned staging
+};
+
+void exec_head_segment_epilogue(
+    const BackboneImpl& impl,
+    BackboneStepBuffers::State& st,
+    const HeadOutputs& out,
+    const DebugTapHook* debug = nullptr,
+    const HeadEpilogueScratch* pinned_scratch = nullptr);
 
 }  // namespace amiom::model::detail

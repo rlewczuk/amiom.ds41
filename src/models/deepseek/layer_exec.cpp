@@ -162,25 +162,16 @@ void exec_kv_source_compressor_and_writes(
     }
 }
 
-void exec_engram_injection(
-    const BackboneImpl& impl,
-    int layer,
-    BackboneStepBuffers::State& st,
-    engram::EngramStreamer& engram,
-    const DebugTapHook* debug) {
+void exec_engram_compute(
+    const BackboneImpl& impl, int layer, BackboneStepBuffers::State& st, const DebugTapHook* debug) {
     const BackboneWeights& bw = *impl.weights;
     const ModelArgs& args = bw.args;
     const int ws = bw.world_size;
 
     const auto R = static_cast<std::size_t>(st.host_meta.bucket_rows);
-    const auto active = static_cast<std::size_t>(st.host_meta.active_rows);
     const auto D = static_cast<std::size_t>(args.dim);
     const auto hc_mult = static_cast<std::size_t>(args.hc_mult > 0 ? args.hc_mult : 4);
     const float norm_eps = static_cast<float>(args.norm_eps);
-
-    fire_replicated_debug_tap(debug, layer, "engram.in", st, ws, [&](int r) {
-        return st.ranks[static_cast<std::size_t>(r)].streams_a.view(0u, Shape{R, hc_mult, D}, DataType::F32);
-    });
 
     for (int rank = 0; rank < ws; ++rank) {
         const LayerWeights& lw = bw.ranks[static_cast<std::size_t>(rank)].layers[static_cast<std::size_t>(layer)];
@@ -188,24 +179,11 @@ void exec_engram_injection(
         Stream& comp = rb.device->compute_stream();
         const std::size_t engram_in = lw.engram_wkv.shape()[1];
 
-        engram.wait_layer_on_compute(rank, layer, comp);
-        Tensor live_rows = engram.layer_rows_device(rank, layer);
-        Tensor rows_for_wkv = live_rows;
-
-        if (R > active) {
-            amiom::detail::ScopedDevice guard(rb.device->ordinal());
-            Tensor pad_v = rb.engram_rows_pad.view(0u, Shape{R, engram_in}, DataType::BF16);
-            AMIOM_HIP_CHECK(hipMemsetAsync(pad_v.data(), 0, pad_v.byte_size(), comp.raw()));
-            AMIOM_HIP_CHECK(hipMemcpyAsync(
-                pad_v.data(), live_rows.data(), live_rows.byte_size(), hipMemcpyDeviceToDevice, comp.raw()));
-            rows_for_wkv = pad_v;
-        }
-
+        Tensor rows_for_wkv = rb.engram_rows_pad.view(0u, Shape{R, engram_in}, DataType::BF16);
         Tensor engram_kv_v = rb.engram_kv.view(0u, Shape{R, (hc_mult + 1u) * D}, DataType::BF16);
         if (lw.engram_wkv.kind == DenseMatrixWeight::Kind::Bf16) {
-            Tensor rounded_v = rb.engram_rows_pad.view(0u, Shape{R, engram_in}, DataType::BF16);
-            ops::round_activations(rows_for_wkv, ops::RoundingMode::Fp8E8m0, 32u, rounded_v, &comp);
-            ops::linear(rounded_v, lw.engram_wkv.raw, engram_kv_v, &comp, &rb.linear_ws);
+            ops::round_activations(rows_for_wkv, ops::RoundingMode::Fp8E8m0, 32u, rows_for_wkv, &comp);
+            ops::linear(rows_for_wkv, lw.engram_wkv.raw, engram_kv_v, &comp, &rb.linear_ws);
         } else {
             run_dense_linear_op(rows_for_wkv, rows_for_wkv, lw.engram_wkv, engram_kv_v, rb, comp);
         }
@@ -300,14 +278,98 @@ void run_p2p_ar_all_ranks(
     }
 }
 
-void exec_layer_segment_a(
+void exec_layer_segment_a_pre_engram(
+    const BackboneImpl& impl,
+    int layer,
+    BackboneStepBuffers::State& st,
+    bool kv_only_for_ced,
+    const DebugTapHook* debug) {
+    const BackboneWeights& bw = *impl.weights;
+    const ModelArgs& args = bw.args;
+    const int ws = bw.world_size;
+    (void)plan_layer_segments(st.layer_table, layer, kv_only_for_ced, false);
+
+    const auto R = static_cast<std::size_t>(st.host_meta.bucket_rows);
+    const auto D = static_cast<std::size_t>(args.dim);
+    const auto hc_mult = static_cast<std::size_t>(args.hc_mult > 0 ? args.hc_mult : 4);
+    const bool debug_active = (debug != nullptr) && debug->active();
+    const LayerArScheduleEntry ar_plan =
+        select_layer_ar_modes(args, layer, ws, R, st.config.decode_ar_max_bytes, debug_active);
+
+    if (layer > 0) {
+        if (ar_plan.entry_ar != ArMode::None) {
+            run_p2p_ar_all_ranks(
+                st,
+                ws,
+                R,
+                D,
+                [](const RankStepBuffers& rb) -> const Tensor& { return rb.ffn_partial; },
+                [](RankStepBuffers& rb) -> Tensor& { return rb.ar_buf; });
+        }
+        fire_replicated_debug_tap(debug, layer - 1, "ffn.out", st, ws, [&](int r) {
+            const auto& rb = st.ranks[static_cast<std::size_t>(r)];
+            return (ws == 4 ? rb.ar_buf : rb.ffn_partial).view(0u, Shape{R, D}, DataType::BF16);
+        });
+        for (int r = 0; r < ws; ++r) {
+            RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(r)];
+            Stream& comp = rb.device->compute_stream();
+
+            Tensor ffn_red_v = (ws == 4 ? rb.ar_buf : rb.ffn_partial).view(0u, Shape{R, D}, DataType::BF16);
+            Tensor streams_b_v = rb.streams_b.view(0u, Shape{R, hc_mult, D}, DataType::F32);
+            Tensor post_v = rb.prev_ffn_post.view(0u, Shape{R, hc_mult}, DataType::F32);
+            Tensor comb_v = rb.prev_ffn_comb.view(0u, Shape{R, hc_mult, hc_mult}, DataType::F32);
+            Tensor streams_a_v = rb.streams_a.view(0u, Shape{R, hc_mult, D}, DataType::F32);
+            ops::hc_post(ffn_red_v, streams_b_v, post_v, comb_v, streams_a_v, &comp);
+        }
+        fire_replicated_debug_tap(debug, layer - 1, "out", st, ws, [&](int r) {
+            return st.ranks[static_cast<std::size_t>(r)].streams_a.view(0u, Shape{R, hc_mult, D}, DataType::F32);
+        });
+    }
+
+    fire_replicated_debug_tap(debug, layer, "engram.in", st, ws, [&](int r) {
+        return st.ranks[static_cast<std::size_t>(r)].streams_a.view(0u, Shape{R, hc_mult, D}, DataType::F32);
+    });
+}
+
+void stage_engram_rows_external(
+    const BackboneImpl& impl,
+    int layer,
+    BackboneStepBuffers::State& st,
+    engram::EngramStreamer& engram,
+    bool zero_pad_rows) {
+    const BackboneWeights& bw = *impl.weights;
+    const int ws = bw.world_size;
+    const auto R = static_cast<std::size_t>(st.host_meta.bucket_rows);
+    const auto active = static_cast<std::size_t>(st.host_meta.active_rows);
+
+    for (int rank = 0; rank < ws; ++rank) {
+        const LayerWeights& lw = bw.ranks[static_cast<std::size_t>(rank)].layers[static_cast<std::size_t>(layer)];
+        RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(rank)];
+        Stream& comp = rb.device->compute_stream();
+        const std::size_t engram_in = lw.engram_wkv.shape()[1];
+
+        engram.wait_layer_on_compute(rank, layer, comp);
+        Tensor live_rows = engram.layer_rows_device(rank, layer);
+        Tensor pad_v = rb.engram_rows_pad.view(0u, Shape{R, engram_in}, DataType::BF16);
+        amiom::detail::ScopedDevice guard(rb.device->ordinal());
+        AMIOM_HIP_CHECK(
+            hipMemcpyAsync(pad_v.data(), live_rows.data(), live_rows.byte_size(), hipMemcpyDeviceToDevice, comp.raw()));
+        if (R > active && zero_pad_rows) {
+            AMIOM_HIP_CHECK(hipMemsetAsync(
+                pad_v.data() + live_rows.byte_size(), 0, pad_v.byte_size() - live_rows.byte_size(), comp.raw()));
+        }
+    }
+}
+
+void exec_layer_segment_a_body(
     const BackboneImpl& impl,
     int layer,
     BackboneStepBuffers::State& st,
     KvCache& kv_cache,
-    engram::EngramStreamer* engram,
     const TapCaptureConfig& taps,
     bool kv_only_for_ced,
+    bool skip_pre_engram,
+    std::optional<std::size_t> comp_cols_override,
     const DebugTapHook* debug) {
     const BackboneWeights& bw = *impl.weights;
     const ModelArgs& args = bw.args;
@@ -334,15 +396,11 @@ void exec_layer_segment_a(
         select_layer_ar_modes(args, layer, ws, R, st.config.decode_ar_max_bytes, debug_active);
     const bool has_engram =
         (plan.runs_engram || ar_plan.has_engram) && bw.ranks[0].layers[static_cast<std::size_t>(layer)].has_engram;
-    if (has_engram && engram == nullptr) {
-        throw std::invalid_argument(
-            "Backbone::run_layer_segment_a: non-null EngramStreamer required on Engram layer " + std::to_string(layer));
-    }
 
     // -------------------------------------------------------------------------
     // 1. Incoming FFN AR (L > 0) + hc_post + optional Engram + hc_pre + attn_norm
     // -------------------------------------------------------------------------
-    if (layer > 0 && ar_plan.entry_ar == ArMode::FusedDecode) {
+    if (!skip_pre_engram && layer > 0 && ar_plan.entry_ar == ArMode::FusedDecode) {
         for (int r = 0; r < ws; ++r) {
             const LayerWeights& lw = bw.ranks[static_cast<std::size_t>(r)].layers[static_cast<std::size_t>(layer)];
             RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(r)];
@@ -371,7 +429,7 @@ void exec_layer_segment_a(
                 &comp);
         }
     } else {
-        if (layer > 0) {
+        if (!skip_pre_engram && layer > 0) {
             if (ar_plan.entry_ar != ArMode::None) {
                 run_p2p_ar_all_ranks(
                     st,
@@ -402,7 +460,7 @@ void exec_layer_segment_a(
         }
 
         if (has_engram) {
-            exec_engram_injection(impl, layer, st, *engram, debug);
+            exec_engram_compute(impl, layer, st, debug);
         }
         fire_replicated_debug_tap(debug, layer, "in", st, ws, [&](int r) {
             return st.ranks[static_cast<std::size_t>(r)].streams_a.view(0u, Shape{R, hc_mult, D}, DataType::F32);
@@ -571,8 +629,10 @@ void exec_layer_segment_a(
                 Tensor comp_idxs_v = rb.comp_idxs.view(0u, Shape{R, st.index_topk}, DataType::I32);
                 Tensor dual_idxs_v = rb.topk_idxs_dual.view(0u, Shape{R, W + st.index_topk}, DataType::I32);
 
-                const std::size_t max_comp_cols =
+                const std::size_t raw_max_comp_cols =
                     (info.compress_ratio == 1) ? st.host_meta.max_compress_cols1 : st.host_meta.max_compress_cols2;
+                const std::size_t max_comp_cols =
+                    comp_cols_override.has_value() ? *comp_cols_override : raw_max_comp_cols;
 
                 if (max_comp_cols == 0u) {
                     amiom::detail::ScopedDevice guard(rb.device->ordinal());
@@ -911,6 +971,33 @@ void exec_layer_segment_a(
     });
 }
 
+void exec_layer_segment_a(
+    const BackboneImpl& impl,
+    int layer,
+    BackboneStepBuffers::State& st,
+    KvCache& kv_cache,
+    engram::EngramStreamer* engram,
+    const TapCaptureConfig& taps,
+    bool kv_only_for_ced,
+    const DebugTapHook* debug) {
+    const BackboneWeights& bw = *impl.weights;
+    const LayerSegmentPlan plan = plan_layer_segments(
+        st.layer_table, layer, kv_only_for_ced, taps.l37_39_taps != nullptr && taps.tap_row_count > 0u);
+    const bool has_engram = plan.runs_engram && bw.ranks[0].layers[static_cast<std::size_t>(layer)].has_engram;
+    if (has_engram) {
+        if (engram == nullptr) {
+            throw std::invalid_argument(
+                "Backbone::run_layer_segment_a: non-null EngramStreamer required on Engram layer " +
+                std::to_string(layer));
+        }
+        exec_layer_segment_a_pre_engram(impl, layer, st, kv_only_for_ced, debug);
+        stage_engram_rows_external(impl, layer, st, *engram, true);
+        exec_layer_segment_a_body(impl, layer, st, kv_cache, taps, kv_only_for_ced, true, std::nullopt, debug);
+    } else {
+        exec_layer_segment_a_body(impl, layer, st, kv_cache, taps, kv_only_for_ced, false, std::nullopt, debug);
+    }
+}
+
 void exec_layer_routing_and_cold(
     const BackboneImpl& impl,
     int layer,
@@ -989,8 +1076,8 @@ void exec_layer_routing_and_cold(
     st.hot_ids_uploaded = true;
 }
 
-void exec_layer_segment_b(
-    const BackboneImpl& impl, int layer, BackboneStepBuffers::State& st, const DebugTapHook* debug) {
+void exec_layer_segment_b_graph(
+    const BackboneImpl& impl, int layer, BackboneStepBuffers::State& st, bool cold_present, const DebugTapHook* debug) {
     const BackboneWeights& bw = *impl.weights;
     const ModelArgs& args = bw.args;
     const int ws = bw.world_size;
@@ -1087,8 +1174,10 @@ void exec_layer_segment_b(
 
         // 3. Add rank-0 Cold Expert contribution
         if (r == 0) {
-            Tensor cold_out0_v = rb.cold_out_rank0.view(0u, Shape{R, D}, DataType::BF16);
-            ops::add(routed_out_v, cold_out0_v, routed_out_v, &comp);
+            if (cold_present) {
+                Tensor cold_out0_v = rb.cold_out_rank0.view(0u, Shape{R, D}, DataType::BF16);
+                ops::add(routed_out_v, cold_out0_v, routed_out_v, &comp);
+            }
             fire_debug_tap(debug, layer, "routed.out", routed_out_v);
         }
 
@@ -1096,6 +1185,11 @@ void exec_layer_segment_b(
         Tensor ffn_partial_v = rb.ffn_partial.view(0u, Shape{R, D}, DataType::BF16);
         ops::add(shared_out_v, routed_out_v, ffn_partial_v, &comp);
     }
+}
+
+void exec_layer_segment_b(
+    const BackboneImpl& impl, int layer, BackboneStepBuffers::State& st, const DebugTapHook* debug) {
+    exec_layer_segment_b_graph(impl, layer, st, true, debug);
 }
 
 }  // namespace amiom::model::detail
