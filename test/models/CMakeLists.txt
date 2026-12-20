@@ -85,3 +85,22 @@ target_link_libraries(test_forward_stack
 
 amiom_add_test(NAME host_forward_stack COMMAND test_forward_stack --test-suite=host LABEL host)
 amiom_add_test(NAME device_forward_stack COMMAND test_forward_stack --test-suite=device LABEL device GPUS 1)
+
+add_executable(test_ced_prefill
+    test_ced_prefill.cpp
+)
+
+target_include_directories(test_ced_prefill
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+)
+
+target_link_libraries(test_ced_prefill
+    PRIVATE
+        amiom_test_main
+        amiom_deepseek_model
+)
+
+amiom_add_test(NAME host_ced_prefill COMMAND test_ced_prefill --test-suite=host LABEL host)
+amiom_add_test(NAME device_ced_prefill COMMAND test_ced_prefill --test-suite=device LABEL device GPUS 1)

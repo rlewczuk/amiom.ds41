@@ -44,6 +44,8 @@ target_link_libraries(amiom_deepseek_host
 add_library(amiom_deepseek_model STATIC
     backbone.cpp
     backbone.hpp
+    ced_prefill.cpp
+    ced_prefill.hpp
     cold_expert_baseline.cpp
     cold_expert_baseline.hpp
     fp8_repack.cpp
@@ -55,6 +57,7 @@ add_library(amiom_deepseek_model STATIC
     weights.cpp
     weights.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/backbone.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/model/ced_prefill.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/cold_expert_hook.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/kv_cache.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/step_state.hpp
