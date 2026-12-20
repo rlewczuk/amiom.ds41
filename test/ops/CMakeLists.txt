@@ -147,3 +147,12 @@ amiom_add_test(
     GPUS 1
     NEEDS AMIOM_DATA_DIR
 )
+
+add_executable(test_op_p2p_ar test_p2p_ar.cpp)
+target_include_directories(test_op_p2p_ar PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test_op_p2p_ar PRIVATE libamiom amiom_test_main)
+
+amiom_add_test(NAME host_op_p2p_ar COMMAND test_op_p2p_ar --test-suite=host LABEL host)
+amiom_add_test(NAME device_op_p2p_ar_1gpu COMMAND test_op_p2p_ar --test-suite=device_1gpu LABEL device GPUS 1)
+amiom_add_test(NAME device_op_p2p_ar_2gpu COMMAND test_op_p2p_ar --test-suite=device_2gpu LABEL device GPUS 2)
+amiom_add_test(NAME device_op_p2p_ar_4gpu COMMAND test_op_p2p_ar --test-suite=device_4gpu LABEL device GPUS 4)
