@@ -47,3 +47,22 @@ amiom_add_test(
     LOCKS ram
     NEEDS AMIOM_MODEL
 )
+
+add_executable(test_kv_cache
+    test_kv_cache.cpp
+)
+
+target_include_directories(test_kv_cache
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+)
+
+target_link_libraries(test_kv_cache
+    PRIVATE
+        amiom_test_main
+        amiom_deepseek_model
+)
+
+amiom_add_test(NAME host_kv_cache COMMAND test_kv_cache --test-suite=host LABEL host)
+amiom_add_test(NAME device_kv_cache COMMAND test_kv_cache --test-suite=device LABEL device GPUS 1)

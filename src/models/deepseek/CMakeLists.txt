@@ -17,6 +17,8 @@ add_library(amiom_deepseek_host STATIC
     kv_policy.hpp
     kv_reach.cpp
     kv_reach.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/model/kv_reach.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/model/layer_table.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/model_args.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/moe/moe_shape.hpp
 )
@@ -37,13 +39,16 @@ target_link_libraries(amiom_deepseek_host
         nlohmann_json::nlohmann_json
 )
 
-# Device-aware DeepSeek-V4.1-Flash model components (weight loader, sharder, FP8 repacker).
+# Device-aware DeepSeek-V4.1-Flash model components (weight loader, sharder, FP8 repacker, KV cache).
 # Keeps amiom_deepseek_host strictly HIP-free.
 add_library(amiom_deepseek_model STATIC
     fp8_repack.cpp
     fp8_repack.hpp
+    kv_cache.cpp
+    kv_cache.hpp
     weights.cpp
     weights.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/model/kv_cache.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/weights.hpp
 )
 
