@@ -90,3 +90,26 @@ set_tests_properties(host_engine_process host_engine_protocol host_engine_reques
 # The engine reads only its own GGUF model flags/env vars.
 amiom_add_test(NAME host_engine_grep COMMAND sh -c "! grep -rE '(TTIOM|AMIOM)_(CHECKPOINT|ISTA)_DIR' app src include"
                WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABEL host)
+
+# Pure-host MultiSessionScheduler test executable: links only amiom_engine (proves HIP-free isolation).
+add_executable(test_multi_session_sched_host test_multi_session_sched.cpp)
+target_link_libraries(test_multi_session_sched_host
+    PRIVATE
+        amiom_test_main
+        amiom_engine
+)
+amiom_add_test(NAME host_multi_session_sched
+               COMMAND test_multi_session_sched_host --test-suite=host
+               LABEL host)
+
+# 1-GPU device test executable for MultiSessionRunner (links amiom_engine_device).
+add_executable(test_multi_session_sched_device test_multi_session_sched.cpp)
+target_compile_definitions(test_multi_session_sched_device PRIVATE AMIOM_WITH_DEVICE_RUNNER)
+target_link_libraries(test_multi_session_sched_device
+    PRIVATE
+        amiom_test_main
+        amiom_engine_device
+)
+amiom_add_test(NAME device_multi_session_sched
+               COMMAND test_multi_session_sched_device --test-suite=device
+               LABEL device GPUS 1)

@@ -137,20 +137,24 @@ struct ChunkRule {
 };
 
 // Chooses each next step (rules 1 and 2). Rule 1: while a lane has a part ready and another is prefilling, chunks
-// and 32-row steps alternate (a 32-row step first); chunk turns go round-robin in admission order, one chunk a
+// and window steps alternate (a window step first); chunk turns go round-robin in admission order, one chunk a
 // turn; the chunk's rows are min(the lane's chunk, the rule's size for what is ready at this choice). Rule 2: parts
-// oldest-ready first (ties in admission order) while their rows fit in 32, stopping at the first that does not fit;
-// rows placed score, then prompt, then decode parts, each in admission order.
+// oldest-ready first (ties in admission order) while their rows fit in max_window_rows (default step_rows = 32),
+// stopping at the first that does not fit; rows placed score, then prompt, then decode parts, each in admission order.
 class StepChooser {
     static constexpr std::int64_t no_cut = std::numeric_limits<std::int64_t>::max();
 
 public:
-    // The default never cuts a lane's chunk.
-    explicit StepChooser(ChunkRule rule = {.chunk = no_cut, .shared = no_cut, .always_shared = false}) : rule_(rule) {}
+    // The default never cuts a lane's chunk and packs at most step_rows (32) window rows.
+    explicit StepChooser(
+        ChunkRule rule = {.chunk = no_cut, .shared = no_cut, .always_shared = false},
+        std::size_t max_window_rows = step_rows);
+    [[nodiscard]] std::size_t max_window_rows() const noexcept { return max_window_rows_; }
     StepChoice next(std::span<const Lane> lanes);
 
 private:
     ChunkRule rule_;
+    std::size_t max_window_rows_ = step_rows;
     enum class Ran : std::uint8_t { nothing, chunk, window };
     Ran last_ = Ran::nothing;
     std::optional<std::uint64_t> last_chunk_;  // the admission of the last chunk's lane

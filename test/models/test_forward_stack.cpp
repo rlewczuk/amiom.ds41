@@ -516,6 +516,62 @@ TEST_SUITE("host") {
         CHECK(chunk_meta.swa_copy_out_spans[2].src_row == 320 + 0);
         CHECK(chunk_meta.swa_copy_out_spans[2].dst_row == 160 + 32);
         CHECK(chunk_meta.swa_copy_out_spans[2].row_count == 18);
+
+        // Multi-session >32-row decode batch (16 sessions x 3 rows = 48 rows, each session <= 32 rows)
+        // uses per-session SWA rings rather than the single-session chunk ring.
+        const LayerTable table16 = LayerTable::build(args, 512, 64, 16);
+        std::vector<std::int32_t> batch48_toks(48, 7);
+        std::vector<std::int32_t> batch48_sess(48, 0);
+        std::vector<std::int64_t> batch48_pos(48, 0);
+        for (int s = 0; s < 16; ++s) {
+            for (int r = 0; r < 3; ++r) {
+                const auto idx = static_cast<std::size_t>(s * 3 + r);
+                batch48_sess[idx] = s;
+                batch48_pos[idx] = 10 + s + r;
+            }
+        }
+        const HostStepMetadata meta48 = build_host_step_metadata(
+            table16,
+            StepInputs{
+                .step_id = 4,
+                .bucket_rows = 48,
+                .token_ids = batch48_toks,
+                .session_ids = batch48_sess,
+                .positions = batch48_pos,
+            },
+            16);
+        CHECK(!meta48.use_chunk_ring);
+        CHECK(meta48.swa_copy_in_spans.empty());
+        CHECK(meta48.swa_copy_out_spans.empty());
+        for (int s = 0; s < 16; ++s) {
+            const auto idx = static_cast<std::size_t>(s * 3);
+            const std::int64_t expected_slot =
+                table16.session_ring_offset(s) + ((10 + s) % table16.session_ring_slots());
+            CHECK(meta48.swa_write_rows[idx] == expected_slot);
+        }
+
+        // Mixed batch where one session exceeds 32 rows alongside another session still throws.
+        std::vector<std::int32_t> mixed_bad_toks(34, 1);
+        std::vector<std::int32_t> mixed_bad_sess(34, 0);
+        std::vector<std::int64_t> mixed_bad_pos(34, 0);
+        for (int i = 0; i < 33; ++i) {
+            mixed_bad_sess[static_cast<std::size_t>(i)] = 0;
+            mixed_bad_pos[static_cast<std::size_t>(i)] = i;
+        }
+        mixed_bad_sess[33] = 1;
+        mixed_bad_pos[33] = 0;
+        CHECK_THROWS_AS(
+            (void)build_host_step_metadata(
+                table16,
+                StepInputs{
+                    .step_id = 5,
+                    .bucket_rows = 48,
+                    .token_ids = mixed_bad_toks,
+                    .session_ids = mixed_bad_sess,
+                    .positions = mixed_bad_pos,
+                },
+                16),
+            std::invalid_argument);
     }
 
     TEST_CASE("merge_sharded_argmax_host picks max score and breaks ties to lowest global vocab ID") {

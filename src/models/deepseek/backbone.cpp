@@ -428,6 +428,8 @@ HostStepMetadata build_host_step_metadata(
 
     bool all_same_session = true;
     std::int32_t first_session = 0;
+    std::vector<int> session_row_totals(static_cast<std::size_t>(max_sessions), 0);
+    int max_rows_per_session = 0;
     for (int i = 0; i < active_rows; ++i) {
         const std::int32_t s = inputs.session_ids.empty() ? 0 : inputs.session_ids[static_cast<std::size_t>(i)];
         if (s < 0 || s >= max_sessions) {
@@ -436,6 +438,7 @@ HostStepMetadata build_host_step_metadata(
                 std::to_string(max_sessions) + ")");
         }
         m.session_ids[static_cast<std::size_t>(i)] = s;
+        max_rows_per_session = std::max(max_rows_per_session, ++session_row_totals[static_cast<std::size_t>(s)]);
         if (i == 0) {
             first_session = s;
         } else if (s != first_session) {
@@ -443,7 +446,7 @@ HostStepMetadata build_host_step_metadata(
         }
     }
 
-    const bool use_chunk_ring = (max_sessions > 1) && (active_rows > 32);
+    const bool use_chunk_ring = (max_sessions > 1) && (max_rows_per_session > 32);
     if (use_chunk_ring && !all_same_session) {
         throw std::invalid_argument(
             "build_host_step_metadata: multi-session chunk step (>32 rows) must belong to a single session");

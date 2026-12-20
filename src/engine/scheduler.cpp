@@ -212,6 +212,12 @@ int row_rank(PartKind k) {
 
 }  // namespace
 
+StepChooser::StepChooser(ChunkRule rule, std::size_t max_window_rows) : rule_(rule), max_window_rows_(max_window_rows) {
+    if (max_window_rows_ == 0u) {
+        throw std::invalid_argument("StepChooser: max_window_rows must be positive");
+    }
+}
+
 StepChoice StepChooser::next(std::span<const Lane> lanes) {
     std::vector<std::size_t> ready, prefilling;
     for (std::size_t i = 0; i < lanes.size(); ++i) {
@@ -253,7 +259,7 @@ StepChoice StepChooser::next(std::span<const Lane> lanes) {
     std::size_t rows = 0;
     for (const std::size_t i : ready) {
         const ReadyPart& p = *lanes[i].part;  // NOLINT(bugprone-unchecked-optional-access): ready lanes have a part
-        if (rows + p.rows > step_rows) {
+        if (rows + p.rows > max_window_rows_) {
             break;
         }
         rows += p.rows;

@@ -25,6 +25,8 @@ add_library(amiom_engine STATIC
     hardware_defaults.cpp
     memory_ledger.cpp
     memory_ledger.hpp
+    multi_session_scheduler.cpp
+    multi_session_scheduler.hpp
     prompt_cache.cpp
     prompt_cache.hpp
     prompt_check.cpp
@@ -45,6 +47,7 @@ add_library(amiom_engine STATIC
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/engine.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/fake_backend.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/hardware_defaults.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engine/multi_session_scheduler.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/reports.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/watchdog.hpp
 )
@@ -71,4 +74,57 @@ target_link_libraries(amiom_engine
         amiom_deepseek_host
         nlohmann_json::nlohmann_json
         Threads::Threads
+)
+
+function(_amiom_assert_hip_free root_target)
+    set(_queue "${root_target}")
+    set(_visited "")
+    while(_queue)
+        list(POP_FRONT _queue _cur)
+        if(_cur IN_LIST _visited)
+            continue()
+        endif()
+        list(APPEND _visited "${_cur}")
+        foreach(_prop LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
+            if(TARGET "${_cur}")
+                get_target_property(_libs "${_cur}" "${_prop}")
+            else()
+                set(_libs "")
+            endif()
+            if(_libs)
+                foreach(_lib IN LISTS _libs)
+                    string(REGEX REPLACE "^\\$<LINK_ONLY:(.*)>$" "\\1" _clean "${_lib}")
+                    if(_clean MATCHES "(^libamiom$|^hip::|^roc::|^ttnn|amiom_deepseek_model|amiom_engram_stream|amiom_engine_device)")
+                        message(FATAL_ERROR
+                            "${root_target} must remain strictly HIP-free, but transitively links '${_clean}' via '${_cur}'")
+                    endif()
+                    if(TARGET "${_clean}" AND NOT _clean IN_LIST _visited)
+                        list(APPEND _queue "${_clean}")
+                    endif()
+                endforeach()
+            endif()
+        endforeach()
+    endwhile()
+endfunction()
+_amiom_assert_hip_free(amiom_engine)
+
+# Device-aware continuous-batching runner linking amiom_engine + amiom_deepseek_model.
+# Kept separate from amiom_engine so amiom_engine remains strictly HIP-free.
+add_library(amiom_engine_device STATIC
+    multi_session_runner.cpp
+    multi_session_runner.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engine/multi_session_runner.hpp
+)
+
+target_include_directories(amiom_engine_device
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/include
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(amiom_engine_device
+    PUBLIC
+        amiom_engine
+        amiom_deepseek_model
 )

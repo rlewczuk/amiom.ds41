@@ -1193,4 +1193,31 @@ TEST_SUITE("sessions") {
         CHECK_FALSE(final_point(on, 4000, 0));
         CHECK_FALSE(final_point(CacheTargets{}, 9000, 8557));
     }
+
+    TEST_CASE("step choice, configurable max_window_rows packs up to 48 rows without breaking default 32") {
+        std::vector<Lane> lanes;
+        lanes.reserve(16);
+        for (std::uint64_t a = 0; a < 16; ++a) {
+            lanes.push_back(ready(a, PartKind::decode, 3, 0));  // 16 x 3 = 48 rows
+        }
+
+        // Default constructor still caps at step_rows = 32 (10 lanes = 30 rows, 11th overflows 32).
+        StepChooser default_chooser;
+        CHECK(default_chooser.next(lanes).parts.size() == 10u);
+
+        // Configured max_window_rows = 48 packs all 16 lanes (48 rows) and stops when next overflows.
+        StepChooser wide_chooser(
+            ChunkRule{.chunk = 4096, .shared = 2048, .always_shared = false}, /*max_window_rows=*/48u);
+        const StepChoice full = wide_chooser.next(lanes);
+        CHECK(full.parts.size() == 16u);
+
+        lanes.push_back(ready(16, PartKind::decode, 1, 0));
+        const StepChoice capped = wide_chooser.next(lanes);
+        CHECK(capped.parts.size() == 16u);
+        CHECK(admissions(lanes, capped).back() == 15u);
+
+        CHECK_THROWS_AS(
+            (void)StepChooser(ChunkRule{.chunk = 4096, .shared = 2048, .always_shared = false}, 0u),
+            std::invalid_argument);
+    }
 }
