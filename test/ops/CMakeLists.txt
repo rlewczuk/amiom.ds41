@@ -170,3 +170,10 @@ amiom_add_test(
     GPUS 1
     NEEDS AMIOM_DATA_DIR
 )
+
+add_executable(test_op_moe_ggml_quants test_moe_ggml_quants.cpp)
+target_include_directories(test_op_moe_ggml_quants PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test_op_moe_ggml_quants PRIVATE libamiom amiom_test_main)
+
+amiom_add_test(NAME host_op_moe_ggml_quants COMMAND test_op_moe_ggml_quants --test-suite=host LABEL host)
+amiom_add_test(NAME device_op_moe_ggml_quants COMMAND test_op_moe_ggml_quants --test-suite=device LABEL device GPUS 1)

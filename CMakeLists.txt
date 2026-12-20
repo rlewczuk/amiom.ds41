@@ -97,6 +97,8 @@ target_include_directories(amiom_types
         ${PROJECT_SOURCE_DIR}/include
 )
 
+add_subdirectory(src/loader)
+
 add_library(libamiom STATIC
     include/amiom/buffer.hpp
     include/amiom/device.hpp
@@ -107,6 +109,7 @@ add_library(libamiom STATIC
     include/amiom/ops/add.hpp
     include/amiom/ops/linear.hpp
     include/amiom/ops/matmul.hpp
+    include/amiom/ops/moe_ggml_quants.hpp
     include/amiom/stream.hpp
     include/amiom/tensor.hpp
     src/shim/buffer.cpp
@@ -133,13 +136,13 @@ target_link_libraries(libamiom
     PUBLIC
         amiom_build_info_lib
         amiom_types
+        amiom_loader
         hip::host
         roc::hipblaslt
         roc::rocblas
         nlohmann_json::nlohmann_json
 )
 
-add_subdirectory(src/loader)
 add_subdirectory(src/tokenizer)
 add_subdirectory(src/placement)
 add_subdirectory(src/reader)

@@ -25,6 +25,7 @@
 #include "amiom/ops/linear.hpp"
 #include "amiom/ops/matmul.hpp"
 #include "amiom/ops/mhc.hpp"
+#include "amiom/ops/moe_ggml_quants.hpp"
 #include "amiom/ops/moe_mxfp4.hpp"
 #include "amiom/ops/rmsnorm.hpp"
 #include "amiom/ops/rope.hpp"
@@ -1210,6 +1211,134 @@ void add_sparse_attn_benches(Table& out) {
     }
 }
 
+void add_moe_ggml_benches(Table& out) {
+    struct FmtSpec {
+        const char* tag;
+        amiom::DataType dt;
+    };
+    constexpr FmtSpec kFormats[] = {
+        {"iq3_xxs", amiom::DataType::IQ3_XXS},
+        {"q3_k", amiom::DataType::Q3_K},
+        {"iq2_s", amiom::DataType::IQ2_S},
+        {"iq2_xxs", amiom::DataType::IQ2_XXS},
+        {"iq2_xs", amiom::DataType::IQ2_XS},
+        {"iq3_s", amiom::DataType::IQ3_S},
+        {"q8_0", amiom::DataType::Q8_0},
+        {"q6_k", amiom::DataType::Q6_K},
+        {"mxfp4", amiom::DataType::MXFP4},
+    };
+
+    constexpr std::size_t kN = 2304u;
+    constexpr std::size_t kK = 5120u;
+
+    for (const FmtSpec& f : kFormats) {
+        const amiom::DTypeInfo& info = amiom::dtype_info(f.dt);
+        const double w_bytes = static_cast<double>(kN * (kK / info.block_elements) * info.block_bytes);
+
+        // Decode GEMV (M = 1): report GB/s.
+        out.push_back(
+            Bench{
+                .name = std::string("moe_ggml/gemv-1-") + f.tag + "-2304x5120",
+                .reps = 50,
+                .bytes = 2.0 * static_cast<double>(kK + kN) + w_bytes,
+                .flops = 0.0,
+                .make =
+                    [dt = f.dt](amiom::Device& dev) {
+                        amiom::Tensor x = amiom::zeros(amiom::Shape{1u, kK}, amiom::DataType::BF16, dev);
+                        amiom::Tensor w = amiom::zeros(amiom::Shape{kN, kK}, dt, dev);
+                        amiom::Tensor y = amiom::zeros(amiom::Shape{1u, kN}, amiom::DataType::BF16, dev);
+                        const std::size_t ws_bytes = amiom::ops::quant_gemm_workspace_bytes(dt, 1u, kN, kK);
+                        amiom::Tensor ws = amiom::create_device_tensor(
+                            amiom::Shape{ws_bytes > 0u ? ws_bytes : 256u}, amiom::DataType::U8, dev);
+                        return Case{
+                            .run =
+                                [x, w, y, ws, &dev]() mutable {
+                                    amiom::ops::quant_gemm(x, w, y, &ws, &dev.compute_stream());
+                                },
+                        };
+                    },
+            });
+
+        // Prefill WMMA (M = 64): report TFLOP/s.
+        out.push_back(
+            Bench{
+                .name = std::string("moe_ggml/wmma-64-") + f.tag + "-2304x5120",
+                .reps = 20,
+                .bytes = 0.0,
+                .flops = 2.0 * 64.0 * static_cast<double>(kN) * static_cast<double>(kK),
+                .make =
+                    [dt = f.dt](amiom::Device& dev) {
+                        amiom::Tensor x = amiom::zeros(amiom::Shape{64u, kK}, amiom::DataType::BF16, dev);
+                        amiom::Tensor w = amiom::zeros(amiom::Shape{kN, kK}, dt, dev);
+                        amiom::Tensor y = amiom::zeros(amiom::Shape{64u, kN}, amiom::DataType::BF16, dev);
+                        const std::size_t ws_bytes = amiom::ops::quant_gemm_workspace_bytes(dt, 64u, kN, kK);
+                        amiom::Tensor ws = amiom::create_device_tensor(
+                            amiom::Shape{ws_bytes > 0u ? ws_bytes : 256u}, amiom::DataType::U8, dev);
+                        return Case{
+                            .run =
+                                [x, w, y, ws, &dev]() mutable {
+                                    amiom::ops::quant_gemm(x, w, y, &ws, &dev.compute_stream());
+                                },
+                        };
+                    },
+            });
+    }
+
+    // End-to-end mixed UD-IQ3_XXS decode MoE (M = 1, E = 384, top_k = 6, w1/w3 = IQ2_S, w2 = IQ3_XXS).
+    constexpr std::size_t kDim = 5120u;
+    constexpr std::size_t kInter = 2304u;
+    constexpr std::size_t kExperts = 384u;
+    constexpr std::size_t kTopK = 6u;
+    const auto& iq2s_info = amiom::dtype_info(amiom::DataType::IQ2_S);
+    const auto& iq3xxs_info = amiom::dtype_info(amiom::DataType::IQ3_XXS);
+    const double w13_expert_bytes =
+        static_cast<double>(kInter * (kDim / iq2s_info.block_elements) * iq2s_info.block_bytes);
+    const double w2_expert_bytes =
+        static_cast<double>(kDim * (kInter / iq3xxs_info.block_elements) * iq3xxs_info.block_bytes);
+    const double moe_bytes = static_cast<double>(kTopK) * (2.0 * w13_expert_bytes + w2_expert_bytes) + 4.0 * kDim;
+
+    out.push_back(
+        Bench{
+            .name = "moe_ggml/moe-1-mixed-ud-iq3-xxs",
+            .reps = 10,
+            .bytes = moe_bytes,
+            .flops = 0.0,
+            .make =
+                [](amiom::Device& dev) {
+                    amiom::Tensor x = amiom::zeros(amiom::Shape{1u, kDim}, amiom::DataType::BF16, dev);
+                    amiom::Tensor w1 = amiom::zeros(amiom::Shape{kExperts, kInter, kDim}, amiom::DataType::IQ2_S, dev);
+                    amiom::Tensor w3 = amiom::zeros(amiom::Shape{kExperts, kInter, kDim}, amiom::DataType::IQ2_S, dev);
+                    amiom::Tensor w2 =
+                        amiom::zeros(amiom::Shape{kExperts, kDim, kInter}, amiom::DataType::IQ3_XXS, dev);
+                    amiom::Tensor y = amiom::zeros(amiom::Shape{1u, kDim}, amiom::DataType::BF16, dev);
+
+                    std::vector<std::int32_t> hids = {3, 17, 42, 108, 219, 355};
+                    std::vector<float> hrw(kTopK, 1.0f / static_cast<float>(kTopK));
+                    amiom::Tensor ids = amiom::Tensor::from_vector(
+                        std::span<const std::int32_t>{hids}, amiom::Shape{1u, kTopK}, amiom::DataType::I32, dev);
+                    amiom::Tensor rw = amiom::Tensor::from_vector(
+                        std::span<const float>{hrw}, amiom::Shape{1u, kTopK}, amiom::DataType::F32, dev);
+                    const std::size_t ws_bytes = amiom::ops::moe_ggml_workspace_bytes(
+                        amiom::DataType::IQ2_S,
+                        amiom::DataType::IQ2_S,
+                        amiom::DataType::IQ3_XXS,
+                        1u,
+                        kTopK,
+                        kDim,
+                        kInter,
+                        kExperts);
+                    amiom::Tensor ws = amiom::create_device_tensor(amiom::Shape{ws_bytes}, amiom::DataType::U8, dev);
+
+                    return Case{
+                        .run =
+                            [x, w1, w3, w2, ids, rw, y, ws, &dev]() mutable {
+                                amiom::ops::moe_ggml(x, w1, w3, w2, ids, rw, y, ws, {}, &dev.compute_stream());
+                            },
+                    };
+                },
+        });
+}
+
 Table build_benches() {
     Table table;
     add_add_benches(table);
@@ -1217,6 +1346,7 @@ Table build_benches() {
     add_matmul_benches(table);
     add_linear_benches(table);
     add_mhc_benches(table);
+    add_moe_ggml_benches(table);
     add_moe_mxfp4_benches(table);
     add_rmsnorm_benches(table);
     add_rope_benches(table);
