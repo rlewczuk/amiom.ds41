@@ -105,3 +105,10 @@ target_link_libraries(test_op_engram_add PRIVATE libamiom amiom_test_main)
 
 amiom_add_test(NAME host_op_engram_add COMMAND test_op_engram_add --test-suite=host LABEL host)
 amiom_add_test(NAME device_op_engram_add COMMAND test_op_engram_add --test-suite=device LABEL device GPUS 1)
+
+add_executable(test_op_rmsnorm test_rmsnorm.cpp)
+target_include_directories(test_op_rmsnorm PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test_op_rmsnorm PRIVATE libamiom amiom_test_main)
+
+amiom_add_test(NAME host_op_rmsnorm COMMAND test_op_rmsnorm --test-suite=host LABEL host)
+amiom_add_test(NAME device_op_rmsnorm COMMAND test_op_rmsnorm --test-suite=device LABEL device GPUS 1)

@@ -21,6 +21,7 @@
 #include "amiom/ops/linear.hpp"
 #include "amiom/ops/matmul.hpp"
 #include "amiom/ops/mhc.hpp"
+#include "amiom/ops/rmsnorm.hpp"
 #include "amiom/ops/rope.hpp"
 #include "amiom/ops/rounding.hpp"
 #include "amiom/ops/silu_glu.hpp"
@@ -677,12 +678,61 @@ void add_rope_benches(Table& out) {
     }
 }
 
+void add_rmsnorm_benches(Table& out) {
+    struct RmsNormSpec {
+        const char* name;
+        std::size_t rows;
+        std::size_t width;
+        amiom::DataType in_dtype;
+        amiom::DataType out_dtype;
+        int reps;
+    };
+    constexpr RmsNormSpec kSpecs[] = {
+        {"rmsnorm/bf16-1x512", 1u, 512u, amiom::DataType::BF16, amiom::DataType::BF16, 100},
+        {"rmsnorm/bf16-1x1280", 1u, 1280u, amiom::DataType::BF16, amiom::DataType::BF16, 100},
+        {"rmsnorm/bf16-1x5120", 1u, 5120u, amiom::DataType::BF16, amiom::DataType::BF16, 100},
+        {"rmsnorm/bf16-512x512", 512u, 512u, amiom::DataType::BF16, amiom::DataType::BF16, 20},
+        {"rmsnorm/bf16-512x1280", 512u, 1280u, amiom::DataType::BF16, amiom::DataType::BF16, 20},
+        {"rmsnorm/bf16-512x5120", 512u, 5120u, amiom::DataType::BF16, amiom::DataType::BF16, 20},
+        {"rmsnorm/f32_bf16-1x5120", 1u, 5120u, amiom::DataType::F32, amiom::DataType::BF16, 100},
+        {"rmsnorm/f32_bf16-512x5120", 512u, 5120u, amiom::DataType::F32, amiom::DataType::BF16, 20},
+    };
+
+    constexpr amiom::DataType kWeightDtype = amiom::DataType::BF16;
+    const std::size_t weight_bytes = amiom::dtype_info(kWeightDtype).block_bytes;
+    for (const RmsNormSpec& s : kSpecs) {
+        const std::size_t in_bytes = amiom::dtype_info(s.in_dtype).block_bytes;
+        const std::size_t out_bytes = amiom::dtype_info(s.out_dtype).block_bytes;
+        const double bytes = static_cast<double>(s.rows * s.width * (in_bytes + out_bytes) + s.width * weight_bytes);
+        out.push_back(
+            Bench{
+                .name = s.name,
+                .reps = s.reps,
+                .bytes = bytes,
+                .flops = 0.0,
+                .make =
+                    [s](amiom::Device& dev) {
+                        amiom::Tensor x = amiom::zeros(amiom::Shape{s.rows, s.width}, s.in_dtype, dev);
+                        amiom::Tensor w = amiom::zeros(amiom::Shape{s.width}, kWeightDtype, dev);
+                        amiom::Tensor y = amiom::zeros(amiom::Shape{s.rows, s.width}, s.out_dtype, dev);
+                        return Case{
+                            .run =
+                                [x, w, y, &dev]() mutable {
+                                    amiom::ops::rmsnorm(x, w, y, amiom::ops::kDefaultRmsNormEps, &dev.compute_stream());
+                                },
+                        };
+                    },
+            });
+    }
+}
+
 Table build_benches() {
     Table table;
     add_add_benches(table);
     add_matmul_benches(table);
     add_linear_benches(table);
     add_mhc_benches(table);
+    add_rmsnorm_benches(table);
     add_rope_benches(table);
     add_rounding_benches(table);
     add_silu_glu_benches(table);
