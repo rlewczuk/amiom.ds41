@@ -40,6 +40,9 @@ struct ModelArgs {
     int o_lora_rank = 0;
     int original_seq_len = 0;
     double rope_theta = 0, compress_rope_theta = 0, rope_factor = 0, beta_fast = 0, beta_slow = 0;
+    int index_topk = 512;
+    int candidate_topk_blocks = 2048;
+    int candidate_block_size = 8;
 
     // A missing key, or one of the wrong type: std::invalid_argument naming it.
     static ModelArgs parse(std::string_view json);

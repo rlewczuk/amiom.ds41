@@ -28,6 +28,19 @@ T get(const nlohmann::json& config, const char* key) {
     }
 }
 
+template <typename T>
+T get_or(const nlohmann::json& config, const char* key, T default_value) {
+    const auto it = config.find(key);
+    if (it == config.end()) {
+        return default_value;
+    }
+    try {
+        return it->get<T>();
+    } catch (const nlohmann::json::exception&) {
+        throw std::invalid_argument(std::string("model config: wrong type for key ") + key);
+    }
+}
+
 int gguf_u32_as_int(const gguf::Reader& reader, std::string_view key) {
     try {
         const auto v = reader.get<std::uint32_t>(key);
@@ -47,6 +60,14 @@ int gguf_int_scalar(const gguf::Reader& reader, std::string_view primary, std::s
         return reader.get<std::int32_t>(key);
     }
     return gguf_u32_as_int(reader, key);
+}
+
+int gguf_optional_int(
+    const gguf::Reader& reader, std::string_view primary, std::string_view fallback, int default_value) {
+    if (!reader.has(primary) && (fallback.empty() || !reader.has(fallback))) {
+        return default_value;
+    }
+    return gguf_int_scalar(reader, primary, fallback);
 }
 
 int gguf_vocab_size(const gguf::Reader& reader) {
@@ -157,6 +178,9 @@ ModelArgs ModelArgs::parse(std::string_view json) {
         .rope_factor = get<double>(config, "rope_factor"),
         .beta_fast = get<double>(config, "beta_fast"),
         .beta_slow = get<double>(config, "beta_slow"),
+        .index_topk = get_or<int>(config, "index_topk", 512),
+        .candidate_topk_blocks = get_or<int>(config, "candidate_topk_blocks", 2048),
+        .candidate_block_size = get_or<int>(config, "candidate_block_size", 8),
     };
     if (args.n_layers < 1 || args.compress_ratios.size() < static_cast<std::size_t>(args.n_layers)) {
         throw std::invalid_argument("model config: compress_ratios has fewer than n_layers entries");
@@ -207,6 +231,18 @@ ModelArgs ModelArgs::from_gguf(const gguf::Reader& reader) {
         .rope_factor = gguf_f32_as_double(reader, "deepseek41.rope.scaling.factor"),
         .beta_fast = gguf_f32_as_double(reader, "deepseek41.rope.scaling.yarn_beta_fast"),
         .beta_slow = gguf_f32_as_double(reader, "deepseek41.rope.scaling.yarn_beta_slow"),
+        .index_topk =
+            gguf_optional_int(reader, "deepseek41.attention.indexer.top_k", "deepseek41.attention.index_topk", 512),
+        .candidate_topk_blocks = gguf_optional_int(
+            reader,
+            "deepseek41.attention.candidate_topk_blocks",
+            "deepseek41.attention.indexer.candidate_topk_blocks",
+            2048),
+        .candidate_block_size = gguf_optional_int(
+            reader,
+            "deepseek41.attention.candidate_block_size",
+            "deepseek41.attention.indexer.candidate_block_size",
+            8),
     };
     if (args.compress_ratios.size() < static_cast<std::size_t>(args.n_layers)) {
         throw std::invalid_argument(

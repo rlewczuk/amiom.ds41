@@ -40,9 +40,15 @@ public:
     // Piecewise segment entry points (for CED-PREFILL, GRAPH-RUNNER, and forward_step).
     // Nullable EngramStreamer* overloads support models with empty engram_layer_ids.
     void run_embed_and_engram_start(
-        BackboneStepBuffers& bufs, engram::EngramStreamer* engram, const StepInputs& inputs) const;
+        BackboneStepBuffers& bufs,
+        engram::EngramStreamer* engram,
+        const StepInputs& inputs,
+        const DebugTapHook* debug = nullptr) const;
     void run_embed_and_engram_start(
-        BackboneStepBuffers& bufs, engram::EngramStreamer& engram, const StepInputs& inputs) const;
+        BackboneStepBuffers& bufs,
+        engram::EngramStreamer& engram,
+        const StepInputs& inputs,
+        const DebugTapHook* debug = nullptr) const;
 
     void run_layer_segment_a(
         int layer,

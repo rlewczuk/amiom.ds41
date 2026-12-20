@@ -321,7 +321,8 @@ void run_ced_prefill(
             "(sessions/context_length/ring_slots)");
     }
     const ModelArgs& args = backbone.args();
-    if (engram == nullptr && !args.engram_layer_ids.empty()) {
+    const bool allow_debug_engram = (inputs.debug != nullptr) && static_cast<bool>(inputs.debug->on_point_mut);
+    if (engram == nullptr && !args.engram_layer_ids.empty() && !allow_debug_engram) {
         throw std::invalid_argument(
             "run_ced_prefill: non-null EngramStreamer required when engram_layer_ids is non-empty");
     }
@@ -394,7 +395,7 @@ void run_ced_prefill(
                 .skipped_for_ced = chunk.skip_upper_layers,
             };
 
-            backbone.run_embed_and_engram_start(bufs, engram, step_in);
+            backbone.run_embed_and_engram_start(bufs, engram, step_in, inputs.debug);
             for (int l = 0; l < layout.source; ++l) {
                 backbone.run_layer_segment_a(l, bufs, kv, engram, {}, false, inputs.debug);
                 backbone.run_layer_routing_and_cold(l, bufs, cold_hook, inputs.debug);

@@ -196,7 +196,6 @@ struct RankStaging {
     std::array<Event, kEngramLayers> compute_done;
     std::array<bool, kEngramLayers> h2d_recorded{false, false};
     std::array<bool, kEngramLayers> compute_consumed{false, false};
-    std::array<bool, kEngramLayers> wait_compute_done{false, false};
 
     RankStaging(Device& dev, std::size_t max_rows) :
         device_buf{
@@ -685,10 +684,6 @@ struct EngramStreamer::State {
                 const auto r = static_cast<std::size_t>(rank);
                 Device& dev = *devices[r];
                 Stream& xfer = dev.transfer_stream();
-                if (gen.ranks[r].wait_compute_done[t]) {
-                    gen.ranks[r].compute_done[t].wait(xfer);
-                    gen.ranks[r].wait_compute_done[t] = false;
-                }
                 copy_to_device(xfer, src_bytes, gen.ranks[r].device_buf[t], 0);
                 gen.ranks[r].h2d_done[t].record(xfer);
                 gen.ranks[r].h2d_recorded[t] = true;
@@ -827,7 +822,9 @@ void EngramStreamer::begin_step(
                 Stream& compute = s.devices[r]->compute_stream();
                 if (!Graph::is_capturing(compute)) {
                     rs.compute_done[t].record(compute);
-                    rs.wait_compute_done[t] = true;
+                    // Fence transfer_stream() on the main thread before any subsequent Graph::begin_capture(compute)
+                    // so the background worker never calls hipStreamWaitEvent while compute_stream() is capturing.
+                    rs.compute_done[t].wait(s.devices[r]->transfer_stream());
                 }
                 rs.compute_consumed[t] = false;
             }

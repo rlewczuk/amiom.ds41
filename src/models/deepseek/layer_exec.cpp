@@ -56,6 +56,42 @@ void copy_swa_ring_spans(
     }
 }
 
+// In CompactFp4Fp8, kv_cache.write_* fuses activation rounding into packing, whereas golden taps
+// capture the post-quant rounded BF16 values. Round rank 0 into a dead scratch view for on_point
+// so read-only taps never mutate the buffer passed to kv_cache.write_* (zero observer effect).
+template <typename TensorAtRankFn>
+void fire_kv_debug_tap(
+    const DebugTapHook* debug,
+    int layer,
+    std::string_view point,
+    KvMode kv_mode,
+    ops::RoundingMode round_mode,
+    std::size_t round_block,
+    BackboneStepBuffers::State& st,
+    int ws,
+    const Tensor& scratch_rank0,
+    TensorAtRankFn&& tensor_at_rank) {
+    if (debug == nullptr || !debug->active()) {
+        return;
+    }
+    if (kv_mode != KvMode::CompactFp4Fp8) {
+        fire_replicated_debug_tap(debug, layer, point, st, ws, std::forward<TensorAtRankFn>(tensor_at_rank));
+        return;
+    }
+    if (debug->on_point) {
+        RankStepBuffers& rb0 = st.ranks[0];
+        Stream& comp0 = rb0.device->compute_stream();
+        Tensor t0 = tensor_at_rank(0);
+        Tensor rounded = scratch_rank0;
+        ops::round_activations(t0, round_mode, round_block, rounded, &comp0);
+        debug->on_point(layer, point, rounded);
+    }
+    if (debug->on_point_mut) {
+        const DebugTapHook mut_only{.on_point = {}, .on_point_mut = debug->on_point_mut};
+        fire_replicated_debug_tap(&mut_only, layer, point, st, ws, std::forward<TensorAtRankFn>(tensor_at_rank));
+    }
+}
+
 void exec_kv_source_compressor_and_writes(
     const BackboneImpl& impl,
     int layer,
@@ -128,9 +164,17 @@ void exec_kv_source_compressor_and_writes(
         ops::rmsnorm(idx_k_raw_v, lw.idx_k_norm, idx_k_v, norm_eps, &comp);
         ops::rope(idx_k_v, rt.rope_compressed, rope_pos_v, idx_k_v, false, &comp);
     }
-    fire_replicated_debug_tap(debug, layer, "indexer.k", st, ws, [&](int r) {
-        return st.ranks[static_cast<std::size_t>(r)].idx_k.view(0u, Shape{R, ID}, DataType::BF16);
-    });
+    fire_kv_debug_tap(
+        debug,
+        layer,
+        "indexer.k",
+        kv_cache.mode(),
+        ops::RoundingMode::Fp4E8m0,
+        32u,
+        st,
+        ws,
+        st.ranks[0].idx_k_raw.view(0u, Shape{R, ID}, DataType::BF16),
+        [&](int r) { return st.ranks[static_cast<std::size_t>(r)].idx_k.view(0u, Shape{R, ID}, DataType::BF16); });
 
     // Write Indexer-K and compute RoPE(latent) for Global compressed KV.
     for (int rank = 0; rank < ws; ++rank) {
@@ -148,9 +192,19 @@ void exec_kv_source_compressor_and_writes(
         kv_cache.write_index_k(rank, layer, idx_k_v, comp_write_rows_v, 0, rb.kv_scratch, &comp);
         ops::rope(latent_v, rt.rope_compressed, rope_pos_v, latent_roped_v, false, &comp);
     }
-    fire_replicated_debug_tap(debug, layer, "attn.compress_kv", st, ws, [&](int r) {
-        return st.ranks[static_cast<std::size_t>(r)].latent_roped.view(0u, Shape{R, HD}, DataType::BF16);
-    });
+    fire_kv_debug_tap(
+        debug,
+        layer,
+        "attn.compress_kv",
+        kv_cache.mode(),
+        ops::RoundingMode::Fp4E4m3,
+        16u,
+        st,
+        ws,
+        st.ranks[0].wkv_raw.view(0u, Shape{R, HD}, DataType::BF16),
+        [&](int r) {
+            return st.ranks[static_cast<std::size_t>(r)].latent_roped.view(0u, Shape{R, HD}, DataType::BF16);
+        });
 
     for (int rank = 0; rank < ws; ++rank) {
         RankStepBuffers& rb = st.ranks[static_cast<std::size_t>(rank)];
@@ -172,6 +226,11 @@ void exec_engram_compute(
     const auto D = static_cast<std::size_t>(args.dim);
     const auto hc_mult = static_cast<std::size_t>(args.hc_mult > 0 ? args.hc_mult : 4);
     const float norm_eps = static_cast<float>(args.norm_eps);
+
+    const std::size_t engram_in_dim = bw.ranks[0].layers[static_cast<std::size_t>(layer)].engram_wkv.shape()[1];
+    fire_replicated_debug_tap(debug, layer, "engram.rows", st, ws, [&](int r) {
+        return st.ranks[static_cast<std::size_t>(r)].engram_rows_pad.view(0u, Shape{R, engram_in_dim}, DataType::BF16);
+    });
 
     for (int rank = 0; rank < ws; ++rank) {
         const LayerWeights& lw = bw.ranks[static_cast<std::size_t>(rank)].layers[static_cast<std::size_t>(layer)];
@@ -589,9 +648,17 @@ void exec_layer_segment_a_body(
         ops::rmsnorm(wkv_raw_v, lw.attn_kv_a_norm, win_kv_v, norm_eps, &comp);
         ops::rope(win_kv_v, rope_tbl, pos_v, win_kv_v, false, &comp);
     }
-    fire_replicated_debug_tap(debug, layer, "attn.kv", st, ws, [&](int r) {
-        return st.ranks[static_cast<std::size_t>(r)].win_kv.view(0u, Shape{R, HD}, DataType::BF16);
-    });
+    fire_kv_debug_tap(
+        debug,
+        layer,
+        "attn.kv",
+        kv_cache.mode(),
+        ops::RoundingMode::Fp8E8m0,
+        32u,
+        st,
+        ws,
+        st.ranks[0].wkv_raw.view(0u, Shape{R, HD}, DataType::BF16),
+        [&](int r) { return st.ranks[static_cast<std::size_t>(r)].win_kv.view(0u, Shape{R, HD}, DataType::BF16); });
 
     // 4b. SWA ring copy-in / pack+scatter / copy-out
     for (int r = 0; r < ws; ++r) {
@@ -707,6 +774,9 @@ void exec_layer_segment_a_body(
                         }
 
                         ops::indexer_score(q_tile, w_tile, index_k_pool, scores_tile, score_opts, &comp);
+                        if (r == 0) {
+                            fire_debug_tap(debug, layer, "indexer.score", scores_tile);
+                        }
                         if (plan.runs_candidates_compute) {
                             ops::select_candidate_blocks(
                                 bmax_tile,
@@ -746,6 +816,21 @@ void exec_layer_segment_a_body(
                     R,
                     hipMemcpyDeviceToDevice,
                     comp.raw()));
+            }
+            if (plan.runs_candidates_compute) {
+                const std::size_t raw_max_comp_cols =
+                    (info.compress_ratio == 1) ? st.host_meta.max_compress_cols1 : st.host_meta.max_compress_cols2;
+                const std::size_t max_comp_cols =
+                    comp_cols_override.has_value() ? *comp_cols_override : raw_max_comp_cols;
+                if (max_comp_cols > 0u) {
+                    const std::size_t blk_sz = st.candidate_block_size;
+                    const std::size_t num_blocks = (max_comp_cols + blk_sz - 1u) / blk_sz;
+                    const std::size_t mask_words = (num_blocks + 31u) / 32u;
+                    fire_replicated_debug_tap(debug, layer, "indexer.candidates", st, ws, [&](int r) {
+                        return st.ranks[static_cast<std::size_t>(r)].candidate_mask.view(
+                            0u, Shape{R, mask_words}, DataType::U32);
+                    });
+                }
             }
         }
     }
@@ -985,13 +1070,16 @@ void exec_layer_segment_a(
         st.layer_table, layer, kv_only_for_ced, taps.l37_39_taps != nullptr && taps.tap_row_count > 0u);
     const bool has_engram = plan.runs_engram && bw.ranks[0].layers[static_cast<std::size_t>(layer)].has_engram;
     if (has_engram) {
-        if (engram == nullptr) {
+        const bool allow_debug_engram = (debug != nullptr) && static_cast<bool>(debug->on_point_mut);
+        if (engram == nullptr && !allow_debug_engram) {
             throw std::invalid_argument(
                 "Backbone::run_layer_segment_a: non-null EngramStreamer required on Engram layer " +
                 std::to_string(layer));
         }
         exec_layer_segment_a_pre_engram(impl, layer, st, kv_only_for_ced, debug);
-        stage_engram_rows_external(impl, layer, st, *engram, true);
+        if (engram != nullptr) {
+            stage_engram_rows_external(impl, layer, st, *engram, true);
+        }
         exec_layer_segment_a_body(impl, layer, st, kv_cache, taps, kv_only_for_ced, true, std::nullopt, debug);
     } else {
         exec_layer_segment_a_body(impl, layer, st, kv_cache, taps, kv_only_for_ced, false, std::nullopt, debug);

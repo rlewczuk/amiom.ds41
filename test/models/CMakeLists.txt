@@ -123,3 +123,76 @@ target_link_libraries(test_graph_runner
 
 amiom_add_test(NAME host_graph_runner COMMAND test_graph_runner --test-suite=host LABEL host)
 amiom_add_test(NAME device_graph_runner COMMAND test_graph_runner --test-suite=device LABEL device GPUS 1)
+
+add_executable(test_ref_dump
+    test_ref_dump.cpp
+)
+
+target_include_directories(test_ref_dump
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+)
+
+target_link_libraries(test_ref_dump
+    PRIVATE
+        amiom_test_main
+        amiom_deepseek_model
+)
+
+amiom_add_test(NAME host_ref_dump COMMAND test_ref_dump --test-suite=host LABEL host)
+amiom_add_test(NAME device_ref_dump COMMAND test_ref_dump --test-suite=device LABEL device GPUS 1)
+
+add_executable(test_small_1017
+    test_small_1017.cpp
+)
+
+target_include_directories(test_small_1017
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+)
+
+target_link_libraries(test_small_1017
+    PRIVATE
+        amiom_test_main
+        amiom_deepseek_model
+)
+
+amiom_add_test(
+    NAME device_model_small_1017
+    COMMAND test_small_1017 --test-suite=device
+    LABEL device
+    GPUS 1
+    NEEDS AMIOM_DATA_DIR
+)
+
+add_executable(test_golden_1214
+    test_golden_1214.cpp
+)
+
+target_include_directories(test_golden_1214
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+)
+
+target_link_libraries(test_golden_1214
+    PRIVATE
+        amiom_test_main
+        amiom_deepseek_model
+)
+
+# Manual 4-GPU 40-layer DeepSeek-V4.1-Flash-1214 golden, CED, Graph, and UD-IQ3_XXS smoke gate on gpu4:
+#   scripts/device-run --all-gpus --ram --timeout 3600 -- env \
+#     AMIOM_MODEL=/v/data1/amiom/models/deepseek-v4.1-flash-1214-mxfp4/deepseek-v4.1-flash-1214-mxfp4-00001-of-00003.gguf \
+#     AMIOM_DATA_DIR=/v/data1/amiom \
+#     ctest --test-dir build -R '^model_golden_1214$' --output-on-failure -V
+amiom_add_test(
+    NAME model_golden_1214
+    COMMAND test_golden_1214 --test-suite=model
+    LABEL model
+    GPUS 4
+    LOCKS ram
+    NEEDS AMIOM_MODEL AMIOM_DATA_DIR
+)

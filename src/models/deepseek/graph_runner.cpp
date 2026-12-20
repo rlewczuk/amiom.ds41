@@ -1064,7 +1064,8 @@ struct GraphRunner::Impl {
         if (static_cast<std::size_t>(bucket_rows) > bufs.max_rows()) {
             throw std::invalid_argument("GraphRunner: selected bucket exceeds preallocated buffer max_rows");
         }
-        if (engram == nullptr && !args.engram_layer_ids.empty()) {
+        const bool allow_debug_engram = (debug != nullptr) && static_cast<bool>(debug->on_point_mut);
+        if (engram == nullptr && !args.engram_layer_ids.empty() && !allow_debug_engram) {
             throw std::invalid_argument(
                 "GraphRunner: non-null EngramStreamer required when engram_layer_ids is non-empty");
         }
@@ -1282,7 +1283,9 @@ struct GraphRunner::Impl {
                     }
                 }
                 seen_engram_layer = true;
-                detail::stage_engram_rows_external(bb_impl, l, st, *engram, !poison_plan.active);
+                if (engram != nullptr) {
+                    detail::stage_engram_rows_external(bb_impl, l, st, *engram, !poison_plan.active);
+                }
             }
 
             const void* swa_ptr = kv_cache.swa_ring(0, l).data();

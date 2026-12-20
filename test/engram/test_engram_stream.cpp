@@ -14,6 +14,7 @@
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include "amiom/bf16.hpp"
@@ -34,6 +36,7 @@
 #include "amiom/engram/lookup.hpp"
 #include "amiom/engram/policy.hpp"
 #include "amiom/engram/streamer.hpp"
+#include "amiom/graph.hpp"
 #include "amiom/layout.hpp"
 #include "amiom/loader/gguf_set.hpp"
 #include "amiom/loader/io.hpp"
@@ -1133,5 +1136,61 @@ TEST_SUITE("device") {
             CAPTURE(step_max_diff);
             CHECK(step_max_diff <= 1e-3);
         }
+    }
+
+    TEST_CASE("EngramStreamer device: generation reuse while compute_stream is capturing avoids capture isolation") {
+        amiom::Device dev(0);
+        const TempDir dir;
+        const auto syn = write_synthetic_engram_gguf(dir.root(), Type::I8, /*external_file=*/false, 80, 96);
+        const GgufSet gguf(syn.main_path);
+        const auto policy = HashPolicy::open(gguf);
+        REQUIRE(policy != nullptr);
+
+        EngramStreamConfig cfg;
+        cfg.queue_depth = 64;
+        cfg.l1_priority_credits = 48;
+        cfg.row_cache_bytes = 64ULL << 10;
+        cfg.num_staging_generations = 2;
+        cfg.max_rows = 16;
+
+        EngramStreamer streamer(gguf, *policy, {&dev}, cfg);
+        Lookup ref(gguf, *policy, Config{.decode_readers = 1, .batch_readers = 2});
+
+        const std::vector<std::int32_t> sids{0, 0, 0, 0};
+        const std::vector<std::int32_t> toks0{1, 5, 11, 19};
+        const std::vector<std::int32_t> toks2{3, 9, 13, 21};
+
+        // Step 0 consumes generation 0 on compute_stream (marks compute_consumed[0..1] = true).
+        streamer.begin_step(0, sids, toks0);
+        streamer.wait_layer_on_compute(0, 1, dev.compute_stream());
+        streamer.wait_layer_on_compute(0, 14, dev.compute_stream());
+        dev.compute_stream().synchronize();
+
+        // Hold L14 so step 2 (which reuses generation 0 and records compute_done) runs its L14 H2D on
+        // transfer_stream() strictly while compute_stream() is inside hipStreamBeginCapture.
+        detail::StreamerAccess::set_hold_l14(streamer, true);
+        streamer.begin_step(2, sids, toks2);
+        streamer.wait_layer_on_compute(0, 1, dev.compute_stream());
+        REQUIRE_FALSE(detail::StreamerAccess::is_layer_ready(streamer, 14));
+
+        amiom::Graph graph(dev);
+        graph.begin_capture(dev.compute_stream());
+        detail::StreamerAccess::set_hold_l14(streamer, false);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!detail::StreamerAccess::is_layer_ready(streamer, 14) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        graph.end_capture(dev.compute_stream());
+        REQUIRE(detail::StreamerAccess::is_layer_ready(streamer, 14));
+
+        // Must NOT throw hipErrorStreamCaptureIsolation (905) and must match Lookup bitwise.
+        CHECK_NOTHROW(streamer.wait_layer_on_compute(0, 14, dev.compute_stream()));
+        const auto got_l14 = streamer.layer_rows_device(0, 14).to_vector<BFloat16>(&dev.compute_stream());
+        ref.begin(Step{Mode::Prefill, toks0, 0, Logits::None});
+        (void)ref.wait(1);
+        (void)ref.wait(14);
+        ref.begin(Step{Mode::Prefill, toks2, static_cast<std::int64_t>(toks0.size()), Logits::None});
+        (void)ref.wait(1);
+        CHECK(spans_bitwise_equal(got_l14, ref.wait(14)));
     }
 }

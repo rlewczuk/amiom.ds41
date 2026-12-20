@@ -758,9 +758,11 @@ BackboneStepBuffers BackboneStepBuffers::allocate(
     st->index_n_heads =
         (weights.ranks[0].index_n_heads > 0) ? static_cast<std::size_t>(weights.ranks[0].index_n_heads) : 32u;
     st->index_head_dim = static_cast<std::size_t>(args.index_head_dim);
-    st->index_topk = detail::kDefaultIndexTopk;
-    st->candidate_block_size = detail::kDefaultCandidateBlockSize;
-    st->candidate_topk_blocks = detail::kDefaultCandidateTopkBlocks;
+    st->index_topk = (args.index_topk > 0) ? static_cast<std::size_t>(args.index_topk) : detail::kDefaultIndexTopk;
+    st->candidate_block_size = (args.candidate_block_size > 0) ? static_cast<std::size_t>(args.candidate_block_size)
+                                                               : detail::kDefaultCandidateBlockSize;
+    st->candidate_topk_blocks = (args.candidate_topk_blocks > 0) ? static_cast<std::size_t>(args.candidate_topk_blocks)
+                                                                 : detail::kDefaultCandidateTopkBlocks;
 
     std::size_t max_comp_cols = 1u;
     for (const KvGroup& g : layer_table.groups()) {
@@ -1096,6 +1098,12 @@ Backbone::Backbone(const BackboneWeights& weights, std::size_t max_rope_position
     impl_->max_rope_positions = max_rope_positions;
     impl_->index_n_heads =
         (weights.ranks[0].index_n_heads > 0) ? static_cast<std::size_t>(weights.ranks[0].index_n_heads) : 32u;
+    impl_->index_topk = (args.index_topk > 0) ? static_cast<std::size_t>(args.index_topk) : detail::kDefaultIndexTopk;
+    impl_->candidate_block_size = (args.candidate_block_size > 0) ? static_cast<std::size_t>(args.candidate_block_size)
+                                                                  : detail::kDefaultCandidateBlockSize;
+    impl_->candidate_topk_blocks = (args.candidate_topk_blocks > 0)
+                                       ? static_cast<std::size_t>(args.candidate_topk_blocks)
+                                       : detail::kDefaultCandidateTopkBlocks;
 
     const ops::RopeTableConfig win_cfg{
         .rope_dim = static_cast<std::size_t>(args.rope_head_dim),
@@ -1148,7 +1156,10 @@ int Backbone::world_size() const noexcept { return impl_->weights->world_size; }
 std::size_t Backbone::max_rope_positions() const noexcept { return impl_->max_rope_positions; }
 
 void Backbone::run_embed_and_engram_start(
-    BackboneStepBuffers& bufs, engram::EngramStreamer* engram, const StepInputs& inputs) const {
+    BackboneStepBuffers& bufs,
+    engram::EngramStreamer* engram,
+    const StepInputs& inputs,
+    const DebugTapHook* debug) const {
     if (!bufs.state) {
         throw std::invalid_argument("Backbone::run_embed_and_engram_start: bufs is uninitialized");
     }
@@ -1157,7 +1168,8 @@ void Backbone::run_embed_and_engram_start(
     if (st.world_size != bw.world_size) {
         throw std::invalid_argument("Backbone::run_embed_and_engram_start: world_size mismatch");
     }
-    if (engram == nullptr && !bw.args.engram_layer_ids.empty()) {
+    const bool allow_debug_engram = (debug != nullptr) && static_cast<bool>(debug->on_point_mut);
+    if (engram == nullptr && !bw.args.engram_layer_ids.empty() && !allow_debug_engram) {
         throw std::invalid_argument(
             "Backbone::run_embed_and_engram_start: non-null EngramStreamer required when engram_layer_ids is "
             "non-empty");
@@ -1250,8 +1262,8 @@ void Backbone::run_embed_and_engram_start(
     st.step_started = true;
 }
 void Backbone::run_embed_and_engram_start(
-    BackboneStepBuffers& b, engram::EngramStreamer& e, const StepInputs& i) const {
-    run_embed_and_engram_start(b, &e, i);
+    BackboneStepBuffers& b, engram::EngramStreamer& e, const StepInputs& i, const DebugTapHook* debug) const {
+    run_embed_and_engram_start(b, &e, i, debug);
 }
 void Backbone::run_layer_segment_a(
     int layer,
@@ -1559,7 +1571,7 @@ void Backbone::forward_step(
     const HeadOutputs& out,
     const TapCaptureConfig& taps,
     const DebugTapHook* debug) const {
-    run_embed_and_engram_start(bufs, engram, inputs);
+    run_embed_and_engram_start(bufs, engram, inputs, debug);
     const int n_layers = impl_->weights->args.n_layers;
     for (int l = 0; l < n_layers; ++l) {
         run_layer_segment_a(l, bufs, kv_cache, engram, taps, false, debug);

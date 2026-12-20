@@ -242,6 +242,9 @@ TEST_SUITE("host") {
         CHECK(json_args.n_layers == 40);
         CHECK(json_args.compress_ratios.size() == 40);
         CHECK(json_args.engram_layer_ids == std::vector<int>{1, 14});
+        CHECK(json_args.index_topk == 512);
+        CHECK(json_args.candidate_topk_blocks == 2048);
+        CHECK(json_args.candidate_block_size == 8);
 
         CHECK_THROWS_AS((void)ModelArgs::parse("not json"), std::invalid_argument);
         CHECK_THROWS_AS((void)ModelArgs::parse("[]"), std::invalid_argument);
@@ -293,6 +296,23 @@ TEST_SUITE("host") {
         CHECK(u_args.index_source_layers == json_args.index_source_layers);
         CHECK(u_args.candidate_source_layer == 20);
         CHECK(u_args.engram_layer_ids == std::vector<int>{1, 14});
+        CHECK(u_args.index_topk == 512);
+        CHECK(u_args.candidate_topk_blocks == 2048);
+        CHECK(u_args.candidate_block_size == 8);
+
+        // Explicit optional indexer/candidate keys in GGUF override defaults.
+        {
+            const auto p_custom = dir.root() / "ds41-custom-idx.gguf";
+            GgufWriter wc = make_ds41_gguf(false, false);
+            wc.add_u32("deepseek41.attention.indexer.top_k", 64u);
+            wc.add_u32("deepseek41.attention.candidate_topk_blocks", 16u);
+            wc.add_u32("deepseek41.attention.candidate_block_size", 4u);
+            wc.write(p_custom);
+            const ModelArgs c_args = ModelArgs::from_gguf(Reader(p_custom));
+            CHECK(c_args.index_topk == 64);
+            CHECK(c_args.candidate_topk_blocks == 16);
+            CHECK(c_args.candidate_block_size == 4);
+        }
 
         // Error paths: block_count == 0, non-uniform swiglu_clamp_shexp.
         {
