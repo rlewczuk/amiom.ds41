@@ -28,7 +28,17 @@ using Tiers = std::uint8_t;                    // bit (1 << Tier)
 constexpr Tiers tier_bit(Tier t) { return static_cast<Tiers>(1u << static_cast<unsigned>(t)); }
 
 enum class ObjectKind : std::uint8_t { block, point };
-enum class PointKind : std::uint8_t { segment, mark, prompt_end, generation_end, render };
+enum class PointKind : std::uint8_t { segment, mark, prompt_end, generation_end, render, head, pre_answer, fork };
+
+struct PointDagNode {
+    Key key;
+    std::int32_t position = 0;
+    PointKind kind = PointKind::prompt_end;
+    std::optional<Key> parent;
+    std::vector<Key> below;  // direct descendant Restore Points relying on this prefix
+    std::uint32_t descendant_count = 0;
+    bool dag_protected = false;  // true while any live referenced descendant exists in below[]
+};
 
 namespace detail {
 struct PoolCounter {
@@ -189,6 +199,8 @@ struct ObjectFacts {
     ObjectRef object;
     double last_used = 0, unreferenced_since = 0;  // NaN: referenced
     std::span<const Ref> refs;
+    std::uint32_t below_count = 0;
+    bool dag_protected = false;
 };
 
 struct ObjectSummary {
@@ -278,6 +290,8 @@ public:
     Status mark(Tier, ObjectKind, Key, bool present);  // not_found: no such record
     std::optional<ObjectSummary> object(ObjectKind, Key) const;
     std::vector<ObjectSummary> objects(Tier) const;  // in eviction order
+    std::optional<PointDagNode> point_dag(Key point_key) const;
+    bool is_dag_protected(Key point_key) const;
 
 private:
     std::shared_ptr<detail::State> state_;

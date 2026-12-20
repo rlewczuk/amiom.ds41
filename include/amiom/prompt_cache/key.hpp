@@ -11,6 +11,25 @@
 
 namespace amiom::prompt_cache {
 
+// Reserved bit-31 visual-span key space: text token IDs live in [0, vocab_size) with bit 31 clear,
+// while visual-span keys set bit 31 so mixed sequences pass through Chain and Store without collisions.
+inline constexpr std::uint32_t kVisualSpanBit = 0x80000000u;
+inline constexpr std::int32_t kMaxTextTokenId = 0x7fffffff;
+
+constexpr bool is_visual_span_key(std::int32_t id) noexcept {
+    return (static_cast<std::uint32_t>(id) & kVisualSpanBit) != 0u;
+}
+
+constexpr std::int32_t make_visual_span_key(std::uint32_t span_hash) noexcept {
+    return static_cast<std::int32_t>(span_hash | kVisualSpanBit);
+}
+
+constexpr std::uint32_t visual_span_payload(std::int32_t id) noexcept {
+    return static_cast<std::uint32_t>(id) & ~kVisualSpanBit;
+}
+
+bool validate_text_token(std::int32_t id, std::int32_t vocab_size = kMaxTextTokenId) noexcept;
+
 // An H128 digest: XXH3-128, seed 0.
 struct Key {
     std::uint64_t lo = 0, hi = 0;  // XXH128_hash_t's low64, high64

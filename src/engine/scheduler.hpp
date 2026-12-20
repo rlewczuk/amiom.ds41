@@ -39,7 +39,16 @@ std::int64_t full_from(std::int64_t left, std::int64_t rows, std::int64_t chunk,
 // end of prompt or Q no later call end could give (Format1Policy::readable), cuts. Positions are Session positions: a
 // point at R holds the KV of tokens [0, R).
 inline constexpr std::int64_t segment_gap = 1024;  // a segment point's least distance to the points beside it
-enum class PointKind : std::uint8_t { segment, prompt_end, mark, generation_end, render };  // PROTOCOL's names
+enum class PointKind : std::uint8_t {
+    segment,
+    prompt_end,
+    mark,
+    generation_end,
+    render,
+    head,
+    pre_answer,
+    fork,
+};  // PROTOCOL's names
 struct PlannedPoint {
     std::int64_t position;
     PointKind kind;
@@ -53,6 +62,11 @@ struct CacheTargets {  // one generate's, Session positions; on false: the Promp
     std::vector<std::int64_t> segments, marks;  // ascending, unique, each in (start, P]
     std::vector<std::int64_t> keep;             // segment ends planned whatever segment_gap says; as segments
     std::optional<std::int64_t> pre_token;      // Q: kept as `keep`, but read exactly (PromptCache::targets)
+    std::optional<std::int64_t> head;           // smart shared-prefix head, exact & bypasses segment_gap
+    std::vector<std::int64_t> pre_answers;      // smart pre-answer boundaries, exact & bypasses segment_gap
+    std::vector<std::int64_t> forks;            // smart learned fork points, exact & bypasses segment_gap
+    std::int32_t prefill_m_align = 0;           // > 0: enforce ExactnessGuard::align_capture_end()
+    std::int32_t block_tokens = 512;
 };
 
 // The rows from `at` to the next exactness target, the next mark or H after `at`, else to P (the `left` of

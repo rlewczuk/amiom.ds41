@@ -316,7 +316,7 @@ std::optional<Entry> decode_entry(std::span<const std::byte> in) {
     for (PointRef& p : e.points) {
         p.position = r.num<std::int32_t>();
         const auto kind = r.num<std::uint8_t>();
-        if (kind > static_cast<std::uint8_t>(PointKind::render)) {
+        if (kind > static_cast<std::uint8_t>(PointKind::fork)) {
             r.ok = false;
         }
         p.kind = static_cast<PointKind>(kind);

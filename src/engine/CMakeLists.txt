@@ -38,6 +38,7 @@ add_library(amiom_engine STATIC
     scheduler.hpp
     score.cpp
     score.hpp
+    smart_points.cpp
     watchdog.cpp
     ${PROJECT_SOURCE_DIR}/src/models/deepseek/model.cpp
     ${PROJECT_SOURCE_DIR}/src/models/deepseek/model.hpp
@@ -49,6 +50,7 @@ add_library(amiom_engine STATIC
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/hardware_defaults.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/multi_session_scheduler.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/reports.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engine/smart_points.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/watchdog.hpp
 )
 

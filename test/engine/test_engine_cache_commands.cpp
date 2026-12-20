@@ -99,7 +99,9 @@ void check_shape(const json& v, const json& schema, const std::string& at = "res
         } else if (base == "tier") {
             CHECK((v == "host" || v == "ssd" || v == "missing"));
         } else if (base == "kind") {
-            CHECK((v == "segment" || v == "mark" || v == "prompt_end" || v == "generation_end" || v == "render"));
+            CHECK(
+                (v == "segment" || v == "mark" || v == "prompt_end" || v == "generation_end" || v == "render" ||
+                 v == "head" || v == "pre_answer" || v == "fork"));
         } else {
             FAIL("schema leaf ", t);
         }

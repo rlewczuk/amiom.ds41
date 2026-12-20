@@ -102,6 +102,23 @@ amiom_add_test(NAME host_multi_session_sched
                COMMAND test_multi_session_sched_host --test-suite=host
                LABEL host)
 
+# Pure-host smart points, DAG, exactness guard, and visual-span key test executable (strictly HIP-free).
+add_executable(test_smart_points_and_keys test_smart_points_and_keys.cpp)
+target_include_directories(test_smart_points_and_keys
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(test_smart_points_and_keys
+    PRIVATE
+        amiom_test_main
+        amiom_engine
+        amiom_prompt_cache
+        amiom_deepseek_host
+)
+amiom_add_test(NAME host_smart_points_and_keys
+               COMMAND test_smart_points_and_keys
+               LABEL host)
+
 # 1-GPU device test executable for MultiSessionRunner (links amiom_engine_device).
 add_executable(test_multi_session_sched_device test_multi_session_sched.cpp)
 target_compile_definitions(test_multi_session_sched_device PRIVATE AMIOM_WITH_DEVICE_RUNNER)

@@ -191,6 +191,10 @@ std::string kind_name(PointKind k) {
         case PointKind::prompt_end: return "prompt_end";
         case PointKind::mark: return "mark";
         case PointKind::generation_end: return "generation_end";
+        case PointKind::render: return "render";
+        case PointKind::head: return "head";
+        case PointKind::pre_answer: return "pre_answer";
+        case PointKind::fork: return "fork";
     }
     return "?";
 }
@@ -202,6 +206,9 @@ std::string kind_name(pc::PointKind k) {
         case pc::PointKind::prompt_end: return "prompt_end";
         case pc::PointKind::generation_end: return "generation_end";
         case pc::PointKind::render: return "render";
+        case pc::PointKind::head: return "head";
+        case pc::PointKind::pre_answer: return "pre_answer";
+        case pc::PointKind::fork: return "fork";
     }
     return "?";
 }

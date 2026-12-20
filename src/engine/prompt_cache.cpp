@@ -40,6 +40,9 @@ pc::PointKind store_kind(PointKind k) {
         case PointKind::mark: return pc::PointKind::mark;
         case PointKind::generation_end: return pc::PointKind::generation_end;
         case PointKind::render: return pc::PointKind::render;
+        case PointKind::head: return pc::PointKind::head;
+        case PointKind::pre_answer: return pc::PointKind::pre_answer;
+        case PointKind::fork: return pc::PointKind::fork;
     }
     return pc::PointKind::segment;
 }
@@ -199,6 +202,9 @@ const char* point_kind_name(pc::PointKind k) {
         case pc::PointKind::prompt_end: return "prompt_end";
         case pc::PointKind::generation_end: return "generation_end";
         case pc::PointKind::render: return "render";
+        case pc::PointKind::head: return "head";
+        case pc::PointKind::pre_answer: return "pre_answer";
+        case pc::PointKind::fork: return "fork";
     }
     return "?";
 }
@@ -215,8 +221,16 @@ PromptCache::PromptCache(Options o, const models::deepseek::Format1Policy& polic
     warn_(o.warn),
     cpus_(o.cpus),
     device_sessions_(o.device_sessions),
+    min_tokens_(o.smart_points ? o.smart_points->prefix_min_tokens : o.retention.min_tokens),
+    smart_cfg_(o.smart_points),
+    fork_learner_(
+        o.smart_points ? *o.smart_points
+                       : SmartPointConfig{.prefix_min_tokens = o.retention.min_tokens, .strict_exactness = false}),
     pending_(static_cast<std::size_t>(o.sessions)),
     residents_(static_cast<std::size_t>(o.sessions)) {
+    if (o.smart_points) {
+        o.retention.min_tokens = o.smart_points->prefix_min_tokens;
+    }
     store_ = std::make_shared<pc::Store>(
         o.ns,
         pc::Config{.host_bytes = o.host_bytes, .block_tokens = kBlock, .sweeper_cpus = o.cpus, .warn = o.warn},
@@ -224,7 +238,17 @@ PromptCache::PromptCache(Options o, const models::deepseek::Format1Policy& polic
 }
 
 CacheTargets PromptCache::targets(const Running& r, std::span<const std::int32_t> ids, std::int64_t R) {
-    Pending& p = pending_.at(static_cast<std::size_t>(r.session));
+    return targets(r.session, r.request, r.codec, r.backend, ids, R);
+}
+
+CacheTargets PromptCache::targets(
+    std::int32_t session,
+    const Request& request,
+    const Codec& codec,
+    Backend& backend,
+    std::span<const std::int32_t> ids,
+    std::int64_t R) {
+    Pending& p = pending_.at(static_cast<std::size_t>(session));
     p = Pending{};
     p.prompt.assign(ids.begin(), ids.end());
     const auto P = static_cast<std::int64_t>(ids.size());
@@ -236,34 +260,67 @@ CacheTargets PromptCache::targets(const Running& r, std::span<const std::int32_t
     t.on = true;
     t.policy = &policy_;
     t.start = R;
-    const auto& cache = r.request.cache;
-    if (!cache) {
-        return t;
+    if (smart_cfg_ && smart_cfg_->strict_exactness) {
+        t.prefill_m_align = smart_cfg_->prefill_m_align;
+        t.block_tokens = smart_cfg_->block_tokens;
     }
-    const std::vector<std::int64_t> pos = boundary_positions(r.request.prompt, ids, r.codec);
-    if (pos.empty()) {
-        return t;
+    const auto& cache = request.cache;
+    if (cache) {
+        const std::vector<std::int64_t> pos = boundary_positions(request.prompt, ids, codec);
+        if (!pos.empty()) {
+            const auto at = [&](std::int64_t b) { return pos.at(static_cast<std::size_t>(b)); };
+            if (cache->history_end && at(*cache->history_end) > t.start) {
+                t.prompt_end = at(*cache->history_end);
+            }
+            std::vector<std::int64_t> marks, ends;
+            for (const std::int64_t b : cache->marks) {
+                marks.push_back(at(b));
+            }
+            p.segments = segment_map(cache->segments, pos);
+            for (const pc::Segment& s : p.segments) {
+                ends.push_back(s.end);
+            }
+            p.marks = clean(marks, 0, P);
+            t.marks = clean(std::move(marks), t.start, P);
+            t.segments = clean(std::move(ends), t.start, P);
+            t.keep = clean(kept_points(p.segments, cache->history_end ? at(*cache->history_end) : P), t.start, P);
+            const auto b = cache->history_end.value_or(static_cast<std::int64_t>(pos.size()) - 1);
+            if (const auto q = pre_token_point(request.prompt, ids, pos, codec, b); q && *q > t.start && *q <= P) {
+                t.pre_token = q;
+                std::erase(t.keep, *q);  // read exactly, one point per position
+            }
+        }
     }
-    const auto at = [&](std::int64_t b) { return pos.at(static_cast<std::size_t>(b)); };
-    if (cache->history_end && at(*cache->history_end) > t.start) {
-        t.prompt_end = at(*cache->history_end);
+    const SmartPointConfig eff_cfg =
+        smart_cfg_.value_or(SmartPointConfig{.prefix_min_tokens = min_tokens_, .strict_exactness = false});
+    const bool has_answer_seg = std::any_of(p.segments.begin(), p.segments.end(), [](const pc::Segment& s) {
+        return s.kind == "reasoning" || s.kind == "generated" || s.kind == "generation_prompt";
+    });
+    for (const PlannedPoint& sp :
+         plan_smart_points(p.segments, t.prompt_end, P, t.start, fork_learner_, *p.chain, eff_cfg)) {
+        if (sp.kind == PointKind::head) {
+            t.head = sp.position;
+            std::erase(t.keep, sp.position);
+        } else if (sp.kind == PointKind::pre_answer) {
+            if (has_answer_seg) {
+                t.pre_answers.push_back(sp.position);
+            }
+        } else if (sp.kind == PointKind::fork) {
+            t.forks.push_back(sp.position);
+        }
     }
-    std::vector<std::int64_t> marks, ends;
-    for (const std::int64_t b : cache->marks) {
-        marks.push_back(at(b));
-    }
-    p.segments = segment_map(cache->segments, pos);
-    for (const pc::Segment& s : p.segments) {
-        ends.push_back(s.end);
-    }
-    p.marks = clean(marks, 0, P);
-    t.marks = clean(std::move(marks), t.start, P);
-    t.segments = clean(std::move(ends), t.start, P);
-    t.keep = clean(kept_points(p.segments, cache->history_end ? at(*cache->history_end) : P), t.start, P);
-    const auto b = cache->history_end.value_or(static_cast<std::int64_t>(pos.size()) - 1);
-    if (const auto q = pre_token_point(r.request.prompt, ids, pos, r.codec, b); q && *q > t.start && *q <= P) {
-        t.pre_token = q;
-        std::erase(t.keep, *q);  // read exactly, one point per position
+    t.pre_answers = clean(std::move(t.pre_answers), t.start, P);
+    t.forks = clean(std::move(t.forks), t.start, P);
+    // If the restored position R itself is a newly learned fork point not yet persisted in Store,
+    // snapshot it while the Session sits at R (before prefill advances past R).
+    if (R > 0 && backend.position(session) == R && R >= backend.point_reach(session) && policy_.readable(R, R)) {
+        const auto at_R = fork_learner_.learned_positions(*p.chain, static_cast<std::int32_t>(R - 1));
+        if (std::binary_search(at_R.begin(), at_R.end(), static_cast<std::int32_t>(R))) {
+            const auto existing = store_->object(pc::ObjectKind::point, p.chain->at(static_cast<std::int32_t>(R)));
+            if (!existing || existing->object.tiers == 0) {
+                save_point(backend, session, p, *p.chain, {.position = R, .kind = PointKind::fork});
+            }
+        }
     }
     return t;
 }
@@ -301,11 +358,21 @@ CacheMatch PromptCache::lookup_for(
     if (q.cache && q.cache->entry) {
         entry = *q.cache->entry;
     }
-    return lookup(prompt, *store_, policy_, residents, LookupMode::admission, entry);
+    return lookup(
+        prompt, *store_, policy_, residents, LookupMode::admission, entry, -1, smart_cfg_ ? &*smart_cfg_ : nullptr);
 }
 
 CacheMatch PromptCache::admit(std::span<const std::int32_t> prompt, const Request& q, Backend& backend) {
-    return lookup_for(prompt, q, residents_for(backend));
+    CacheMatch m = lookup_for(prompt, q, residents_for(backend));
+    if (m.reference && m.reference->common >= min_tokens_ &&
+        m.reference->common < static_cast<std::int64_t>(prompt.size())) {
+        if (const auto ref = store_->entry(m.reference->entry); ref && m.reference->common < ref->entry.kv_tokens) {
+            const pc::Chain prefix(store_->ns(), prompt.first(static_cast<std::size_t>(m.reference->common)));
+            fork_learner_.record_divergence(
+                prefix, static_cast<std::int32_t>(m.reference->common), ref->entry.kv_tokens);
+        }
+    }
+    return m;
 }
 
 std::int32_t PromptCache::free_session() const { return choose_session(CacheMatch{}, residents()); }
@@ -549,7 +616,8 @@ void PromptCache::load(
         if (r.request.cache && r.request.cache->entry) {
             entry = *r.request.cache->entry;
         }
-        CacheMatch next = lookup(prompt, *store_, policy_, rs, LookupMode::admission, entry, max_R);
+        CacheMatch next = lookup(
+            prompt, *store_, policy_, rs, LookupMode::admission, entry, max_R, smart_cfg_ ? &*smart_cfg_ : nullptr);
         m = std::move(next);  // the old Hold is released after the new one is taken
         redone = true;
     }
@@ -707,12 +775,13 @@ std::optional<PromptCache::PointRead> PromptCache::read_point(
     return out;
 }
 
-void PromptCache::save_point(const Running& r, Pending& p, const pc::Chain& c, PlannedPoint point) {
+void PromptCache::save_point(
+    Backend& backend, std::int32_t session, Pending& p, const pc::Chain& c, PlannedPoint point) {
     const std::int64_t R = point.position;
     if (std::any_of(p.points.begin(), p.points.end(), [&](const pc::PointRef& q) { return q.position == R; })) {
         return;  // one point per position
     }
-    std::optional<PointRead> read = read_point(r.backend, r.session, c, point);
+    std::optional<PointRead> read = read_point(backend, session, c, point);
     if (!read) {
         p.dropped.push_back(std::string("the point at ") + std::to_string(R));
         return;
@@ -731,26 +800,29 @@ void PromptCache::after_call(const Running& r, std::span<const PlannedPoint> poi
     }
     const auto t0 = std::chrono::steady_clock::now();
     for (const PlannedPoint& point : points) {
-        save_point(r, p, *p.chain, point);
+        save_point(r.backend, r.session, p, *p.chain, point);
     }
     p.snapshot_ms += ms_since(t0);
 }
 
-PromptCache::End PromptCache::end(const Running& r) {
+PromptCache::End PromptCache::end(const Running& r) { return end(r.session, r.request, r.backend, r.completion_ids); }
+
+PromptCache::End PromptCache::end(
+    std::int32_t session, const Request& request, Backend& backend, std::span<const std::int32_t> completion_ids) {
     const auto t0 = std::chrono::steady_clock::now();
-    const auto s = static_cast<std::size_t>(r.session);
+    const auto s = static_cast<std::size_t>(session);
     Pending p = std::move(pending_.at(s));
     pending_.at(s) = Pending{};
-    const std::int64_t F = r.backend.position(r.session);
+    const std::int64_t F = backend.position(session);
     std::vector<std::int32_t> head = p.prompt;
-    head.insert(head.end(), r.completion_ids.begin(), r.completion_ids.end());
+    head.insert(head.end(), completion_ids.begin(), completion_ids.end());
     const std::int64_t fed = std::min<std::int64_t>(F, static_cast<std::int64_t>(head.size()));
     // Its KV is final here: idle (resident for cache commands) from now on; last_used is its admission.
-    Resident chain = resident(r.session);
+    Resident chain = resident(session);
     chain.busy = false;
     chain.tokens = std::make_shared<const std::vector<std::int32_t>>(head.begin(), head.begin() + fed);
     chain.position = fed;
-    chain.reach = r.backend.point_reach(r.session);
+    chain.reach = backend.point_reach(session);
     chain.stored = 0;
     End out;
     const auto kv = static_cast<std::int32_t>(F);
@@ -763,32 +835,34 @@ PromptCache::End PromptCache::end(const Running& r) {
             {"save_ms", ms_since(t0)},
             {"stored_bytes", 0},
             {"dropped", 0}};
-        publish(r.session, chain);
+        publish(session, chain);
         return out;
     }
     const pc::Chain c(store_->ns(), head);
-    if (const auto point = final_point(p.targets, F, r.backend.point_reach(r.session))) {
-        save_point(r, p, c, *point);
+    if (const auto point = final_point(p.targets, F, backend.point_reach(session))) {
+        save_point(backend, session, p, c, *point);
     }
-    for (std::int64_t end = kBlock; end <= F; end += kBlock) {
-        const auto key = c.at(static_cast<std::int32_t>(end));
+    for (std::int64_t end_pos = kBlock; end_pos <= F; end_pos += kBlock) {
+        const auto key = c.at(static_cast<std::int32_t>(end_pos));
         if (const auto o = store_->object(pc::ObjectKind::block, key); o && o->object.tiers != 0) {
             continue;
         }
-        std::optional<pc::Buffer> buf = store_->allocate(policy_.rows_bytes(end - kBlock, end));
+        std::optional<pc::Buffer> buf = store_->allocate(policy_.rows_bytes(end_pos - kBlock, end_pos));
         if (!buf) {
-            p.dropped.push_back("the Block at " + std::to_string(end));
+            p.dropped.push_back("the Block at " + std::to_string(end_pos));
             continue;
         }
-        r.backend.read_rows(r.session, end - kBlock, end, buf->span());
+        backend.read_rows(session, end_pos - kBlock, end_pos, buf->span());
         p.stored_bytes += buf->size();
         p.objects.push_back(
-            {.kind = pc::ObjectKind::block, .position = static_cast<std::int32_t>(end), .payload = std::move(*buf)});
+            {.kind = pc::ObjectKind::block,
+             .position = static_cast<std::int32_t>(end_pos),
+             .payload = std::move(*buf)});
     }
     std::sort(p.points.begin(), p.points.end(), [](const pc::PointRef& a, const pc::PointRef& b) {
         return a.position < b.position;
     });
-    const auto& cache = r.request.cache;
+    const auto& cache = request.cache;
     pc::Turn turn{
         .id = cache && cache->entry ? *cache->entry : "",
         .group = cache && cache->group ? *cache->group : "",
@@ -813,11 +887,22 @@ PromptCache::End PromptCache::end(const Running& r) {
     }
     const pc::TurnRecord record{.prompt_end = turn.history_end, .prompt_tokens = prompt, .generation_end = kv};
     const pc::Committed done = store_->commit(std::move(turn));
+    if (!done.id.empty() && done.dropped_tokens > 0) {
+        if (const auto committed_entry = store_->entry(done.id);
+            committed_entry && committed_entry->entry.turns.size() >= 2) {
+            const auto& turns = committed_entry->entry.turns;
+            const std::int32_t matched = turns.back().matched;
+            const std::int32_t prev_kv = turns[turns.size() - 2].generation_end;
+            if (matched >= min_tokens_ && matched < prev_kv && matched < prompt) {
+                fork_learner_.record_divergence(c, matched, prev_kv);
+            }
+        }
+    }
     if (!done.id.empty() && cache && cache->entry) {
         remember(
             done.id,
-            {.request = r.request.id,
-             .session = r.session,
+            {.request = request.id,
+             .session = session,
              .admission = chain.last_used,
              .turn = done.turn,
              .record = record});
@@ -842,7 +927,7 @@ PromptCache::End PromptCache::end(const Running& r) {
         for (const std::string& d : p.dropped) {
             what += (what.empty() ? "" : ", ") + d;
         }
-        warn_("prompt_cache_save_failed", r.request.id + ": the host Tier is full; not stored: " + what);
+        warn_("prompt_cache_save_failed", request.id + ": the host Tier is full; not stored: " + what);
     }
     out.diag = {
         {"points", std::move(points)},
@@ -850,7 +935,7 @@ PromptCache::End PromptCache::end(const Running& r) {
         {"save_ms", ms_since(t0)},
         {"stored_bytes", done.id.empty() ? 0 : p.stored_bytes},
         {"dropped", p.dropped.size()}};
-    publish(r.session, chain);
+    publish(session, chain);
     return out;
 }
 

@@ -25,6 +25,9 @@ std::string_view kind_name(const Ref& r) {
         case PointKind::prompt_end: return "prompt_end";
         case PointKind::generation_end: return "generation_end";
         case PointKind::render: return "render";
+        case PointKind::head: return "head";
+        case PointKind::pre_answer: return "pre_answer";
+        case PointKind::fork: return "fork";
     }
     return "point";
 }
@@ -45,8 +48,8 @@ double RetentionPolicy::expires_at(const Entry& e) const {
 }
 
 double RetentionPolicy::drop_at(const ObjectFacts& f) const {
-    if (std::isnan(f.unreferenced_since)) {
-        return inf;  // referenced: std::max would carry the NaN
+    if (f.dag_protected || std::isnan(f.unreferenced_since)) {
+        return inf;  // protected or referenced: std::max would carry the NaN
     }
     return std::max(f.unreferenced_since, f.last_used) + cfg_.orphan_ttl_s;
 }
@@ -77,12 +80,16 @@ int RetentionPolicy::ref_rank(const Ref& r, double now) const {
 }
 
 int RetentionPolicy::rank(const ObjectFacts& f, double now) const {
-    if (f.refs.empty()) {
-        return now >= drop_at(f) ? expired : unreferenced;
-    }
     int out = expired;
-    for (const Ref& r : f.refs) {
-        out = std::max(out, ref_rank(r, now));
+    if (f.refs.empty()) {
+        out = now >= drop_at(f) ? expired : unreferenced;
+    } else {
+        for (const Ref& r : f.refs) {
+            out = std::max(out, ref_rank(r, now));
+        }
+    }
+    if (f.dag_protected) {
+        out = std::max(out, static_cast<int>(kept));
     }
     return out;
 }

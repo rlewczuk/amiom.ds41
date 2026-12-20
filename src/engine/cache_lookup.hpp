@@ -13,6 +13,7 @@
 
 #include "models/deepseek/kv_policy.hpp"
 #include "amiom/engine/backend.hpp"
+#include "amiom/engine/smart_points.hpp"
 #include "amiom/prompt_cache/key.hpp"
 #include "amiom/prompt_cache/store.hpp"
 #include "amiom/protocol/event.hpp"
@@ -88,7 +89,8 @@ CacheMatch lookup(
     std::span<const Resident>,
     LookupMode,
     std::optional<std::string_view> entry = std::nullopt,
-    std::int64_t max_R = -1);
+    std::int64_t max_R = -1,
+    const SmartPointConfig* smart_cfg = nullptr);
 
 // The idle Session with the largest in_place R > 0 (ties: lowest index); else the least recently used one (never
 // used first, ties lowest index); −1 when none is idle. A match without per-Session plans (a score) is no match.

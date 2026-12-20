@@ -48,6 +48,10 @@ Key xxh3_step(Key prev, std::span<const std::int32_t> ids) {
 
 }  // namespace
 
+bool validate_text_token(std::int32_t id, std::int32_t vocab_size) noexcept {
+    return vocab_size > 0 && id >= 0 && !is_visual_span_key(id) && id < vocab_size;
+}
+
 std::string Key::hex() const {
     std::array<char, 33> s{};
     std::snprintf(

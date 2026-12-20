@@ -47,6 +47,32 @@ std::vector<pc::EntryInfo> referring(const pc::Store& store, pc::ObjectKind kind
     return out;
 }
 
+pc::Match peek_stored(
+    pc::Store& store,
+    const pc::Chain& c,
+    std::int64_t max_position,
+    std::int64_t covered,
+    const models::deepseek::Format1Policy& policy,
+    const SmartPointConfig* smart_cfg) {
+    std::int64_t limit = max_position;
+    while (limit >= 1) {
+        pc::Match hit = store.lookup(c, peek(limit, covered));
+        if (hit.cached_tokens <= 0 || !smart_cfg || !smart_cfg->strict_exactness) {
+            return hit;
+        }
+        const std::int64_t R = hit.cached_tokens;
+        if (ExactnessGuard::is_m_aligned(R, smart_cfg->prefill_m_align) && policy.readable(R, R)) {
+            return hit;
+        }
+        const std::int64_t next_limit = (R / smart_cfg->prefill_m_align) * smart_cfg->prefill_m_align;
+        if (next_limit >= limit || next_limit <= 0) {
+            return {};
+        }
+        limit = next_limit;
+    }
+    return {};
+}
+
 }  // namespace
 
 CacheMatch lookup(
@@ -56,7 +82,8 @@ CacheMatch lookup(
     std::span<const Resident> residents,
     LookupMode mode,
     std::optional<std::string_view> entry,
-    std::int64_t max_R) {
+    std::int64_t max_R,
+    const SmartPointConfig* smart_cfg) {
     CacheMatch m;
     const auto n = static_cast<std::int64_t>(prompt.size());
     const std::size_t sessions = residents.size();
@@ -67,15 +94,24 @@ CacheMatch lookup(
     if (n == 0) {
         return m;
     }
+    if (smart_cfg && smart_cfg->strict_exactness &&
+        !ExactnessGuard::is_valid_align(smart_cfg->prefill_m_align, smart_cfg->block_tokens)) {
+        if (mode == LookupMode::admission) {
+            m.session = choose_session(m, residents);
+        }
+        return m;
+    }
     const std::int64_t last = n - 1;  // R is never n: at least one row is prefilled
     const std::int64_t align = policy.row_align();
     const std::int64_t stored_max = max_R < 0 ? last : std::min(last, max_R);  // the stored objects' limit
     const std::int64_t B = store.block_tokens();
     const pc::Chain c(store.ns(), prompt);
-    const pc::Match alone = store.lookup(c, peek(stored_max, 0));
+    const pc::Match alone = peek_stored(store, c, stored_max, 0, policy, smart_cfg);
     m.blocks = alone.blocks;
     std::vector<std::int64_t> live(sessions, 0);  // the in-place part of I_s: rules (a) and (b)
     std::int64_t idle_shared = 0, deepest = alone.cached_tokens;
+    const bool strict_m = smart_cfg != nullptr && smart_cfg->strict_exactness;
+    const std::int32_t m_align = strict_m ? smart_cfg->prefill_m_align : 1;
     for (std::size_t s = 0; s < sessions; ++s) {
         const Resident& r = residents[s];
         const std::int64_t ms = common_prefix(prompt, r.ids());
@@ -86,12 +122,18 @@ CacheMatch lookup(
         idle_shared = std::max(idle_shared, ms);
         const std::int64_t e = ms / align * align, cap = std::min(ms, last);
         SessionPlan I;
-        if (ms == r.position && r.position >= 1 && r.position <= last && r.reach <= r.position) {
+        if (ms == r.position && r.position >= 1 && r.position <= last && r.reach <= r.position &&
+            (!strict_m || ExactnessGuard::is_m_aligned(r.position, m_align))) {
             I = {.R = r.position, .source = MatchSource::in_place};  // (a) exact continuation
         }
-        // (b) the deepest cut of the live ring the policy finds readable, at cap or one below.
+        // (b) the deepest cut of the live ring the policy finds readable, at cap or one below (or M-aligned).
         std::int64_t cut = 0;
-        if (policy.readable(cap, r.position)) {
+        if (strict_m) {
+            const std::int64_t aligned_cap = (cap / m_align) * m_align;
+            if (policy.readable(aligned_cap, r.position)) {
+                cut = aligned_cap;
+            }
+        } else if (policy.readable(cap, r.position)) {
             cut = cap;
         } else if (policy.readable(cap - 1, r.position)) {
             cut = cap - 1;
@@ -101,7 +143,7 @@ CacheMatch lookup(
         }
         live[s] = I.R;
         if (std::min(cap, stored_max) >= 1) {  // (c) a stored point within the resident rows
-            const pc::Match snap = store.lookup(c, peek(std::min(cap, stored_max), e));
+            const pc::Match snap = peek_stored(store, c, std::min(cap, stored_max), e, policy, smart_cfg);
             if (snap.cached_tokens > I.R) {
                 I = {.R = snap.cached_tokens, .source = MatchSource::snapshot};
             }
@@ -109,7 +151,8 @@ CacheMatch lookup(
         m.in_place[s] = I;
         SessionPlan U = I;  // ties: the plan with less upload
         // At e = 0 it is `alone`'s lookup.
-        const std::int64_t u = e > 0 ? store.lookup(c, peek(stored_max, e)).cached_tokens : alone.cached_tokens;
+        const std::int64_t u =
+            e > 0 ? peek_stored(store, c, stored_max, e, policy, smart_cfg).cached_tokens : alone.cached_tokens;
         if (u > I.R) {
             U = {.R = u, .source = MatchSource::rows};
         }
@@ -135,22 +178,51 @@ CacheMatch lookup(
     const SessionPlan plan = m.best[s];
     std::int64_t R = live[s];
     MatchSource source = R > 0 ? MatchSource::in_place : MatchSource::none;
+    bool stored_accepted = false;
     if (plan.source == MatchSource::snapshot || plan.source == MatchSource::rows) {
-        // Held and touched; eviction since the peeks may have lowered it. A held object only on SSD is loaded
-        // before the restore (PromptCache::load).
-        pc::Match held = store.lookup(
-            c,
-            {.max_position =
-                 static_cast<std::int32_t>(std::min(plan.source == MatchSource::snapshot ? cap : last, stored_max)),
-             .covered = static_cast<std::int32_t>(e),
-             .touch = true,
-             .hold = true});
-        if (held.cached_tokens > R) {
-            R = held.cached_tokens;
-            source = R <= ms ? MatchSource::snapshot : MatchSource::rows;
-            m.upload = {.from = source == MatchSource::rows ? e : R, .hold = std::move(held.hold)};
+        // Probe and hold without touching; eviction since the peeks may have lowered it. A held object only on SSD is
+        // loaded before the restore (PromptCache::load). Always validate zero-hole pinning (and M-align if smart_cfg
+        // active), then record a single touching lookup once a candidate is accepted.
+        const SmartPointConfig hole_only{.block_tokens = static_cast<std::int32_t>(B), .strict_exactness = false};
+        const SmartPointConfig& guard_cfg = smart_cfg ? *smart_cfg : hole_only;
+        std::int64_t hold_limit = std::min(plan.source == MatchSource::snapshot ? cap : last, stored_max);
+        while (hold_limit > R) {
+            pc::Match held = store.lookup(
+                c,
+                {.max_position = static_cast<std::int32_t>(hold_limit),
+                 .covered = static_cast<std::int32_t>(e),
+                 .touch = false,
+                 .hold = true});
+            if (held.cached_tokens <= R) {
+                break;
+            }
+            const std::int64_t cand_R = held.cached_tokens;
+            const MatchSource cand_src = cand_R <= ms ? MatchSource::snapshot : MatchSource::rows;
+            CacheMatch probe;
+            probe.cached_tokens = cand_R;
+            probe.source = cand_src;
+            probe.upload = {.from = cand_src == MatchSource::rows ? e : cand_R, .hold = std::move(held.hold)};
+            const ExactnessCheck chk = ExactnessGuard::validate_resume(probe, policy, guard_cfg);
+            if (chk.ok) {
+                R = cand_R;
+                source = cand_src;
+                m.upload = std::move(probe.upload);
+                (void)store.lookup(
+                    c,
+                    {.max_position = static_cast<std::int32_t>(cand_R),
+                     .covered = static_cast<std::int32_t>(e),
+                     .touch = true,
+                     .hold = false});
+                stored_accepted = true;
+                break;
+            }
+            if (chk.safe_R <= R || chk.safe_R >= hold_limit) {
+                break;
+            }
+            hold_limit = chk.safe_R;
         }
-    } else {
+    }
+    if (!stored_accepted) {
         // The touch of the used prefix: no point deeper than R. Store::lookup counts only a touching lookup in its
         // stats, so a miss (R = 0) still makes this call, and its leading Blocks are touched too.
         (void)store.lookup(

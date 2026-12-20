@@ -22,6 +22,7 @@
 #include "models/deepseek/kv_policy.hpp"
 #include "amiom/engine/backend.hpp"
 #include "amiom/engine/codec.hpp"
+#include "amiom/engine/smart_points.hpp"
 #include "amiom/prompt_cache/key.hpp"
 #include "amiom/prompt_cache/retention.hpp"
 #include "amiom/prompt_cache/ssd.hpp"
@@ -130,10 +131,12 @@ public:
         std::function<void(std::string_view code, std::string_view message)> warn;
         std::vector<int> cpus;         // the Store's sweeper and the SSD Tier's writer; empty: the creating thread's
         std::int32_t restore_ids = 0;  // ModelInfo::restore_ids: restore()'s tail
+        std::optional<SmartPointConfig> smart_points{};
     };
     PromptCache(Options, const models::deepseek::Format1Policy&);
 
     const models::deepseek::Format1Policy& policy() const { return policy_; }
+    const ForkLearner& fork_learner() const { return fork_learner_; }
 
     prompt_cache::Key ns() const { return store_->ns(); }
     std::int32_t device_sessions() const { return device_sessions_; }
@@ -197,6 +200,13 @@ public:
     // A generate's targets after admission (Running::cache_targets): off under min_tokens; else on from R, with the
     // end of prompt, marks and segment ends of its generate.cache.
     CacheTargets targets(const Running&, std::span<const std::int32_t> ids, std::int64_t R);
+    CacheTargets targets(
+        std::int32_t session,
+        const Request&,
+        const Codec&,
+        Backend&,
+        std::span<const std::int32_t> ids,
+        std::int64_t R);
     // Right after a call that carried r's prompt rows, before any other call: reads `points` (Runner::due_points).
     void after_call(const Running&, std::span<const PlannedPoint> points);
     // At the end of a generate that reached the backend, before its final: the end-of-generation point, the missing
@@ -206,6 +216,7 @@ public:
         nlohmann::json diag;
     };
     End end(const Running&);
+    End end(std::int32_t session, const Request&, Backend&, std::span<const std::int32_t> completion_ids);
     // The Sessions' resident chains, a copy (any thread); one of them (the Step Thread, or once run() returned).
     std::vector<Resident> residents() const;
     const Resident& resident(std::int32_t session) const;
@@ -254,7 +265,7 @@ private:
     // The point at `point` from `session`'s ring and tail rows; nullopt when the host Tier has no room.
     std::optional<PointRead> read_point(Backend&, std::int32_t session, const prompt_cache::Chain&, PlannedPoint);
     // read_point into `p`, one point per position.
-    void save_point(const Running&, Pending& p, const prompt_cache::Chain&, PlannedPoint);
+    void save_point(Backend&, std::int32_t session, Pending& p, const prompt_cache::Chain&, PlannedPoint);
     // match's upload and restore into r's Session; false (nothing written) when a held object fails its check.
     bool restore(const Running&, const CacheMatch&, std::span<const std::int32_t> prompt);
     std::vector<Resident> residents_for(const Backend&);
@@ -276,6 +287,9 @@ private:
     std::function<void(std::string_view, std::string_view)> warn_;
     std::vector<int> cpus_;  // Options::cpus
     std::int32_t device_sessions_;
+    std::int32_t min_tokens_ = 1024;
+    std::optional<SmartPointConfig> smart_cfg_;
+    ForkLearner fork_learner_;
     std::vector<Pending> pending_;
     std::map<std::string, LastTurn, std::less<>> last_turns_;  // by Entry; pruned of gone Entries past prune_at_
     std::size_t prune_at_ = 64;

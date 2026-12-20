@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "engine/scheduler.hpp"
+#include "amiom/engine/smart_points.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -25,15 +26,20 @@ std::int64_t full_from(std::int64_t left, std::int64_t rows, std::int64_t chunk,
 
 namespace {
 
-// The next mark or H after `at`, else P.
+// The next mark, H, head, pre_answer, or fork after `at`, else P.
 std::int64_t next_target(const CacheTargets& t, std::int64_t at, std::int64_t prompt) {
     std::int64_t next = prompt;
     if (t.prompt_end && *t.prompt_end > at) {
         next = std::min(next, *t.prompt_end);
     }
-    const auto mark = std::upper_bound(t.marks.begin(), t.marks.end(), at);
-    if (mark != t.marks.end()) {
-        next = std::min(next, *mark);
+    if (t.head && *t.head > at) {
+        next = std::min(next, *t.head);
+    }
+    for (const auto* list : {&t.marks, &t.pre_answers, &t.forks}) {
+        const auto it = std::upper_bound(list->begin(), list->end(), at);
+        if (it != list->end()) {
+            next = std::min(next, *it);
+        }
     }
     return next;
 }
@@ -48,12 +54,15 @@ const models::deepseek::Format1Policy& policy_of(const CacheTargets& t) {
 int point_rank(PointKind k) {  // on a tie the lower wins (rule 6)
     switch (k) {
         case PointKind::mark: return 0;
-        case PointKind::prompt_end: return 1;
-        case PointKind::segment: return 2;
-        case PointKind::generation_end: return 3;
-        case PointKind::render: return 4;  // never planned: cache.check_render's, read on its own
+        case PointKind::fork: return 1;
+        case PointKind::head: return 2;
+        case PointKind::pre_answer: return 3;
+        case PointKind::prompt_end: return 4;
+        case PointKind::segment: return 5;
+        case PointKind::generation_end: return 6;
+        case PointKind::render: return 7;  // never planned: cache.check_render's, read on its own
     }
-    return 4;
+    return 7;
 }
 
 }  // namespace
@@ -74,15 +83,30 @@ PromptFeed cache_feed(
     if (mark != t.marks.end()) {
         cut = std::min(cut, *mark);
     }
-    for (const auto& r : {t.prompt_end, t.pre_token}) {
+    for (const auto& r : {t.prompt_end, t.pre_token, t.head}) {
         if (r && *r > at && !P.readable(*r, *r + 1)) {
             cut = std::min(cut, *r);
+        }
+    }
+    for (const auto* list : {&t.pre_answers, &t.forks}) {
+        for (const std::int64_t r : *list) {
+            if (r > at && !P.readable(r, r + 1)) {
+                cut = std::min(cut, r);
+            }
         }
     }
     for (const std::int64_t r : t.keep) {
         if (r > at && !P.readable(r, r + 1) && !P.readable(r - 1, r + 1)) {
             cut = std::min(cut, r);
         }
+    }
+    if (t.prefill_m_align > 0) {
+        const SmartPointConfig cfg{
+            .prefill_m_align = t.prefill_m_align,
+            .block_tokens = t.block_tokens,
+            .strict_exactness = true,
+        };
+        cut = ExactnessGuard::align_capture_end(at, at + f.rows, cut, cfg);
     }
     return cut == at + f.rows ? f : prompt_feed(cut - at, cap, sessions);
 }
@@ -115,6 +139,15 @@ std::vector<PlannedPoint> call_points(
     }
     if (t.prompt_end) {
         add_exact(*t.prompt_end, PointKind::prompt_end);
+    }
+    if (t.head) {
+        add_exact(*t.head, PointKind::head);
+    }
+    for (const std::int64_t r : t.pre_answers) {
+        add_exact(r, PointKind::pre_answer);
+    }
+    for (const std::int64_t r : t.forks) {
+        add_exact(r, PointKind::fork);
     }
     if (t.pre_token && (!t.prompt_end || *t.pre_token <= *t.prompt_end)) {
         add_exact(*t.pre_token, PointKind::segment);
