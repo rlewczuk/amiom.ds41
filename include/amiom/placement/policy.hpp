@@ -143,6 +143,7 @@ struct Decisions {
     std::vector<ExpertRef> release{};     // transient -> free, lingering until its slot is reused
     std::vector<ExpertRef> tail_set{};    // experts that become tail duplicates (docs/architecture.md § 10.3, Flags)
     std::vector<ExpertRef> tail_clear{};  // experts that stop being tail duplicates
+    bool madvise_cold_prefill = false;    // apply MADV_COLD to transient prefill slots on release
 };
 
 struct CardPlacement {                 // one Expert Cache's
