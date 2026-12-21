@@ -93,6 +93,10 @@ struct Promotion {  // replaces: evicted when applied; -1: none
     Expert expert;
     Expert replaces;
     std::uint8_t card = 0;  // index into Budgets::cards
+    // Demote the evicted victim to the Host Cache on commit when it has no RAM copy there (zero-SSD-read mirror).
+    bool demote_victim_d2h = false;
+    // Target the card's loaned-slot pool (VRAM-LOAN) rather than its permanent Expert Cache slots.
+    bool loaned = false;
     bool operator==(const Promotion&) const = default;
 };
 struct Eviction {
@@ -181,6 +185,14 @@ public:
     // Per (layer, expert), layer-major, valid until the next tick() or initial(): the Host Cache's wave reuse order.
     // Empty: the Policy has no heat of its own, and the Host Cache keeps the scaled Usage Profile.
     virtual std::span<const float> heat() const { return {}; }
+    // Loaned DeviceBuffer capacity (VRAM-LOAN): [card][layer] slot counts, empty or all zero clearing it; the loaned
+    // slots' eviction thresholds. A policy without loaned slots ignores it.
+    virtual void set_loaned_capacity(
+        std::span<const std::vector<std::int32_t>> slots_per_card_layer, float hysteresis, float min_gain) {
+        static_cast<void>(slots_per_card_layer);
+        static_cast<void>(hysteresis);
+        static_cast<void>(min_gain);
+    }
 
 protected:
     virtual Placement initial_warm(const Budgets&, const UsageProfile&, const WarmStartConfig&);

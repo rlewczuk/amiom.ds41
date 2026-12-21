@@ -625,7 +625,7 @@ Config::Config(const ConfigOptions& options) :
     }
     std::vector<std::pair<std::string, json>> placement_keys;
     // The engine's policy is tiered (005-SSD-STREAMING/FINAL-BENCH: POLICY-STUDY's choice in every row); the
-    // placement library's own default stays strata, whose goldens replay it.
+    // placement library's own default is hysteresis (LIVE-POLICY), and the engine pins tiered here.
     placement_.policy = "tiered";
     flatten(placement::to_json(placement_), "placement", placement_keys);
     for (auto& [key, value] : placement_keys) {

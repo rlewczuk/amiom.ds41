@@ -189,6 +189,7 @@ sw::Trace hand_trace(
     const std::string& name, std::uint16_t layers, std::uint16_t experts, const std::vector<HandStep>& steps) {
     const fs::path path = scratch_dir() / ("sweep-" + name + ".trace");
     Config c;
+    c.policy = "strata";
     c.trace = path;
     {
         std::vector<std::uint64_t> ms;
@@ -270,6 +271,7 @@ TEST_SUITE("sweep") {
         // 25 ms latency and 10 ms per 20,000,000 B slot, so load i finishes at 15 + 10 i ms.
         const fs::path path = scratch_dir() / "sweep-emulated.trace";
         Config c;
+        c.policy = "strata";
         c.trace = path;
         {
             auto rec = open_trace(c, kDims, tick_clock({50, 100, 400, 430, 440, 500}));
@@ -322,6 +324,7 @@ TEST_SUITE("sweep") {
         const auto refused = [&](const std::string& name, TraceDims dims) {
             const fs::path path = scratch_dir() / ("sweep-dims-" + name + ".trace");
             Config c;
+            c.policy = "strata";
             c.trace = path;
             {
                 auto rec = open_trace(c, dims, tick_clock({50}));
@@ -349,6 +352,7 @@ TEST_SUITE("sweep") {
     TEST_CASE("load_trace places a prompt's chunks back from its tick by their layer_ms") {
         const fs::path path = scratch_dir() / "sweep-chunks.trace";
         Config c;
+        c.policy = "strata";
         c.trace = path;
         {
             auto rec = open_trace(c, kDims, tick_clock({100, 150}));
@@ -384,6 +388,7 @@ TEST_SUITE("sweep") {
         constexpr std::uint16_t S = 20;
         const fs::path path = scratch_dir() / "sweep-layer-skip.trace";
         Config c;
+        c.policy = "strata";
         c.trace = path;
         {
             auto rec = open_trace(c, kDims, tick_clock({100, 150}));
@@ -1484,6 +1489,7 @@ TEST_SUITE("sweep") {
     TEST_CASE("load_trace keeps a 2.1 trace's Host Results apart, in trace order, and every Result in order") {
         const fs::path path = scratch_dir() / "sweep-host-apart.trace";
         Config c;
+        c.policy = "strata";
         c.trace = path;
         const std::vector<Result> results = {
             {1, Result::Status::done, 4096, 0.0f, 1.0f, 0.0f},

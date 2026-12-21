@@ -29,6 +29,7 @@ fs::path trace_path(const std::string& name) { return scratch_dir() / ("trace-" 
 
 Config trace_config(const fs::path& path) {
     Config c;
+    c.policy = "strata";
     c.trace = path;
     return c;
 }

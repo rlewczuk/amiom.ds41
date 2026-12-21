@@ -289,6 +289,20 @@ const std::set<std::string> engine_keys = {
     "placement.tiered.reserve_max",
     "placement.tiered.swap_io_budget",
     "placement.tiered.swap_backlog_records",
+    "placement.hysteresis.hysteresis",
+    "placement.hysteresis.min_gain",
+    "placement.hysteresis.loaned_hysteresis",
+    "placement.hysteresis.loaned_min_gain",
+    "placement.hysteresis.decay",
+    "placement.hysteresis.decay_tokens",
+    "placement.hysteresis.recency_protect_tokens",
+    "placement.hysteresis.short_prompt_bypass_tokens",
+    "placement.hysteresis.strict_demotion",
+    "placement.hysteresis.exclusive_gc",
+    "placement.hysteresis.lossless_only",
+    "placement.hysteresis.d2h_demote_unique_victim",
+    "placement.route_prior",
+    "placement.route_tail_skip",
     "placement.profile.shipped",
     "placement.profile.learned",
     "placement.profile.read_only",
@@ -1055,7 +1069,9 @@ TEST_SUITE("config") {
 
     TEST_CASE("bad_config: POLICY's checks, fake.*, model_dir") {
         check_names(set_error("placement.strata.margin=-1"), "placement.strata.margin");
-        check_names(set_error("placement.policy=lru"), "placement.policy");
+        check_names(set_error("placement.policy=bogus"), "placement.policy");
+        check_names(set_error("placement.route_prior=true"), "placement.route_prior");
+        check_names(set_error("placement.route_tail_skip=true"), "placement.route_tail_skip");
         check_names(set_error("fake.salt=1"), "fake.salt");
         CHECK(std::string(set_error("fake.salt=1").what()).find("--fake-backend") != std::string::npos);
         CHECK(with_sets({"fake.salt=1"}, true).get_int("fake.salt") == 1);

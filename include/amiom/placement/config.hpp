@@ -34,6 +34,23 @@ struct TieredConfig {
     bool operator==(const TieredConfig&) const = default;
 };
 
+// placement.hysteresis.*: LIVE-POLICY's live scan-resistant placement policy (docs/engine.md, placement.policy).
+struct HysteresisConfig {
+    float hysteresis = 2.2f;
+    float min_gain = 4.5f;
+    float loaned_hysteresis = 1.35f;
+    float loaned_min_gain = 1.5f;
+    float decay = 0.9f;
+    int decay_tokens = 256;
+    int recency_protect_tokens = 64;
+    int short_prompt_bypass_tokens = 48;
+    bool strict_demotion = true;
+    bool exclusive_gc = true;
+    bool lossless_only = true;
+    bool d2h_demote_unique_victim = true;
+    bool operator==(const HysteresisConfig&) const = default;
+};
+
 struct ProfileConfig {              // placement.profile.*
     std::filesystem::path shipped;  // empty: <model-dir>/usage-profile.shipped if present, else uniform
     std::filesystem::path learned;  // empty: ~/.cache/amiom/<model-stem>.usage-profile.learned (learned_profile_path)
@@ -42,12 +59,15 @@ struct ProfileConfig {              // placement.profile.*
     bool operator==(const ProfileConfig&) const = default;
 };
 
-struct Config {                     // ENGINE's `placement` object
-    std::string policy = "strata";  // strata, static or tiered
+struct Config {                         // ENGINE's `placement` object
+    std::string policy = "hysteresis";  // strata, static, tiered, hysteresis, colibri or lru
     StrataConfig strata{};
     TieredConfig tiered{};
+    HysteresisConfig hysteresis{};
     ProfileConfig profile{};
     std::filesystem::path trace{};  // empty: off
+    bool route_prior = false;       // lossy router bias (refused while hysteresis.lossless_only)
+    bool route_tail_skip = false;   // lossy tail skip (CACHE_ROUTE); refused while hysteresis.lossless_only
     bool operator==(const Config&) const = default;
 };
 

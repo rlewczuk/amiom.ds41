@@ -23,6 +23,7 @@
 #include <string>
 
 #include "hot_tier.hpp"
+#include "amiom/placement/hysteresis_policy.hpp"
 #include "amiom/placement/tiered_policy.hpp"
 #include "amiom/placement/usage_profile.hpp"
 #include "amiom/placement/warm_start.hpp"
@@ -98,6 +99,10 @@ std::unique_ptr<Policy> make_policy(const Config& config) {
     }
     if (config.policy == "strata") {
         return std::make_unique<StrataPolicy>(config.strata);
+    }
+    if (config.policy == "hysteresis" || config.policy == "colibri" || config.policy == "lru") {
+        return std::make_unique<HysteresisPolicy>(
+            config.strata, config.tiered, config.hysteresis, config.policy, config.route_prior, config.route_tail_skip);
     }
     throw std::invalid_argument("placement: unknown policy " + config.policy);
 }

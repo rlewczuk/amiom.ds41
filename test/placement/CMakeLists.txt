@@ -61,3 +61,18 @@ target_compile_definitions(test_warm_start
         AMIOM_SHIPPED_PROFILE="${PROJECT_SOURCE_DIR}/data/usage-profile/usage-profile.shipped"
 )
 amiom_add_test(NAME host_warm_start COMMAND test_warm_start LABEL host)
+
+# LIVE-POLICY: HysteresisPolicy (hysteresis/colibri/lru), prefill isolation, Host GC and loaned slots.
+add_executable(test_live_policy placement_test.hpp test_live_policy.cpp)
+target_link_libraries(test_live_policy
+    PRIVATE
+        amiom_test_main
+        amiom_placement
+        amiom_placement_sweep
+)
+target_compile_definitions(test_live_policy
+    PRIVATE
+        AMIOM_PROJECT_VERSION="${PROJECT_VERSION}"
+)
+target_compile_options(test_live_policy PRIVATE -ffp-contract=off)
+amiom_add_test(NAME host_live_policy COMMAND test_live_policy LABEL host)

@@ -12,6 +12,7 @@ add_library(amiom_placement STATIC
         strata_policy.cpp
         static_policy.cpp
         tiered_policy.cpp
+        hysteresis_policy.cpp
         initial_placement.cpp
         initial_placement.hpp
         warm_start.cpp
@@ -21,6 +22,7 @@ add_library(amiom_placement STATIC
         ${PROJECT_SOURCE_DIR}/include/amiom/placement/trace.hpp
         ${PROJECT_SOURCE_DIR}/include/amiom/placement/strata_policy.hpp
         ${PROJECT_SOURCE_DIR}/include/amiom/placement/tiered_policy.hpp
+        ${PROJECT_SOURCE_DIR}/include/amiom/placement/hysteresis_policy.hpp
         ${PROJECT_SOURCE_DIR}/include/amiom/placement/massive_experts.hpp
         ${PROJECT_SOURCE_DIR}/include/amiom/placement/warm_start.hpp
 )

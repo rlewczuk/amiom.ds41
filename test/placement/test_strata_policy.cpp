@@ -296,12 +296,20 @@ TEST_SUITE("policy") {
     }
 
     TEST_CASE("make_policy makes the policy that placement.policy names") {
-        CHECK(make_policy(Config{})->name() == "strata");
+        CHECK(make_policy(Config{})->name() == "hysteresis");
         Config c;
+        c.policy = "strata";
+        CHECK(make_policy(c)->name() == "strata");
         c.policy = "static";
         CHECK(make_policy(c)->name() == "static");
         c.policy = "tiered";
         CHECK(make_policy(c)->name() == "tiered");
+        c.policy = "colibri";
+        CHECK(make_policy(c)->name() == "colibri");
+        c.policy = "lru";
+        CHECK(make_policy(c)->name() == "lru");
+        c.policy = "bogus";
+        CHECK_THROWS_AS(make_policy(c), std::invalid_argument);
     }
 
     TEST_CASE("a candidate exactly at heat_victim x 1.25 + 1 is not promoted; one above is") {

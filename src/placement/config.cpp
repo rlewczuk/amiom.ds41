@@ -112,12 +112,16 @@ double shortest(float f) {
 }  // namespace
 
 Config parse_config(const json& placement) {
-    check_object(placement, "placement", {"policy", "strata", "tiered", "profile", "trace"});
+    check_object(
+        placement,
+        "placement",
+        {"policy", "strata", "tiered", "hysteresis", "profile", "trace", "route_prior", "route_tail_skip"});
     Config c;
     if (placement.contains("policy")) {
         c.policy = text(placement["policy"], "placement.policy");
-        if (c.policy != "strata" && c.policy != "static" && c.policy != "tiered") {
-            fail("placement.policy", "must be strata, static or tiered, not " + c.policy);
+        if (c.policy != "strata" && c.policy != "static" && c.policy != "tiered" && c.policy != "hysteresis" &&
+            c.policy != "colibri" && c.policy != "lru") {
+            fail("placement.policy", "must be strata, static, tiered, hysteresis, colibri or lru, not " + c.policy);
         }
     }
     if (placement.contains("strata")) {
@@ -187,6 +191,73 @@ Config parse_config(const json& placement) {
                 whole(t["swap_backlog_records"], "placement.tiered.swap_backlog_records", 0);
         }
     }
+    if (placement.contains("hysteresis")) {
+        const json& h = placement["hysteresis"];
+        check_object(
+            h,
+            "placement.hysteresis",
+            {"hysteresis",
+             "min_gain",
+             "loaned_hysteresis",
+             "loaned_min_gain",
+             "decay",
+             "decay_tokens",
+             "recency_protect_tokens",
+             "short_prompt_bypass_tokens",
+             "strict_demotion",
+             "exclusive_gc",
+             "lossless_only",
+             "d2h_demote_unique_victim"});
+        if (h.contains("hysteresis")) {
+            c.hysteresis.hysteresis = static_cast<float>(
+                in_range(h, "placement.hysteresis.", "hysteresis", [](double v) { return v >= 1 && v < 1e30; }));
+        }
+        if (h.contains("min_gain")) {
+            c.hysteresis.min_gain = static_cast<float>(
+                in_range(h, "placement.hysteresis.", "min_gain", [](double v) { return v >= 0 && v < 1e30; }));
+        }
+        if (h.contains("loaned_hysteresis")) {
+            c.hysteresis.loaned_hysteresis = static_cast<float>(
+                in_range(h, "placement.hysteresis.", "loaned_hysteresis", [](double v) { return v >= 1 && v < 1e30; }));
+        }
+        if (h.contains("loaned_min_gain")) {
+            c.hysteresis.loaned_min_gain = static_cast<float>(
+                in_range(h, "placement.hysteresis.", "loaned_min_gain", [](double v) { return v >= 0 && v < 1e30; }));
+        }
+        if (h.contains("decay")) {
+            c.hysteresis.decay = static_cast<float>(
+                in_range(h, "placement.hysteresis.", "decay", [](double v) { return v > 0 && v <= 1; }));
+        }
+        const auto int_field = [&](const char* name, int min) -> int {
+            const std::uint32_t v = whole(h[name], std::string("placement.hysteresis.") + name, min);
+            if (v > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
+                fail(std::string("placement.hysteresis.") + name, "out of range");
+            }
+            return static_cast<int>(v);
+        };
+        if (h.contains("decay_tokens")) {
+            c.hysteresis.decay_tokens = int_field("decay_tokens", 1);
+        }
+        if (h.contains("recency_protect_tokens")) {
+            c.hysteresis.recency_protect_tokens = int_field("recency_protect_tokens", 0);
+        }
+        if (h.contains("short_prompt_bypass_tokens")) {
+            c.hysteresis.short_prompt_bypass_tokens = int_field("short_prompt_bypass_tokens", 0);
+        }
+        if (h.contains("strict_demotion")) {
+            c.hysteresis.strict_demotion = flag(h["strict_demotion"], "placement.hysteresis.strict_demotion");
+        }
+        if (h.contains("exclusive_gc")) {
+            c.hysteresis.exclusive_gc = flag(h["exclusive_gc"], "placement.hysteresis.exclusive_gc");
+        }
+        if (h.contains("lossless_only")) {
+            c.hysteresis.lossless_only = flag(h["lossless_only"], "placement.hysteresis.lossless_only");
+        }
+        if (h.contains("d2h_demote_unique_victim")) {
+            c.hysteresis.d2h_demote_unique_victim =
+                flag(h["d2h_demote_unique_victim"], "placement.hysteresis.d2h_demote_unique_victim");
+        }
+    }
     if (placement.contains("profile")) {
         const json& p = placement["profile"];
         check_object(p, "placement.profile", {"shipped", "learned", "read_only", "shipped_only"});
@@ -203,8 +274,24 @@ Config parse_config(const json& placement) {
             c.profile.shipped_only = flag(p["shipped_only"], "placement.profile.shipped_only");
         }
     }
+    if (placement.contains("route_prior")) {
+        c.route_prior = flag(placement["route_prior"], "placement.route_prior");
+    }
+    if (placement.contains("route_tail_skip")) {
+        c.route_tail_skip = flag(placement["route_tail_skip"], "placement.route_tail_skip");
+    }
     if (placement.contains("trace")) {
         c.trace = text(placement["trace"], "placement.trace");
+    }
+    if (c.hysteresis.lossless_only) {
+        if (c.route_prior) {
+            fail("placement.route_prior", "lossy routing is refused while placement.hysteresis.lossless_only is true");
+        }
+        if (c.route_tail_skip) {
+            fail(
+                "placement.route_tail_skip",
+                "lossy routing is refused while placement.hysteresis.lossless_only is true");
+        }
     }
     return c;
 }
@@ -227,11 +314,26 @@ json to_json(const Config& c) {
           {"reserve_max", c.tiered.reserve_max},
           {"swap_io_budget", c.tiered.swap_io_budget},
           {"swap_backlog_records", c.tiered.swap_backlog_records}}},
+        {"hysteresis",
+         {{"hysteresis", shortest(c.hysteresis.hysteresis)},
+          {"min_gain", shortest(c.hysteresis.min_gain)},
+          {"loaned_hysteresis", shortest(c.hysteresis.loaned_hysteresis)},
+          {"loaned_min_gain", shortest(c.hysteresis.loaned_min_gain)},
+          {"decay", shortest(c.hysteresis.decay)},
+          {"decay_tokens", c.hysteresis.decay_tokens},
+          {"recency_protect_tokens", c.hysteresis.recency_protect_tokens},
+          {"short_prompt_bypass_tokens", c.hysteresis.short_prompt_bypass_tokens},
+          {"strict_demotion", c.hysteresis.strict_demotion},
+          {"exclusive_gc", c.hysteresis.exclusive_gc},
+          {"lossless_only", c.hysteresis.lossless_only},
+          {"d2h_demote_unique_victim", c.hysteresis.d2h_demote_unique_victim}}},
         {"profile",
          {{"shipped", c.profile.shipped.string()},
           {"learned", c.profile.learned.string()},
           {"read_only", c.profile.read_only},
           {"shipped_only", c.profile.shipped_only}}},
+        {"route_prior", c.route_prior},
+        {"route_tail_skip", c.route_tail_skip},
         {"trace", c.trace.string()},
     };
 }
