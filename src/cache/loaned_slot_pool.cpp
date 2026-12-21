@@ -253,6 +253,17 @@ std::optional<LoanedSlot> LoanedSlotPool::lookup(int layer, int expert) const {
     return out;
 }
 
+std::optional<std::int32_t> LoanedSlotPool::lowest_free_slot(int rank, int layer) const {
+    check_rank_layer(rank, layer);
+    const RankLayer& rl = pools_[static_cast<std::size_t>(rank)][static_cast<std::size_t>(layer)];
+    for (std::size_t i = 0; i < rl.expert_ids.size(); ++i) {
+        if (rl.expert_ids[i] < 0) {
+            return static_cast<std::int32_t>(i);
+        }
+    }
+    return std::nullopt;
+}
+
 std::int32_t LoanedSlotPool::slot_count(int rank, int layer) const {
     check_rank_layer(rank, layer);
     return pools_[static_cast<std::size_t>(rank)][static_cast<std::size_t>(layer)].num_slots;

@@ -9,8 +9,11 @@ add_library(amiom_cache STATIC
     promotion_pipeline.hpp
     residency.cpp
     residency.hpp
+    vram_loan.cpp
+    vram_loan.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/cache/expert_cache.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/cache/loaned_slot_pool.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/cache/vram_loan.hpp
 )
 
 target_include_directories(amiom_cache

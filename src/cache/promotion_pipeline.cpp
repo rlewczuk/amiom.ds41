@@ -438,7 +438,13 @@ void PromotionPipeline::execute_job(
             status = placement::Result::Status::cancelled;
         } else if (job.host_src != nullptr) {
             try {
-                if (!gated([&] { writer_.wait_free(rank, job.layer, job.target_slot); })) {
+                if (!gated([&] {
+                        if (job.loaned) {
+                            writer_.wait_free_loaned(rank, job.layer, job.target_slot);
+                        } else {
+                            writer_.wait_free(rank, job.layer, job.target_slot);
+                        }
+                    })) {
                     status = placement::Result::Status::cancelled;
                 }
                 std::size_t src_off = 0;
@@ -452,7 +458,13 @@ void PromotionPipeline::execute_job(
                         const std::size_t n = std::min(chunk_bytes_, mat_bytes - off);
                         const bool ran = gated([&] {
                             begin_upload();
-                            writer_.write_h2d(rank, job.layer, m, job.target_slot, off, {job.host_src + src_off, n});
+                            if (job.loaned) {
+                                writer_.write_h2d_loaned(
+                                    rank, job.layer, m, job.target_slot, off, {job.host_src + src_off, n});
+                            } else {
+                                writer_.write_h2d(
+                                    rank, job.layer, m, job.target_slot, off, {job.host_src + src_off, n});
+                            }
                             upload_end = Clock::now();
                         });
                         if (!ran) {
@@ -471,7 +483,10 @@ void PromotionPipeline::execute_job(
             }
         } else {
             // Cold-start / Offline Expert fallback via Reader -> 4 x chunk THP staging ring -> H2D.
-            if (reader_ == nullptr || !job.has_ssd_ranges) {
+            if (job.loaned) {
+                status = placement::Result::Status::failed;
+                cause = "loaned Promotion requires a resident HostCache copy";
+            } else if (reader_ == nullptr || !job.has_ssd_ranges) {
                 status = placement::Result::Status::failed;
                 cause = "no HostCache copy and no Reader source available";
             } else {

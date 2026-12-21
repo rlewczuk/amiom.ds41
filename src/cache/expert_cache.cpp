@@ -21,8 +21,9 @@ namespace amiom::cache {
 
 namespace detail {
 
-DeviceSlotWriter::DeviceSlotWriter(std::vector<Device*> devices, model::ExpertSlotTable& table) :
-    devices_(std::move(devices)), table_(table) {
+DeviceSlotWriter::DeviceSlotWriter(
+    std::vector<Device*> devices, model::ExpertSlotTable& table, LoanedSlotPool* loaned_pool) :
+    devices_(std::move(devices)), table_(table), loaned_pool_(loaned_pool) {
     if (devices_.size() != static_cast<std::size_t>(table_.world_size)) {
         throw std::invalid_argument(
             "DeviceSlotWriter: devices.size() (" + std::to_string(devices_.size()) +
@@ -161,6 +162,53 @@ void DeviceSlotWriter::record_free(int rank, int layer, std::int32_t slot) {
     rs.free_events.insert_or_assign({layer, slot}, std::move(ev));
 }
 
+void DeviceSlotWriter::wait_free_loaned(int rank, int layer, std::int32_t slot) {
+    check_rank(rank);
+    std::shared_ptr<Event> slot_ev;
+    {
+        RankState& rs = *ranks_[static_cast<std::size_t>(rank)];
+        const std::lock_guard lock(rs.mu);
+        if (auto it = rs.loaned_free_events.find({layer, slot}); it != rs.loaned_free_events.end()) {
+            slot_ev = it->second;
+        }
+    }
+    if (slot_ev) {
+        slot_ev->wait(devices_[static_cast<std::size_t>(rank)]->transfer_stream());
+    }
+}
+
+void DeviceSlotWriter::write_h2d_loaned(
+    int rank, int layer, int matrix, std::int32_t slot, std::size_t byte_offset, std::span<const std::byte> src) {
+    check_rank(rank);
+    if (loaned_pool_ == nullptr) {
+        throw std::logic_error("DeviceSlotWriter: loaned slot write without a LoanedSlotPool");
+    }
+    std::optional<LoanedPoolTensors> tensors = loaned_pool_->pool_tensors(rank, layer);
+    if (!tensors.has_value()) {
+        throw std::invalid_argument(
+            "DeviceSlotWriter: no attached loaned pool at rank " + std::to_string(rank) + " layer " +
+            std::to_string(layer));
+    }
+    const std::int32_t count = loaned_pool_->slot_count(rank, layer);
+    if (count <= 0 || slot < 0 || slot >= count) {
+        throw std::invalid_argument("DeviceSlotWriter: loaned slot out of range");
+    }
+    Tensor* dst = matrix == 0 ? &tensors->w1 : (matrix == 1 ? &tensors->w3 : &tensors->w2);
+    const std::size_t slice = dst->byte_size() / static_cast<std::size_t>(count);
+    const std::size_t dst_offset = static_cast<std::size_t>(slot) * slice + byte_offset;
+    copy_to_device(devices_[static_cast<std::size_t>(rank)]->transfer_stream(), src, *dst, dst_offset);
+}
+
+void DeviceSlotWriter::record_free_loaned(int rank, int layer, std::int32_t slot) {
+    check_rank(rank);
+    Device& dev = *devices_[static_cast<std::size_t>(rank)];
+    auto ev = std::make_shared<Event>(dev, /*enable_timing=*/false);
+    ev->record(dev.compute_stream());
+    RankState& rs = *ranks_[static_cast<std::size_t>(rank)];
+    const std::lock_guard lock(rs.mu);
+    rs.loaned_free_events.insert_or_assign({layer, slot}, std::move(ev));
+}
+
 void DeviceSlotWriter::mark_compute_step_complete(int rank) {
     check_rank(rank);
     Device& dev = *devices_[static_cast<std::size_t>(rank)];
@@ -238,6 +286,7 @@ struct ExpertCache::State {
         float phase1_total_ms = 0.0f;
         std::optional<hostcache::HostSlot> pinned_source{};
         std::optional<hostcache::HostSlot> demotion_slot{};
+        bool loaned = false;
     };
 
     State(
@@ -348,13 +397,23 @@ struct ExpertCache::State {
         job->target_slot = p.target_slot;
         job->victim_slot = p.victim_slot;
         job->is_load = p.is_load;
+        job->loaned = p.loaned;
         job->d2h_only = (p.phase == PendingPhase::in_place_d2h);
         job->applied = detail::Clock::now();
         job->slice_bytes = table.layer_formats[static_cast<std::size_t>(p.layer)].matrix_slice_bytes;
+        if (p.loaned) {
+            const std::int32_t count = loaned.slot_count(p.rank, p.layer);
+            if (const auto tensors = loaned.pool_tensors(p.rank, p.layer); tensors.has_value() && count > 0) {
+                job->slice_bytes = {
+                    tensors->w1.byte_size() / static_cast<std::size_t>(count),
+                    tensors->w3.byte_size() / static_cast<std::size_t>(count),
+                    tensors->w2.byte_size() / static_cast<std::size_t>(count)};
+            }
+        }
         if (!job->d2h_only) {
             if (p.pinned_source.has_value()) {
                 job->host_src = p.pinned_source->data;
-            } else if (!expert_records.empty()) {
+            } else if (!p.loaned && !expert_records.empty()) {
                 job->has_ssd_ranges = true;
                 job->ssd_ranges = expert_records[expert_index(p.layer, p.expert)];
             }
@@ -520,6 +579,129 @@ struct ExpertCache::State {
         pipeline->push(make_job(entry));
     }
 
+    // A layer has at most one pending loaned target per rank: slot occupancy is not visible until commit,
+    // so any pending loaned Promotion for the (rank, layer) makes the layer busy.
+    [[nodiscard]] bool has_pending_loaned_on_layer(int rank, int layer) const {
+        for (const auto& [id, p] : pending) {
+            if (p.loaned && p.rank == rank && p.layer == layer) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // A committed loaned mapping retains its HostCache source pinned so HostCache::lease_for_demotion() and
+    // gc_duplicates() cannot reclaim the sole Host copy for the lifetime of the loaned mapping.
+    void keep_loaned_host_pin(int layer, int expert, const hostcache::HostSlot& slot) {
+        loaned_host_pins.insert_or_assign(expert_index(layer, expert), slot);
+    }
+
+    void release_loaned_host_pin(int layer, int expert) {
+        const auto it = loaned_host_pins.find(expert_index(layer, expert));
+        if (it == loaned_host_pins.end()) {
+            return;
+        }
+        const hostcache::HostSlot slot = it->second;
+        loaned_host_pins.erase(it);
+        if (host_cache != nullptr) {
+            host_cache->unpin(slot);
+        }
+    }
+
+    void release_all_loaned_host_pins() noexcept {
+        if (host_cache != nullptr) {
+            const auto experts = static_cast<std::size_t>(residency.num_experts());
+            for (const auto& [key, slot] : loaned_host_pins) {
+                try {
+                    // The loaned VRAM mapping is gone after release/detach, so the retained Host copy is no
+                    // longer a duplicate of a VRAM copy and must not be reclaimable by D2H demotion.
+                    const int layer = static_cast<int>(key / experts);
+                    const int expert = static_cast<int>(key % experts);
+                    host_cache->set_hot(layer, expert, false);
+                    host_cache->unpin(slot);
+                } catch (...) {
+                }
+            }
+        }
+        loaned_host_pins.clear();
+    }
+
+    void promote_loaned(const placement::Promotion& p) {
+        const int rank = p.card;
+        if (frozen || p.replaces == p.expert || residency.hot(p.layer, p.expert) ||
+            residency.promoting(p.layer, p.expert) || loaned.lookup(p.layer, p.expert).has_value() ||
+            has_pending_loaned_on_layer(rank, p.layer)) {
+            reject(p.id);
+            return;
+        }
+
+        std::optional<LoanedSlot> victim;
+        if (p.replaces >= 0) {
+            if (residency.hot(p.layer, p.replaces) || residency.promoting(p.layer, p.replaces)) {
+                reject(p.id);
+                return;
+            }
+            victim = loaned.lookup(p.layer, p.replaces);
+            if (!victim.has_value() || victim->rank != rank) {
+                reject(p.id);
+                return;
+            }
+        } else if (!loaned.lowest_free_slot(rank, p.layer).has_value()) {
+            reject(p.id);
+            return;
+        }
+
+        auto pinned_source = try_pin_host_source(p.layer, p.expert);
+        if (!pinned_source.has_value()) {
+            fail_immediate(
+                p.id,
+                "promotion_failed",
+                "layer " + std::to_string(p.layer) + " expert " + std::to_string(p.expert) +
+                    ": loaned Promotions require a resident HostCache copy");
+            return;
+        }
+
+        if (victim.has_value()) {
+            if (loaned.evict(p.layer, p.replaces)) {
+                writer->record_free_loaned(victim->rank, p.layer, victim->slot);
+                ++stats.evictions;
+                release_loaned_host_pin(p.layer, p.replaces);
+                if (host_cache != nullptr) {
+                    host_cache->set_hot(p.layer, p.replaces, false);
+                }
+            }
+        }
+
+        const auto target_slot = loaned.lowest_free_slot(rank, p.layer);
+        if (!target_slot.has_value()) {
+            if (host_cache != nullptr) {
+                host_cache->unpin(*pinned_source);
+            }
+            reject(p.id);
+            return;
+        }
+
+        Pending entry{
+            p.id,
+            rank,
+            p.layer,
+            p.expert,
+            p.replaces,
+            *target_slot,
+            /*victim_slot=*/-1,
+            /*is_load=*/false,
+            PendingPhase::single_pass,
+            /*cancel_requested=*/false,
+            0.0f,
+            0.0f,
+            pinned_source,
+            /*demotion_slot=*/std::nullopt,
+            /*loaned=*/true,
+        };
+        pending.emplace(p.id, entry);
+        pipeline->push(make_job(entry));
+    }
+
     void cancel_pending(std::uint32_t id) {
         auto it = pending.find(id);
         if (it == pending.end()) {
@@ -536,6 +718,11 @@ struct ExpertCache::State {
         }
         if (p.demotion_slot.has_value() && host_cache != nullptr) {
             host_cache->commit_demotion(*p.demotion_slot, false);
+        }
+        if (p.loaned) {
+            results.push_back(placement::Result{id, placement::Result::Status::cancelled, 0, 0.0f, 0.0f, 0.0f});
+            ++stats.cancelled;
+            return;
         }
         if (p.phase == PendingPhase::in_place_d2h) {
             residency.release_victim_slot(p.rank, p.layer, p.victim_slot);
@@ -558,6 +745,19 @@ struct ExpertCache::State {
         }
 
         for (const placement::Eviction& e : pending_evictions) {
+            if (const auto loaned_slot = loaned.lookup(e.layer, e.expert); loaned_slot.has_value()) {
+                const int rank = loaned_slot->rank;
+                const std::int32_t slot = loaned_slot->slot;
+                if (loaned.evict(e.layer, e.expert)) {
+                    writer->record_free_loaned(rank, e.layer, slot);
+                    ++stats.evictions;
+                    release_loaned_host_pin(e.layer, e.expert);
+                    if (host_cache != nullptr) {
+                        host_cache->set_hot(e.layer, e.expert, false);
+                    }
+                }
+                continue;
+            }
             const model::ExpertSlot cur = residency.slot(e.layer, e.expert);
             if (cur.rank == e.card && !residency.is_victim_slot_reserved(cur.rank, e.layer, cur.slot)) {
                 (void)residency.evict(e.layer, e.expert);
@@ -588,6 +788,57 @@ struct ExpertCache::State {
                 if (f.event_recorded) {
                     writer->drop_ready(f.rank, f.id);
                 }
+                continue;
+            }
+
+            if (it->second.loaned) {
+                const Pending p = it->second;
+                pending.erase(it);
+
+                auto status = f.status;
+                if (status == placement::Result::Status::done && (frozen || p.cancel_requested)) {
+                    status = placement::Result::Status::cancelled;
+                }
+
+                if (status == placement::Result::Status::done) {
+                    (void)loaned.assign(p.rank, p.layer, p.target_slot, p.expert);
+                    if (f.event_recorded) {
+                        writer->wait_ready_on_compute(p.rank, p.id);
+                    }
+                    if (host_cache != nullptr) {
+                        if (p.pinned_source.has_value()) {
+                            keep_loaned_host_pin(p.layer, p.expert, *p.pinned_source);
+                        }
+                        host_cache->set_hot(p.layer, p.expert, true);
+                    }
+                    ++stats.done;
+                    stats.h2d_promotion_bytes += f.h2d_bytes;
+                    stats.ssd_promotion_bytes += f.ssd_bytes;
+                    stats.from_host += f.from_host ? 1u : 0u;
+                    stats.read_ms += f.read_ms;
+                    stats.upload_ms += f.upload_ms;
+                    stats.total_ms += f.total_ms;
+                } else {
+                    if (p.pinned_source.has_value() && host_cache != nullptr) {
+                        host_cache->unpin(*p.pinned_source);
+                    }
+                    if (f.event_recorded) {
+                        writer->drop_ready(p.rank, p.id);
+                    }
+                    if (status == placement::Result::Status::failed) {
+                        ++stats.failed;
+                        if (config.warn) {
+                            config.warn(
+                                "promotion_failed",
+                                "layer " + std::to_string(p.layer) + " expert " + std::to_string(p.expert) + ": " +
+                                    f.cause);
+                        }
+                    } else {
+                        ++stats.cancelled;
+                    }
+                }
+
+                results.push_back(placement::Result{p.id, status, f.h2d_bytes, f.queue_ms, f.read_ms, f.upload_ms});
                 continue;
             }
 
@@ -742,6 +993,7 @@ struct ExpertCache::State {
     SlotWriter* writer = nullptr;
 
     std::unordered_map<std::uint32_t, Pending> pending;
+    std::unordered_map<std::size_t, hostcache::HostSlot> loaned_host_pins;
     std::vector<detail::PipelineFinished> awaiting_ready;
     std::vector<placement::Eviction> pending_evictions;
     std::vector<placement::Result> results;
@@ -762,7 +1014,7 @@ ExpertCache::ExpertCache(
     const ExpertCacheConfig& config,
     std::span<const std::array<FileRange, 3>> expert_records) :
     state_(std::make_unique<State>(slot_table, host_cache, reader, pacing_gate, config, expert_records)) {
-    state_->owned_writer = std::make_unique<detail::DeviceSlotWriter>(devices, slot_table);
+    state_->owned_writer = std::make_unique<detail::DeviceSlotWriter>(devices, slot_table, &state_->loaned);
     state_->start(*state_->owned_writer, devices);
 }
 
@@ -812,6 +1064,7 @@ ExpertCache::~ExpertCache() {
     }
     s.pending.clear();
     s.awaiting_ready.clear();
+    s.release_all_loaned_host_pins();
     try {
         s.loaned.detach_all();
     } catch (...) {
@@ -968,7 +1221,11 @@ void ExpertCache::apply(const placement::Decisions& decisions) {
         }
     }
     for (const placement::Promotion& p : decisions.promote) {
-        s.promote(p);
+        if (p.loaned) {
+            s.promote_loaned(p);
+        } else {
+            s.promote(p);
+        }
     }
     if (!s.frozen) {
         s.pending_evictions.insert(s.pending_evictions.end(), decisions.evict.begin(), decisions.evict.end());
@@ -979,6 +1236,41 @@ std::vector<placement::Result> ExpertCache::commit() {
     State& s = *state_;
     s.absorb();
     return std::exchange(s.results, {});
+}
+
+std::size_t ExpertCache::drain_loaned_promotions() {
+    // Step-barrier call: the caller must have writes unpaused (resume_writes()), or an in-flight loaned worker
+    // blocked in WriteGate::enter() cannot observe cancellation and the drain would wait until resume.
+    State& s = *state_;
+    std::vector<std::uint32_t> ids;
+    for (const auto& [id, p] : s.pending) {
+        if (p.loaned) {
+            ids.push_back(id);
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+    for (const std::uint32_t id : ids) {
+        auto it = s.pending.find(id);
+        if (it != s.pending.end() && it->second.loaned) {
+            s.cancel_pending(id);
+        }
+    }
+    for (;;) {
+        s.absorb();
+        const bool any_pending =
+            std::any_of(s.pending.begin(), s.pending.end(), [](const auto& kv) { return kv.second.loaned; });
+        if (!any_pending) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return ids.size();
+}
+
+void ExpertCache::detach_loaned_pool() {
+    State& s = *state_;
+    s.release_all_loaned_host_pins();
+    s.loaned.detach_all();
 }
 
 void ExpertCache::mark_compute_step_complete(int rank) {

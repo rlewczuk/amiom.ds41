@@ -40,3 +40,31 @@ target_compile_definitions(test_warm_start_device
         AMIOM_SHIPPED_PROFILE="${PROJECT_SOURCE_DIR}/data/usage-profile/usage-profile.shipped"
 )
 amiom_add_test(NAME device_warm_start COMMAND test_warm_start_device --test-suite=device LABEL device GPUS 1)
+
+add_executable(test_vram_loan
+    test_vram_loan.cpp
+)
+
+target_include_directories(test_vram_loan
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+        ${PROJECT_SOURCE_DIR}/test/placement
+        ${PROJECT_SOURCE_DIR}/test/models
+        ${PROJECT_SOURCE_DIR}/test/models/support
+)
+
+target_link_libraries(test_vram_loan
+    PRIVATE
+        amiom_test_main
+        amiom_cache
+        libamiom
+)
+
+target_compile_definitions(test_vram_loan
+    PRIVATE
+        AMIOM_TEST_TIMEOUT_FACTOR=${AMIOM_TEST_TIMEOUT_FACTOR}
+)
+
+amiom_add_test(NAME host_vram_loan COMMAND test_vram_loan --test-suite=host LABEL host)
+amiom_add_test(NAME device_vram_loan COMMAND test_vram_loan --test-suite=device LABEL device GPUS 1)

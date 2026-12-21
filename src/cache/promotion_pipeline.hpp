@@ -63,6 +63,7 @@ struct PromotionJob {
     std::int32_t victim_slot = -1;
     bool is_load = false;
     bool d2h_only = false;  // Phase 1 of zero-spare in-place replacement: D2H demotion only, no H2D.
+    bool loaned = false;    // Target the LoanedSlotPool rather than permanent RankLayerPool slots.
     Clock::time_point applied{};
 
     std::array<std::size_t, 3> slice_bytes{0, 0, 0};

@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -95,6 +96,16 @@ public:
     // Called from the Step Thread.
     [[nodiscard]] virtual bool is_ready(int rank, std::uint32_t id) = 0;
     virtual void record_free(int rank, int layer, std::int32_t slot) = 0;
+    // Loaned-slot target operations (VRAM-LOAN). Host fakes that never route loaned Promotions need not override.
+    virtual void wait_free_loaned(int, int, std::int32_t) {
+        throw std::logic_error("SlotWriter: loaned slot operations are not supported");
+    }
+    virtual void write_h2d_loaned(int, int, int, std::int32_t, std::size_t, std::span<const std::byte>) {
+        throw std::logic_error("SlotWriter: loaned slot operations are not supported");
+    }
+    virtual void record_free_loaned(int, int, std::int32_t) {
+        throw std::logic_error("SlotWriter: loaned slot operations are not supported");
+    }
     virtual void mark_compute_step_complete(int rank) = 0;
     virtual void wait_ready_on_compute(int rank, std::uint32_t id) = 0;
     virtual void wait_ready_on_compute_all(int rank) = 0;
@@ -134,6 +145,12 @@ public:
 
     void apply(const placement::Decisions& decisions);
     std::vector<placement::Result> commit();
+    // Cancels/drains pending loaned-slot Promotions and absorbs them until none remain. Must be called at a step
+    // barrier with writes not paused (call resume_writes() first): a write gate closed by pause_writes() can block
+    // an in-flight loaned worker until resume. Returns the number of pending loaned Promotions drained.
+    std::size_t drain_loaned_promotions();
+    // Releases the retained HostCache pins of committed loaned mappings and detaches every layer of loaned_pool().
+    void detach_loaned_pool();
 
     void mark_compute_step_complete(int rank);
     void wait_ready_on_compute(int rank);

@@ -63,6 +63,7 @@ public:
     bool evict(int layer, int expert);
 
     [[nodiscard]] std::optional<LoanedSlot> lookup(int layer, int expert) const;
+    [[nodiscard]] std::optional<std::int32_t> lowest_free_slot(int rank, int layer) const;
     [[nodiscard]] std::int32_t slot_count(int rank, int layer) const;
     [[nodiscard]] std::optional<LoanedPoolTensors> pool_tensors(int rank, int layer) const;
 

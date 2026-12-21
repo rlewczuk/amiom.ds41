@@ -50,6 +50,7 @@ struct TransferOp {
     std::int32_t slot = 0;
     std::size_t byte_offset = 0;
     std::size_t size = 0;
+    bool loaned = false;
 };
 
 class FakeSlotWriter final : public SlotWriter {
@@ -154,6 +155,66 @@ public:
         record_free_calls_.emplace_back(rank, layer, slot);
     }
 
+    void wait_free_loaned(int rank, int layer, std::int32_t slot) override {
+        const std::lock_guard lock(mu_);
+        loaned_wait_free_calls_.emplace_back(rank, layer, slot);
+    }
+
+    void write_h2d_loaned(
+        int rank, int layer, int matrix, std::int32_t slot, std::size_t byte_offset, std::span<const std::byte> src)
+        override {
+        std::function<void(const TransferOp&)> before_hook;
+        std::function<void(const TransferOp&)> hook;
+        TransferOp op{false, rank, layer, matrix, slot, byte_offset, src.size(), true};
+        {
+            const std::lock_guard lock(mu_);
+            before_hook = before_h2d_;
+        }
+        if (before_hook) {
+            before_hook(op);
+        }
+        {
+            const std::lock_guard lock(mu_);
+            if (fail_h2d_) {
+                throw std::runtime_error("injected H2D failure");
+            }
+            auto& buf = loaned_storage_[{rank, layer, matrix, slot}];
+            if (buf.size() < byte_offset + src.size()) {
+                buf.resize(byte_offset + src.size());
+            }
+            std::memcpy(buf.data() + byte_offset, src.data(), src.size());
+            ops_.push_back(op);
+            hook = on_h2d_;
+        }
+        if (hook) {
+            hook(op);
+        }
+    }
+
+    void record_free_loaned(int rank, int layer, std::int32_t slot) override {
+        const std::lock_guard lock(mu_);
+        record_free_loaned_calls_.emplace_back(rank, layer, slot);
+    }
+
+    [[nodiscard]] std::vector<std::byte> loaned_slot_bytes(int rank, int layer, int matrix, std::int32_t slot) const {
+        const std::lock_guard lock(mu_);
+        auto it = loaned_storage_.find({rank, layer, matrix, slot});
+        if (it == loaned_storage_.end()) {
+            return {};
+        }
+        return it->second;
+    }
+
+    [[nodiscard]] std::vector<std::tuple<int, int, std::int32_t>> record_free_loaned_calls() const {
+        const std::lock_guard lock(mu_);
+        return record_free_loaned_calls_;
+    }
+
+    [[nodiscard]] std::vector<std::tuple<int, int, std::int32_t>> loaned_wait_free_calls() const {
+        const std::lock_guard lock(mu_);
+        return loaned_wait_free_calls_;
+    }
+
     void mark_compute_step_complete(int rank) override {
         const std::lock_guard lock(mu_);
         compute_step_marks_.push_back(rank);
@@ -246,9 +307,12 @@ public:
 private:
     mutable std::mutex mu_;
     std::map<SlotKey, std::vector<std::byte>> storage_;
+    std::map<SlotKey, std::vector<std::byte>> loaned_storage_;
     std::vector<TransferOp> ops_;
     std::vector<std::tuple<int, int, std::int32_t>> wait_free_calls_;
     std::vector<std::tuple<int, int, std::int32_t>> record_free_calls_;
+    std::vector<std::tuple<int, int, std::int32_t>> loaned_wait_free_calls_;
+    std::vector<std::tuple<int, int, std::int32_t>> record_free_loaned_calls_;
     std::vector<int> compute_step_marks_;
     std::vector<std::pair<int, std::uint32_t>> compute_waits_;
     std::vector<int> compute_wait_all_ranks_;
@@ -488,9 +552,18 @@ TEST_SUITE("host") {
         pool.attach(2, 0, nullptr, 0, 3, fmt, shapes);
         CHECK(pool.slot_count(2, 0) == 3);
         CHECK_FALSE(pool.pool_tensors(2, 0).has_value());  // host-only backing == nullptr
+        CHECK(pool.lowest_free_slot(2, 0) == std::optional<std::int32_t>{0});
 
         const std::uint64_t g1 = pool.assign(2, 0, 1, 5);
         CHECK(g1 > 0);
+        CHECK(pool.lowest_free_slot(2, 0) == std::optional<std::int32_t>{0});
+        (void)pool.assign(2, 0, 0, 3);
+        CHECK(pool.lowest_free_slot(2, 0) == std::optional<std::int32_t>{2});
+        (void)pool.assign(2, 0, 2, 4);
+        CHECK_FALSE(pool.lowest_free_slot(2, 0).has_value());
+        // Free slot 0 (expert 3) again so the rest of the case keeps its original occupancy.
+        CHECK(pool.evict(0, 3));
+        CHECK(pool.lowest_free_slot(2, 0) == std::optional<std::int32_t>{0});
         const auto found = pool.lookup(0, 5);
         REQUIRE(found.has_value());
         CHECK(found->rank == 2);
@@ -835,6 +908,243 @@ TEST_SUITE("host") {
         CHECK(std::equal(dst_w1.begin(), dst_w1.end(), file_bytes.begin()));
         CHECK(std::equal(dst_w3.begin(), dst_w3.end(), file_bytes.begin() + slices[0]));
         CHECK(std::equal(dst_w2.begin(), dst_w2.end(), file_bytes.begin() + slices[0] + slices[1]));
+    }
+
+    TEST_CASE("ExpertCache routes loaned Promotions through LoanedSlotPool and drains in-flight loaned jobs") {
+        const std::array<std::size_t, 3> slices{68, 68, 544};
+        const std::array<Shape, 3> shapes{Shape{4, 32}, Shape{4, 32}, Shape{32, 32}};
+        const std::size_t expert_bytes = slices[0] + slices[1] + slices[2];
+        HostCacheFixture hfix(1, 6, slices, /*slots=*/6, /*floor=*/1);
+        hfix.prefetch_resident(placement::kFirstPrefetchId + 1, 0, 1);
+        hfix.prefetch_resident(placement::kFirstPrefetchId + 2, 0, 2);
+        hfix.prefetch_resident(placement::kFirstPrefetchId + 3, 0, 3);
+
+        // One permanent slot holds permanent Hot Expert 0; the loaned pool has two metadata slots.
+        model::ExpertSlotTable table = make_host_slot_table(1, 1, 6, /*slots=*/2, slices);
+        table.map[0] = model::ExpertSlot{0, 0};
+        table.pools[0][0].expert_ids[0] = 0;
+        FakeSlotWriter writer;
+        writer.init_slot(0, 0, 0, slices);
+        writer.init_slot(0, 0, 1, slices);
+
+        PromotionPacingGate gate;
+        ExpertCacheConfig cfg{};
+        cfg.promotion_chunk_bytes = 4096;
+        cfg.enable_d2h_demotion = true;
+        cfg.copies_feed_promotions = true;
+        ExpertCache cache(table, writer, hfix.host_cache.get(), nullptr, gate, cfg);
+        cache.loaned_pool().attach(0, 0, nullptr, 0, 2, table.layer_formats[0], shapes);
+        REQUIRE(cache.loaned_pool().slot_count(0, 0) == 2);
+        CHECK(cache.loaned_pool().lowest_free_slot(0, 0) == std::optional<std::int32_t>{0});
+
+        // 1) Reject a permanent Hot target or a permanent Hot replacement victim.
+        {
+            placement::Decisions d{};
+            d.promote.push_back(placement::Promotion{1, 0, 0, -1, /*card=*/0, false, /*loaned=*/true});
+            d.promote.push_back(placement::Promotion{2, 0, 1, /*replaces=*/0, 0, false, true});
+            cache.apply(d);
+            const auto res = cache.commit();
+            REQUIRE(res.size() == 2);
+            CHECK(res[0].status == placement::Result::Status::cancelled);
+            CHECK(res[1].status == placement::Result::Status::cancelled);
+            CHECK(cache.stats().rejected == 2);
+            CHECK_FALSE(cache.loaned_pool().lookup(0, 1).has_value());
+            CHECK(cache.slot(0, 0).rank == 0);
+            CHECK(cache.slot(0, 1).rank == -1);
+        }
+
+        // 2) Promote Host-copy expert 1 into a free loaned slot: no D2H/SSD, Host copy retained.
+        {
+            placement::Decisions d{};
+            d.promote.push_back(placement::Promotion{5, 0, 1, -1, /*card=*/0, false, /*loaned=*/true});
+            cache.apply(d);
+            const auto res = wait_commit_results(cache, 1);
+            REQUIRE(res[0].id == 5);
+            CHECK(res[0].status == placement::Result::Status::done);
+        }
+        auto loaned1 = cache.loaned_pool().lookup(0, 1);
+        REQUIRE(loaned1.has_value());
+        CHECK(loaned1->rank == 0);
+        CHECK(loaned1->slot == 0);
+        CHECK(cache.slot(0, 1).rank == -1);  // permanent residency untouched
+        CHECK(cache.stats().h2d_promotion_bytes == expert_bytes);
+        CHECK(cache.stats().ssd_promotion_bytes == 0);
+        CHECK(cache.stats().d2h_demotion_bytes == 0);
+        CHECK(cache.stats().done == 1);
+        CHECK(cache.stats().from_host == 1);
+        const auto expected1 = hfix.expected_bytes(0, 1);
+        const auto got_w1 = writer.loaned_slot_bytes(0, 0, 0, 0);
+        const auto got_w3 = writer.loaned_slot_bytes(0, 0, 1, 0);
+        const auto got_w2 = writer.loaned_slot_bytes(0, 0, 2, 0);
+        CHECK(std::equal(got_w1.begin(), got_w1.end(), expected1.begin()));
+        CHECK(std::equal(got_w3.begin(), got_w3.end(), expected1.begin() + static_cast<std::ptrdiff_t>(slices[0])));
+        CHECK(
+            std::equal(
+                got_w2.begin(), got_w2.end(), expected1.begin() + static_cast<std::ptrdiff_t>(slices[0] + slices[1])));
+        // Loaned commit keeps the Host copy resident, pinned (non-reclaimable), and marked duplicate.
+        const auto hc1 = hfix.host_cache->find(0, 1);
+        REQUIRE(hc1.has_value());
+        CHECK(hfix.host_cache->state(*hc1) == hostcache::HostCache::State::resident);
+        CHECK((hfix.host_cache->flags(*hc1) & hostcache::HostCache::Flag::duplicate) != 0);
+        CHECK((hfix.host_cache->flags(*hc1) & hostcache::HostCache::Flag::pinned) != 0);
+        CHECK(cache.loaned_pool().lowest_free_slot(0, 0) == std::optional<std::int32_t>{1});
+
+        // 3) Replacing a loaned resident evicts the old mapping at apply so misses fall back to Host Cache.
+        {
+            placement::Decisions d{};
+            d.promote.push_back(placement::Promotion{6, 0, 2, /*replaces=*/1, /*card=*/0, false, /*loaned=*/true});
+            cache.apply(d);
+            CHECK_FALSE(cache.loaned_pool().lookup(0, 1).has_value());
+            const auto free_calls = writer.record_free_loaned_calls();
+            REQUIRE_FALSE(free_calls.empty());
+            CHECK(std::get<0>(free_calls.back()) == 0);
+            CHECK(std::get<1>(free_calls.back()) == 0);
+            CHECK(std::get<2>(free_calls.back()) == 0);
+            const auto res = wait_commit_results(cache, 1);
+            REQUIRE(res[0].id == 6);
+            CHECK(res[0].status == placement::Result::Status::done);
+        }
+        CHECK_FALSE(cache.loaned_pool().lookup(0, 1).has_value());
+        const auto loaned2 = cache.loaned_pool().lookup(0, 2);
+        REQUIRE(loaned2.has_value());
+        CHECK(loaned2->slot == 0);
+        CHECK_FALSE(writer.loaned_wait_free_calls().empty());
+        CHECK(cache.stats().done == 2);
+        CHECK(cache.stats().h2d_promotion_bytes == 2 * expert_bytes);
+        CHECK(cache.stats().d2h_demotion_bytes == 0);
+        CHECK(cache.stats().ssd_promotion_bytes == 0);
+        const auto hc_victim = hfix.host_cache->find(0, 1);
+        REQUIRE(hc_victim.has_value());
+        CHECK(hfix.host_cache->state(*hc_victim) == hostcache::HostCache::State::resident);
+        CHECK((hfix.host_cache->flags(*hc_victim) & hostcache::HostCache::Flag::duplicate) == 0);
+        CHECK((hfix.host_cache->flags(*hc_victim) & hostcache::HostCache::Flag::pinned) == 0);
+        CHECK(cache.slot(0, 0).rank == 0);
+
+        // 4) A loaned Promotion without a HostCache copy fails immediately (no Reader fallback, slot stays free).
+        {
+            placement::Decisions d{};
+            d.promote.push_back(placement::Promotion{7, 0, 4, -1, /*card=*/0, false, /*loaned=*/true});
+            cache.apply(d);
+            const auto res = wait_commit_results(cache, 1);
+            REQUIRE(res[0].id == 7);
+            CHECK(res[0].status == placement::Result::Status::failed);
+            CHECK(cache.stats().failed == 1);
+            CHECK_FALSE(cache.loaned_pool().lookup(0, 4).has_value());
+            CHECK(cache.stats().ssd_promotion_bytes == 0);
+        }
+
+        // 5) Eviction routes loaned entries without touching permanent Residency.
+        {
+            placement::Decisions d{};
+            d.evict.push_back(placement::Eviction{0, 2, 0});
+            cache.apply(d);
+            CHECK(cache.commit().empty());
+            CHECK_FALSE(cache.loaned_pool().lookup(0, 2).has_value());
+            CHECK(cache.stats().evictions == 2);  // loaned replacement + explicit Eviction
+            CHECK(cache.slot(0, 0).rank == 0);    // permanent Expert 0 untouched
+            const auto hc2 = hfix.host_cache->find(0, 2);
+            REQUIRE(hc2.has_value());
+            CHECK(hfix.host_cache->state(*hc2) == hostcache::HostCache::State::resident);
+            CHECK((hfix.host_cache->flags(*hc2) & hostcache::HostCache::Flag::pinned) == 0);
+        }
+
+        // 6) drain_loaned_promotions cancels queued/in-flight loaned jobs and absorbs them.
+        {
+            placement::Decisions d{};
+            d.promote.push_back(placement::Promotion{8, 0, 3, -1, /*card=*/0, false, /*loaned=*/true});
+            cache.apply(d);
+            const std::size_t drained = cache.drain_loaned_promotions();
+            CHECK(drained == 1);
+            CHECK_FALSE(cache.loaned_pool().lookup(0, 3).has_value());
+            const auto results = cache.commit();
+            REQUIRE(results.size() == 1);
+            CHECK(results[0].id == 8);
+            CHECK(results[0].status == placement::Result::Status::cancelled);
+            CHECK(cache.drain_loaned_promotions() == 0);
+        }
+    }
+
+    TEST_CASE("ExpertCache loaned Host copy stays resident when a permanent D2H demotion hits the Host reserve floor") {
+        const std::array<std::size_t, 3> slices{68, 68, 544};
+        const std::size_t total = slices[0] + slices[1] + slices[2];
+        const std::array<Shape, 3> shapes{Shape{4, 32}, Shape{4, 32}, Shape{32, 32}};
+        HostCacheFixture hfix(1, 6, slices, /*slots=*/4, /*floor=*/1);
+        hfix.prefetch_resident(placement::kFirstPrefetchId + 1, 0, 1);
+        hfix.prefetch_resident(placement::kFirstPrefetchId + 2, 0, 2);
+        hfix.prefetch_resident(placement::kFirstPrefetchId + 3, 0, 3);
+        // Make expert 3 a reclaimable duplicate and expert 1 the coldest record, so a buggy lease_for_demotion
+        // that ignored the loaned pin would pick expert 1's Host copy first.
+        hfix.host_cache->set_hot(0, 3, true);
+        const auto hc_before = hfix.host_cache->find(0, 1);
+        REQUIRE(hc_before.has_value());
+        hfix.host_cache->set_heat(std::vector<float>{50.0f, 0.0f, 50.0f, 10.0f, 50.0f, 50.0f});
+
+        // Permanent slot 0 holds unique expert 0 (absent from HostCache); slot 1 is free. Loaned pool has one slot.
+        model::ExpertSlotTable table = make_host_slot_table(1, 1, 6, /*slots=*/2, slices);
+        table.map[0] = model::ExpertSlot{0, 0};
+        table.pools[0][0].expert_ids[0] = 0;
+        FakeSlotWriter writer;
+        writer.init_slot(0, 0, 0, slices);
+        writer.init_slot(0, 0, 1, slices);
+
+        PromotionPacingGate gate;
+        ExpertCacheConfig cfg{};
+        cfg.promotion_chunk_bytes = 4096;
+        cfg.enable_d2h_demotion = true;
+        cfg.copies_feed_promotions = true;
+        ExpertCache cache(table, writer, hfix.host_cache.get(), nullptr, gate, cfg);
+        cache.loaned_pool().attach(0, 0, nullptr, 0, 1, table.layer_formats[0], shapes);
+
+        // Commit expert 1 as a loaned resident: its Host copy stays pinned (non-reclaimable).
+        {
+            placement::Decisions d{};
+            d.promote.push_back(placement::Promotion{1, 0, 1, -1, /*card=*/0, false, /*loaned=*/true});
+            cache.apply(d);
+            const auto res = wait_commit_results(cache, 1);
+            REQUIRE(res[0].status == placement::Result::Status::done);
+        }
+        REQUIRE(cache.loaned_pool().lookup(0, 1).has_value());
+        {
+            const auto hc1 = hfix.host_cache->find(0, 1);
+            REQUIRE(hc1.has_value());
+            CHECK((hfix.host_cache->flags(*hc1) & hostcache::HostCache::Flag::pinned) != 0);
+            CHECK((hfix.host_cache->flags(*hc1) & hostcache::HostCache::Flag::duplicate) != 0);
+        }
+        // Host class has 4 slots, 3 resident (one pinned loaned copy) and 1 free: free_unpinned == floor (1).
+        REQUIRE(hfix.host_cache->find(0, 2).has_value());
+        REQUIRE(hfix.host_cache->find(0, 3).has_value());
+        REQUIRE_FALSE(hfix.host_cache->find(0, 0).has_value());
+
+        // Permanent promotion of Host-resident expert 2 replacing unique victim 0 needs a D2H demotion slot.
+        {
+            placement::Decisions d{};
+            d.promote.push_back(placement::Promotion{2, 0, 2, /*replaces=*/0, /*card=*/0, false, /*loaned=*/false});
+            cache.apply(d);
+            const auto res = wait_commit_results(cache, 1);
+            REQUIRE(res[0].status == placement::Result::Status::done);
+        }
+        CHECK(cache.stats().d2h_demotion_bytes == total);
+        CHECK(cache.slot(0, 2).rank == 0);
+        CHECK(cache.slot(0, 0).rank == -1);
+        // The loaned expert's Host copy stayed resident and pinned; the unpinned duplicate expert 3 was reclaimed.
+        const auto hc1_after = hfix.host_cache->find(0, 1);
+        REQUIRE(hc1_after.has_value());
+        CHECK(hfix.host_cache->state(*hc1_after) == hostcache::HostCache::State::resident);
+        CHECK((hfix.host_cache->flags(*hc1_after) & hostcache::HostCache::Flag::pinned) != 0);
+        CHECK(std::equal(hc_before->data, hc_before->data + total, hc1_after->data));
+        CHECK_FALSE(hfix.host_cache->find(0, 3).has_value());
+        const auto demoted0 = hfix.host_cache->find(0, 0);
+        REQUIRE(demoted0.has_value());
+        CHECK(hfix.host_cache->state(*demoted0) == hostcache::HostCache::State::resident);
+
+        // Detaching the loaned pool releases the retained Host pin and clears the duplicate/hot flag, so the
+        // Host copy is no longer reclaimable as a backup duplicate after the VRAM mapping is gone.
+        cache.detach_loaned_pool();
+        CHECK_FALSE(cache.loaned_pool().lookup(0, 1).has_value());
+        const auto hc1_detached = hfix.host_cache->find(0, 1);
+        REQUIRE(hc1_detached.has_value());
+        CHECK((hfix.host_cache->flags(*hc1_detached) & hostcache::HostCache::Flag::pinned) == 0);
+        CHECK((hfix.host_cache->flags(*hc1_detached) & hostcache::HostCache::Flag::duplicate) == 0);
     }
 
     TEST_CASE("ExpertCache EP4 residency, Commit visibility, Event::query deferral, generation IDs, cancel, freeze") {
