@@ -64,6 +64,16 @@ _Avoid_: `TILE_LAYOUT`, `ROW_MAJOR_LAYOUT`, `MemoryConfig`
 `amiom::DataType`, covering 12 RDNA4 native scalar types (`F32`, `F16`, `BF16`, `F8_E4M3`, `F8_E5M2`, `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `BOOL`) and 22 GGML/GGUF block-quantized formats (`Q4_0`..`Q8_K`, `IQ1_S`..`IQ4_XS`, `MXFP4`). Block-quantized tensors are stored as raw GGML blocks on device for fused dequantization kernels.
 _Avoid_: Coded Form, Native Form, BFP8_b
 
+### Prompt Cache (device path)
+
+**KvIo**:
+`amiom::model::KvIo`, the device adapter of the `KvTransfer` seam: captures one Session's Cache Blocks and compact Restore Points 1x from rank 0 and restores them onto every rank behind Event fences (`docs/engine.md` § Prompt Cache, Device path).
+_Avoid_: KV dump, per-rank capture
+
+**DevicePromptCache**:
+`amiom::engine::DevicePromptCache`, the multi-Session device engine's Prompt Cache controller over a `Store`, a `KvTransfer`, the SSD Tier and the `PrefillCoalescer`: lookup and restore with Engram re-seed, CED `full_from` planning, capture and commit, coalesced prefix publish/attach, DSpark tap persistence.
+_Avoid_: PromptCache (the host engine's `kv_format` 1 driver)
+
 ### Operations & Build
 
 **Custom Op (`amiom_add_op`)**:

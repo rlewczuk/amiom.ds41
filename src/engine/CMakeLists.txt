@@ -116,8 +116,10 @@ _amiom_assert_hip_free(amiom_engine)
 # Device-aware continuous-batching runner linking amiom_engine + amiom_deepseek_model.
 # Kept separate from amiom_engine so amiom_engine remains strictly HIP-free.
 add_library(amiom_engine_device STATIC
+    device_prompt_cache.cpp
     multi_session_runner.cpp
     multi_session_runner.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engine/device_prompt_cache.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/multi_session_runner.hpp
 )
 

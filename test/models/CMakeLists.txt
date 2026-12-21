@@ -107,12 +107,15 @@ amiom_add_test(NAME device_ced_prefill COMMAND test_ced_prefill --test-suite=dev
 
 add_executable(test_graph_runner
     test_graph_runner.cpp
+    support/ds41_args.hpp
+    support/synthetic_40l_fixture.hpp
 )
 
 target_include_directories(test_graph_runner
     PRIVATE
         ${PROJECT_SOURCE_DIR}/src
         ${PROJECT_SOURCE_DIR}/test/support
+        ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
 target_link_libraries(test_graph_runner
@@ -165,6 +168,59 @@ amiom_add_test(
     LABEL device
     GPUS 1
     NEEDS AMIOM_DATA_DIR
+)
+
+add_executable(test_restore_e2e
+    test_restore_e2e.cpp
+    support/ds41_args.hpp
+    support/synthetic_40l_fixture.hpp
+)
+
+target_include_directories(test_restore_e2e
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+        ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_link_libraries(test_restore_e2e
+    PRIVATE
+        amiom_test_main
+        amiom_engine_device
+        amiom_prompt_cache
+)
+
+amiom_add_test(NAME host_restore_e2e COMMAND test_restore_e2e --test-suite=host LABEL host)
+amiom_add_test(NAME device_restore_e2e COMMAND test_restore_e2e --test-suite=device LABEL device GPUS 1)
+
+add_executable(test_multi_session_4gpu
+    test_multi_session_4gpu.cpp
+    support/ds41_args.hpp
+    support/synthetic_40l_fixture.hpp
+)
+
+target_include_directories(test_multi_session_4gpu
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+        ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_link_libraries(test_multi_session_4gpu
+    PRIVATE
+        amiom_test_main
+        amiom_engine_device
+        amiom_prompt_cache
+)
+
+# Manual 4-GPU check on gpu4 (real DS4.1 KvCache envelopes, synthetic TP4 Backbone):
+#   scripts/device-run --all-gpus --ram --timeout 900 -- build/test/models/test_multi_session_4gpu --test-suite=model
+amiom_add_test(
+    NAME model_multi_session_4gpu
+    COMMAND test_multi_session_4gpu --test-suite=model
+    LABEL model
+    GPUS 4
+    LOCKS ram
 )
 
 add_executable(test_golden_1214

@@ -54,6 +54,7 @@ add_library(amiom_deepseek_model STATIC
     graph_runner.hpp
     kv_cache.cpp
     kv_cache.hpp
+    kv_io.cpp
     layer_exec.cpp
     layer_exec.hpp
     weights.cpp
@@ -63,6 +64,7 @@ add_library(amiom_deepseek_model STATIC
     ${PROJECT_SOURCE_DIR}/include/amiom/model/cold_expert_hook.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/graph_runner.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/kv_cache.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/model/kv_io.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/step_state.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/weights.hpp
 )
@@ -80,6 +82,7 @@ target_link_libraries(amiom_deepseek_model
         amiom_engram_stream
         amiom_loader
         amiom_deepseek_host
+        amiom_prompt_cache
     PRIVATE
         Threads::Threads
 )
