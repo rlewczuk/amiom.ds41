@@ -52,6 +52,24 @@ bool try_mul(std::size_t a, std::size_t b, std::size_t& out) {
 
 bool fits_u32(std::size_t v) { return v <= std::numeric_limits<std::uint32_t>::max(); }
 
+bool valid_engram_lookback(const EngramLookback& engram, std::int64_t position) {
+    if (position < 0 || engram.next_pos != position) {
+        return false;
+    }
+    const std::int64_t expected_tail_len = position < static_cast<std::int64_t>(kMaxEngramTailLen)
+                                               ? position
+                                               : static_cast<std::int64_t>(kMaxEngramTailLen);
+    if (static_cast<std::int64_t>(engram.tail_len) != expected_tail_len) {
+        return false;
+    }
+    for (std::int64_t i = 0; i < expected_tail_len; ++i) {
+        if (engram.tail[static_cast<std::size_t>(i)] < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct PointGeometry {
     std::uint32_t flags = kFlagNone;
     std::uint32_t tail_tokens = 0;
@@ -409,14 +427,9 @@ void encode_restore_point(
             "encode_restore_point: expected carry size " + std::to_string(geom.carry_bytes) + ", got " +
             std::to_string(view.carry.size()));
     }
-    if (view.engram.next_pos != view.position) {
+    if (!valid_engram_lookback(view.engram, view.position)) {
         throw std::invalid_argument(
-            "encode_restore_point: engram.next_pos " + std::to_string(view.engram.next_pos) +
-            " does not match position " + std::to_string(view.position));
-    }
-    if (view.engram.tail_len > kMaxEngramTailLen) {
-        throw std::invalid_argument(
-            "encode_restore_point: engram.tail_len " + std::to_string(view.engram.tail_len) + " exceeds 3");
+            "encode_restore_point: invalid engram look-back for position " + std::to_string(view.position));
     }
     if (view.dspark_taps.size() != geom.dspark_tap_bytes) {
         throw std::invalid_argument(
@@ -542,7 +555,7 @@ std::optional<CompactRestorePointView> decode_restore_point(
     view.engram.tail[1] = get_le<std::int32_t>(in, at + 12);
     view.engram.tail[2] = get_le<std::int32_t>(in, at + 16);
     view.engram.tail_len = get_le<std::uint8_t>(in, at + 20);
-    if (view.engram.tail_len > kMaxEngramTailLen || view.engram.next_pos != position) {
+    if (!valid_engram_lookback(view.engram, position)) {
         return std::nullopt;
     }
     at += kEngramLookbackWireBytes;

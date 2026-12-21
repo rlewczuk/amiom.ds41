@@ -75,6 +75,14 @@ void decode_broadcast_block(
 bool verify_rank_replication(
     const BlockLayoutPlan& plan, std::span<const std::span<const std::span<std::byte>>> all_rank_slices);
 
+// Engram look-back state carried by a Restore Point (matches
+// amiom::engram::SessionHasherState, kHistory = 3). For a Restore Point at
+// position R the look-back must satisfy: next_pos == R,
+// tail_len == min(3, R), and every active ID tail[0..tail_len) is nonnegative.
+// Slots tail[tail_len..3) are inactive and opaque: they are preserved verbatim
+// on the wire and never inspected. Vocabulary upper bounds and prompt matching
+// are checked outside this codec (KvIo::valid_engram_lookback,
+// DevicePromptCache::restore_hold).
 struct EngramLookback {
     std::int64_t next_pos = 0;
     std::array<std::int32_t, 3> tail{};  // matches amiom::engram::SessionHasherState (kHistory = 3)
@@ -103,8 +111,15 @@ struct CompactRestorePointView {
 
 std::size_t restore_point_bytes(const CompactFormatSpec& spec, std::int64_t position, bool with_dspark_taps);
 
+// Encodes a Restore Point. The Engram look-back must satisfy the EngramLookback
+// invariant for view.position; inactive tail slots are serialized verbatim.
+// Throws std::invalid_argument on invalid input (including an invalid look-back)
+// before modifying out.
 void encode_restore_point(const CompactFormatSpec& spec, const CompactRestorePointView& view, std::span<std::byte> out);
 
+// Decodes a Restore Point. Returns std::nullopt if the buffer is malformed or its
+// Engram look-back violates the EngramLookback invariant for its position;
+// inactive tail slots are returned verbatim without validation.
 std::optional<CompactRestorePointView> decode_restore_point(
     const CompactFormatSpec& spec, std::span<const std::byte> in);
 

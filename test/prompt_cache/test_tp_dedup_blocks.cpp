@@ -5,6 +5,7 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -317,12 +318,7 @@ struct OwnedRestorePoint {
     std::vector<std::byte> tail_rows;
     pc::CompactRestorePointView view{};
 
-    OwnedRestorePoint(
-        const pc::CompactFormatSpec& spec,
-        std::int64_t position,
-        bool with_dspark,
-        std::uint8_t tail_len,
-        std::uint32_t seed) {
+    OwnedRestorePoint(const pc::CompactFormatSpec& spec, std::int64_t position, bool with_dspark, std::uint32_t seed) {
         const std::size_t swa_bytes = static_cast<std::size_t>(spec.swa_layers) *
                                       static_cast<std::size_t>(spec.swa_positions) * spec.swa_row_bytes;
         const std::size_t carry_bytes = (position % 2 != 0) ? (3u * spec.carry_bytes_per_source) : 0u;
@@ -340,9 +336,14 @@ struct OwnedRestorePoint {
         view.position = position;
         view.swa = swa;
         view.carry = carry;
+        const std::uint8_t tail_len = static_cast<std::uint8_t>(std::min<std::int64_t>(3, position));
+        std::array<std::int32_t, 3> tail{-202, 129279, -204};
+        for (std::uint8_t i = 0; i < tail_len; ++i) {
+            tail[i] = 101 + static_cast<std::int32_t>(i) + static_cast<std::int32_t>(seed % 1000);
+        }
         view.engram = pc::EngramLookback{
             .next_pos = position,
-            .tail = {101 + static_cast<std::int32_t>(tail_len), -202, 129279},
+            .tail = tail,
             .tail_len = tail_len,
         };
         view.dspark_taps = dspark_taps;
@@ -382,76 +383,73 @@ TEST_CASE("tp_dedup: compact Restore Point wire constants and max size budget") 
 
 TEST_CASE("tp_dedup: compact Restore Point round-trip across full matrix (v2 and v1)") {
     const std::array<pc::CompactFormatSpec, 2> specs{pc::compact_format_spec_v2(), pc::bf16_format_spec_v1()};
-    const std::array<std::int64_t, 5> positions{0, 512, 513, 1022, 1023};
+    const std::array<std::int64_t, 8> positions{0, 1, 2, 3, 512, 513, 1022, 1023};
 
     std::uint32_t seed = 500;
     for (const pc::CompactFormatSpec& spec : specs) {
         for (const std::int64_t pos : positions) {
             for (const bool with_dspark : {false, true}) {
-                // Vary tail_len across {0, 1, 2, 3} over all combinations; test all 4 explicitly on max-tail too.
-                const std::vector<std::uint8_t> tail_lens =
-                    (pos == 1023 && with_dspark)
-                        ? std::vector<std::uint8_t>{0, 1, 2, 3}
-                        : std::vector<std::uint8_t>{static_cast<std::uint8_t>((pos + (with_dspark ? 1 : 0)) % 4)};
-                for (const std::uint8_t tail_len : tail_lens) {
-                    const OwnedRestorePoint orig(spec, pos, with_dspark, tail_len, seed++);
-                    const std::size_t expected_bytes = pc::restore_point_bytes(spec, pos, with_dspark);
-                    std::vector<std::byte> wire(expected_bytes, std::byte{0xCC});
+                const OwnedRestorePoint orig(spec, pos, with_dspark, seed++);
+                const std::size_t expected_bytes = pc::restore_point_bytes(spec, pos, with_dspark);
+                std::vector<std::byte> wire(expected_bytes, std::byte{0xCC});
 
-                    pc::encode_restore_point(spec, orig.view, wire);
+                pc::encode_restore_point(spec, orig.view, wire);
 
-                    // Spot-check wire header fields independently.
-                    CHECK(std::memcmp(wire.data(), "AMRP", 4) == 0);
-                    CHECK(get_le_test<std::uint16_t>(wire, 4) == 1);
-                    CHECK(get_le_test<std::uint16_t>(wire, 6) == 0);
-                    CHECK(get_le_test<std::uint32_t>(wire, 8) == spec.kv_format);
-                    const std::uint32_t expected_flags =
-                        ((pos % 2 != 0) ? pc::kFlagHasCarry : pc::kFlagNone) |
-                        (with_dspark ? pc::kFlagHasDsparkTaps : pc::kFlagNone) |
-                        ((pos % spec.block_tokens != 0) ? pc::kFlagHasTailRows : pc::kFlagNone);
-                    CHECK(get_le_test<std::uint32_t>(wire, 12) == expected_flags);
-                    CHECK(get_le_test<std::int64_t>(wire, 16) == pos);
-                    CHECK(get_le_test<std::uint32_t>(wire, 24) == static_cast<std::uint32_t>(pos % spec.block_tokens));
-                    CHECK(get_le_test<std::uint32_t>(wire, 28) == static_cast<std::uint32_t>(spec.swa_layers));
-                    CHECK(get_le_test<std::uint32_t>(wire, 32) == orig.swa.size());
-                    CHECK(get_le_test<std::uint32_t>(wire, 36) == orig.carry.size());
-                    CHECK(get_le_test<std::uint32_t>(wire, 40) == pc::kEngramLookbackWireBytes);
-                    CHECK(get_le_test<std::uint32_t>(wire, 44) == orig.dspark_taps.size());
-                    CHECK(get_le_test<std::uint32_t>(wire, 48) == orig.tail_rows.size());
-                    CHECK(get_le_test<std::uint32_t>(wire, 52) == 0);
-                    CHECK(get_le_test<std::uint64_t>(wire, 56) == expected_bytes);
+                // Spot-check wire header fields independently.
+                CHECK(std::memcmp(wire.data(), "AMRP", 4) == 0);
+                CHECK(get_le_test<std::uint16_t>(wire, 4) == 1);
+                CHECK(get_le_test<std::uint16_t>(wire, 6) == 0);
+                CHECK(get_le_test<std::uint32_t>(wire, 8) == spec.kv_format);
+                const std::uint32_t expected_flags =
+                    ((pos % 2 != 0) ? pc::kFlagHasCarry : pc::kFlagNone) |
+                    (with_dspark ? pc::kFlagHasDsparkTaps : pc::kFlagNone) |
+                    ((pos % spec.block_tokens != 0) ? pc::kFlagHasTailRows : pc::kFlagNone);
+                CHECK(get_le_test<std::uint32_t>(wire, 12) == expected_flags);
+                CHECK(get_le_test<std::int64_t>(wire, 16) == pos);
+                CHECK(get_le_test<std::uint32_t>(wire, 24) == static_cast<std::uint32_t>(pos % spec.block_tokens));
+                CHECK(get_le_test<std::uint32_t>(wire, 28) == static_cast<std::uint32_t>(spec.swa_layers));
+                CHECK(get_le_test<std::uint32_t>(wire, 32) == orig.swa.size());
+                CHECK(get_le_test<std::uint32_t>(wire, 36) == orig.carry.size());
+                CHECK(get_le_test<std::uint32_t>(wire, 40) == pc::kEngramLookbackWireBytes);
+                CHECK(get_le_test<std::uint32_t>(wire, 44) == orig.dspark_taps.size());
+                CHECK(get_le_test<std::uint32_t>(wire, 48) == orig.tail_rows.size());
+                CHECK(get_le_test<std::uint32_t>(wire, 52) == 0);
+                CHECK(get_le_test<std::uint64_t>(wire, 56) == expected_bytes);
 
-                    // Engram trailing pad bytes [21..24) must be explicitly zeroed.
-                    const std::size_t engram_off = pc::kCompactPointHeaderBytes + orig.swa.size() + orig.carry.size();
-                    CHECK(wire[engram_off + 21] == std::byte{0});
-                    CHECK(wire[engram_off + 22] == std::byte{0});
-                    CHECK(wire[engram_off + 23] == std::byte{0});
+                // Engram trailing pad bytes [21..24) must be explicitly zeroed.
+                const std::size_t engram_off = pc::kCompactPointHeaderBytes + orig.swa.size() + orig.carry.size();
+                CHECK(wire[engram_off + 21] == std::byte{0});
+                CHECK(wire[engram_off + 22] == std::byte{0});
+                CHECK(wire[engram_off + 23] == std::byte{0});
 
-                    const std::optional<pc::CompactRestorePointView> decoded = pc::decode_restore_point(spec, wire);
-                    REQUIRE(decoded.has_value());
-                    CHECK(decoded->kv_format == spec.kv_format);
-                    CHECK(decoded->position == pos);
-                    CHECK(decoded->swa.size() == orig.swa.size());
-                    CHECK(std::memcmp(decoded->swa.data(), orig.swa.data(), orig.swa.size()) == 0);
-                    CHECK(decoded->carry.size() == orig.carry.size());
-                    if (!orig.carry.empty()) {
-                        CHECK(std::memcmp(decoded->carry.data(), orig.carry.data(), orig.carry.size()) == 0);
-                    }
-                    CHECK(decoded->engram.next_pos == orig.view.engram.next_pos);
-                    CHECK(decoded->engram.tail == orig.view.engram.tail);
-                    CHECK(decoded->engram.tail_len == orig.view.engram.tail_len);
-                    CHECK(decoded->dspark_taps.size() == orig.dspark_taps.size());
-                    if (!orig.dspark_taps.empty()) {
-                        CHECK(
-                            std::memcmp(
-                                decoded->dspark_taps.data(), orig.dspark_taps.data(), orig.dspark_taps.size()) == 0);
-                    }
-                    CHECK(decoded->tail_rows.size() == orig.tail_rows.size());
-                    if (!orig.tail_rows.empty()) {
-                        CHECK(
-                            std::memcmp(decoded->tail_rows.data(), orig.tail_rows.data(), orig.tail_rows.size()) == 0);
-                    }
+                const std::optional<pc::CompactRestorePointView> decoded = pc::decode_restore_point(spec, wire);
+                REQUIRE(decoded.has_value());
+                CHECK(decoded->kv_format == spec.kv_format);
+                CHECK(decoded->position == pos);
+                CHECK(decoded->swa.size() == orig.swa.size());
+                CHECK(std::memcmp(decoded->swa.data(), orig.swa.data(), orig.swa.size()) == 0);
+                CHECK(decoded->carry.size() == orig.carry.size());
+                if (!orig.carry.empty()) {
+                    CHECK(std::memcmp(decoded->carry.data(), orig.carry.data(), orig.carry.size()) == 0);
                 }
+                CHECK(decoded->engram.next_pos == orig.view.engram.next_pos);
+                CHECK(decoded->engram.tail_len == static_cast<std::uint8_t>(std::min<std::int64_t>(3, pos)));
+                CHECK(decoded->engram.tail == orig.view.engram.tail);
+                CHECK(decoded->engram.tail_len == orig.view.engram.tail_len);
+                CHECK(decoded->dspark_taps.size() == orig.dspark_taps.size());
+                if (!orig.dspark_taps.empty()) {
+                    CHECK(
+                        std::memcmp(decoded->dspark_taps.data(), orig.dspark_taps.data(), orig.dspark_taps.size()) ==
+                        0);
+                }
+                CHECK(decoded->tail_rows.size() == orig.tail_rows.size());
+                if (!orig.tail_rows.empty()) {
+                    CHECK(std::memcmp(decoded->tail_rows.data(), orig.tail_rows.data(), orig.tail_rows.size()) == 0);
+                }
+
+                std::vector<std::byte> reencoded(expected_bytes, std::byte{0xCC});
+                pc::encode_restore_point(spec, *decoded, reencoded);
+                CHECK(reencoded == wire);
             }
         }
     }
@@ -459,10 +457,20 @@ TEST_CASE("tp_dedup: compact Restore Point round-trip across full matrix (v2 and
 
 TEST_CASE("tp_dedup: encode_restore_point validation and strong exception safety") {
     const pc::CompactFormatSpec v2 = pc::compact_format_spec_v2();
-    const OwnedRestorePoint valid(v2, 513, false, 2, 99);
+    const OwnedRestorePoint valid(v2, 513, false, 99);
     const std::size_t bytes = pc::restore_point_bytes(v2, 513, false);
     std::vector<std::byte> out(bytes, std::byte{0x7E});
     const std::vector<std::byte> untouched = out;
+
+    const OwnedRestorePoint short_valid(v2, 2, false, 100);
+    const std::size_t short_bytes = pc::restore_point_bytes(v2, 2, false);
+    std::vector<std::byte> short_out(short_bytes, std::byte{0x7E});
+    const std::vector<std::byte> short_untouched = short_out;
+
+    const OwnedRestorePoint zero_valid(v2, 0, false, 101);
+    const std::size_t zero_bytes = pc::restore_point_bytes(v2, 0, false);
+    std::vector<std::byte> zero_out(zero_bytes, std::byte{0x7E});
+    const std::vector<std::byte> zero_untouched = zero_out;
 
     {
         auto bad = valid.view;
@@ -503,6 +511,53 @@ TEST_CASE("tp_dedup: encode_restore_point validation and strong exception safety
     }
     {
         auto bad = valid.view;
+        bad.engram.tail_len = 2;  // too few for long position 513 (expected 3)
+        CHECK_THROWS_AS(pc::encode_restore_point(v2, bad, out), std::invalid_argument);
+        CHECK(out == untouched);
+    }
+    {
+        auto bad = short_valid.view;
+        bad.engram.tail_len = 1;  // too few for short position 2 (expected 2)
+        CHECK_THROWS_AS(pc::encode_restore_point(v2, bad, short_out), std::invalid_argument);
+        CHECK(short_out == short_untouched);
+    }
+    {
+        auto bad = short_valid.view;
+        bad.engram.tail = {101, 102, 103};  // isolate tail_len mismatch from active-slot negativity
+        bad.engram.tail_len = 3;            // too many for short position 2 (expected 2)
+        CHECK_THROWS_AS(pc::encode_restore_point(v2, bad, short_out), std::invalid_argument);
+        CHECK(short_out == short_untouched);
+    }
+    {
+        auto bad = zero_valid.view;
+        bad.engram.tail_len = 1;  // too many for position 0 (expected 0)
+        CHECK_THROWS_AS(pc::encode_restore_point(v2, bad, zero_out), std::invalid_argument);
+        CHECK(zero_out == zero_untouched);
+    }
+    for (std::size_t i = 0; i < 3; ++i) {
+        auto bad = valid.view;
+        bad.engram.tail[i] = -1;
+        CHECK_THROWS_AS(pc::encode_restore_point(v2, bad, out), std::invalid_argument);
+        CHECK(out == untouched);
+    }
+    for (std::size_t i = 0; i < 2; ++i) {
+        auto bad = short_valid.view;
+        bad.engram.tail[i] = -1;
+        CHECK_THROWS_AS(pc::encode_restore_point(v2, bad, short_out), std::invalid_argument);
+        CHECK(short_out == short_untouched);
+    }
+    {
+        // Inactive tail slots are opaque: negative sentinels there do not reject.
+        auto good = short_valid.view;
+        REQUIRE(good.engram.tail[2] < 0);
+        pc::encode_restore_point(v2, good, short_out);
+        CHECK(short_out != short_untouched);
+        const std::optional<pc::CompactRestorePointView> decoded = pc::decode_restore_point(v2, short_out);
+        REQUIRE(decoded.has_value());
+        CHECK(decoded->engram.tail == good.engram.tail);
+    }
+    {
+        auto bad = valid.view;
         bad.dspark_taps = valid.view.swa.first(16);
         CHECK_THROWS_AS(pc::encode_restore_point(v2, bad, out), std::invalid_argument);
         CHECK(out == untouched);
@@ -523,18 +578,38 @@ TEST_CASE("tp_dedup: decode_restore_point rejects every corrupt input with std::
     const pc::CompactFormatSpec v2 = pc::compact_format_spec_v2();
     const pc::CompactFormatSpec v1 = pc::bf16_format_spec_v1();
 
-    const OwnedRestorePoint odd_with_dspark(v2, 513, true, 3, 1234);
+    const OwnedRestorePoint odd_with_dspark(v2, 513, true, 1234);
     std::vector<std::byte> valid_odd(pc::restore_point_bytes(v2, 513, true));
     pc::encode_restore_point(v2, odd_with_dspark.view, valid_odd);
     REQUIRE(pc::decode_restore_point(v2, valid_odd).has_value());
 
-    const OwnedRestorePoint even_aligned(v2, 512, false, 1, 5678);
+    const OwnedRestorePoint even_aligned(v2, 512, false, 5678);
     std::vector<std::byte> valid_even(pc::restore_point_bytes(v2, 512, false));
     pc::encode_restore_point(v2, even_aligned.view, valid_even);
     REQUIRE(pc::decode_restore_point(v2, valid_even).has_value());
 
+    const OwnedRestorePoint short_point(v2, 2, false, 4321);
+    std::vector<std::byte> valid_short(pc::restore_point_bytes(v2, 2, false));
+    pc::encode_restore_point(v2, short_point.view, valid_short);
+    REQUIRE(pc::decode_restore_point(v2, valid_short).has_value());
+
     const std::size_t odd_engram_off =
         pc::kCompactPointHeaderBytes + odd_with_dspark.swa.size() + odd_with_dspark.carry.size();
+    const std::size_t short_engram_off =
+        pc::kCompactPointHeaderBytes + short_point.swa.size() + short_point.carry.size();
+
+    // Inactive tail slots are opaque: negative sentinels there decode and round-trip unchanged.
+    {
+        const std::optional<pc::CompactRestorePointView> decoded = pc::decode_restore_point(v2, valid_short);
+        REQUIRE(decoded.has_value());
+        CHECK(decoded->engram.next_pos == 2);
+        CHECK(decoded->engram.tail_len == 2);
+        CHECK(decoded->engram.tail[2] < 0);
+        CHECK(decoded->engram.tail == short_point.view.engram.tail);
+        std::vector<std::byte> reencoded(valid_short.size(), std::byte{0xCC});
+        pc::encode_restore_point(v2, *decoded, reencoded);
+        CHECK(reencoded == valid_short);
+    }
 
     // 1. Too short / empty.
     CHECK_FALSE(pc::decode_restore_point(v2, {}).has_value());
@@ -650,14 +725,44 @@ TEST_CASE("tp_dedup: decode_restore_point rejects every corrupt input with std::
         CHECK_FALSE(pc::decode_restore_point(v2, b).has_value());
     }
 
-    // 14. Negative position in header.
+    // 14. engram.tail_len != min(3, position): too few at long/short, too many at short.
+    {
+        auto b = valid_odd;
+        put_le_test<std::uint8_t>(b, odd_engram_off + 20, 2);
+        CHECK_FALSE(pc::decode_restore_point(v2, b).has_value());
+    }
+    {
+        auto b = valid_short;
+        put_le_test<std::uint8_t>(b, short_engram_off + 20, 1);
+        CHECK_FALSE(pc::decode_restore_point(v2, b).has_value());
+    }
+    {
+        auto b = valid_short;
+        put_le_test<std::int32_t>(b, short_engram_off + 16, 0);  // isolate tail_len mismatch from inactive slot
+        put_le_test<std::uint8_t>(b, short_engram_off + 20, 3);
+        CHECK_FALSE(pc::decode_restore_point(v2, b).has_value());
+    }
+
+    // 15. Negative ID in an active tail slot; inactive slots stay opaque.
+    for (const std::size_t slot_off : {std::size_t{8}, std::size_t{12}, std::size_t{16}}) {
+        auto b = valid_odd;
+        put_le_test<std::int32_t>(b, odd_engram_off + slot_off, std::int32_t{-1});
+        CHECK_FALSE(pc::decode_restore_point(v2, b).has_value());
+    }
+    for (const std::size_t slot_off : {std::size_t{8}, std::size_t{12}}) {
+        auto b = valid_short;
+        put_le_test<std::int32_t>(b, short_engram_off + slot_off, std::int32_t{-1});
+        CHECK_FALSE(pc::decode_restore_point(v2, b).has_value());
+    }
+
+    // 16. Negative position in header.
     {
         auto b = valid_even;
         put_le_test<std::int64_t>(b, 16, -2);
         CHECK_FALSE(pc::decode_restore_point(v2, b).has_value());
     }
 
-    // 15. Header total_bytes mismatch, truncated buffer, and trailing extra bytes.
+    // 17. Header total_bytes mismatch, truncated buffer, and trailing extra bytes.
     {
         auto b = valid_odd;
         put_le_test<std::uint64_t>(b, 56, b.size() - 1);
