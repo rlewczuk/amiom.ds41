@@ -48,6 +48,10 @@ add_library(amiom_deepseek_model STATIC
     ced_prefill.hpp
     cold_expert_baseline.cpp
     cold_expert_baseline.hpp
+    dspark/ring.cpp
+    dspark/ring.hpp
+    dspark/weights.cpp
+    dspark/weights.hpp
     fp8_repack.cpp
     fp8_repack.hpp
     graph_runner.cpp
@@ -59,9 +63,13 @@ add_library(amiom_deepseek_model STATIC
     layer_exec.hpp
     weights.cpp
     weights.hpp
+    weights_detail.cpp
+    weights_detail.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/backbone.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/ced_prefill.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/cold_expert_hook.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/model/dspark_ring.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/model/dspark_weights.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/graph_runner.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/kv_cache.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/model/kv_io.hpp

@@ -48,6 +48,37 @@ amiom_add_test(
     NEEDS AMIOM_MODEL
 )
 
+add_executable(test_dspark_loader_ring
+    test_dspark_loader_ring.cpp
+)
+
+target_include_directories(test_dspark_loader_ring
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+)
+
+target_link_libraries(test_dspark_loader_ring
+    PRIVATE
+        amiom_test_main
+        amiom_deepseek_model
+)
+
+amiom_add_test(NAME host_dspark_loader_ring COMMAND test_dspark_loader_ring --test-suite=host LABEL host)
+amiom_add_test(NAME device_dspark_loader_ring COMMAND test_dspark_loader_ring --test-suite=device LABEL device GPUS 1)
+# Manual 4-GPU staged 1214 model check on gpu4 (embedded + standalone dspark BF16/Q8_0):
+#   scripts/device-run --all-gpus --ram --timeout 3600 -- env \
+#     AMIOM_MODEL=/v/data1/amiom/models/deepseek-v4.1-flash-1214-mxfp4/deepseek-v4.1-flash-1214-mxfp4-00001-of-00003.gguf \
+#     build/test/models/test_dspark_loader_ring --test-suite=model
+amiom_add_test(
+    NAME model_dspark_loader_4gpu
+    COMMAND test_dspark_loader_ring --test-suite=model
+    LABEL model
+    GPUS 4
+    LOCKS ram
+    NEEDS AMIOM_MODEL
+)
+
 add_executable(test_kv_cache
     test_kv_cache.cpp
 )

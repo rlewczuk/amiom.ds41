@@ -25,26 +25,32 @@
 #include "amiom/loader/ue8m0.hpp"
 #include "amiom/ops/moe_ggml_quants.hpp"
 #include "models/deepseek/fp8_repack.hpp"
+#include "models/deepseek/weights_detail.hpp"
 
 namespace amiom::model {
 
+using detail::checked_add;
+using detail::checked_mul;
+using detail::is_supported_bf16_decode_type;
+
 namespace {
 
+using detail::check_ne_1d;
+using detail::check_ne_2d;
+using detail::is_ggml_quant;
+using detail::load_col_parallel_matrix;
+using detail::load_replicated_bf16;
+using detail::load_replicated_f32;
+using detail::load_row_parallel_matrix;
+using detail::load_sharded_1d_f32;
+using detail::load_wo_a_sharded_bf16;
+using detail::require_gpu_quant_kernel;
+using detail::require_mapped_dtype;
+using detail::require_tensor;
+using detail::upload_bytes;
+using detail::upload_fp8_result;
+
 constexpr std::size_t kAutoReserveMaxBytes = std::size_t{7} * 1024u * 1024u * 1024u;
-
-[[nodiscard]] std::size_t checked_mul(std::size_t a, std::size_t b, const char* what) {
-    if (a != 0u && b > std::numeric_limits<std::size_t>::max() / a) {
-        throw std::overflow_error(std::string("amiom::model: size overflow in ") + what);
-    }
-    return a * b;
-}
-
-[[nodiscard]] std::size_t checked_add(std::size_t a, std::size_t b, const char* what) {
-    if (a > std::numeric_limits<std::size_t>::max() - b) {
-        throw std::overflow_error(std::string("amiom::model: size overflow in ") + what);
-    }
-    return a + b;
-}
 
 [[nodiscard]] std::uint16_t load_u16(const std::byte* p) noexcept {
     std::uint16_t v = 0;
@@ -125,171 +131,18 @@ void dequant_q6_k_row_to_bf16(const std::byte* src, std::size_t cols, std::uint1
     }
 }
 
-[[nodiscard]] bool is_supported_bf16_decode_type(gguf::Type type) noexcept {
-    switch (type) {
-        case gguf::Type::BF16:
-        case gguf::Type::F32:
-        case gguf::Type::F16:
-        case gguf::Type::Q8_0:
-        case gguf::Type::Q6_K: return true;
-        default: return false;
-    }
-}
-
-[[nodiscard]] bool is_ggml_quant(gguf::Type type) { return gguf::traits(type).block_elems > 1u; }
-
-[[nodiscard]] DataType require_mapped_dtype(gguf::Type type, std::string_view tensor_name) {
-    const auto dt = gguf_to_dtype(type);
-    if (!dt.has_value()) {
-        throw std::invalid_argument(
-            "load_backbone_weights: unmapped DataType for tensor '" + std::string(tensor_name) + "'");
-    }
-    return *dt;
-}
-
-void require_gpu_quant_kernel(gguf::Type type, std::string_view tensor_name) {
-    if (!is_ggml_quant(type)) {
-        return;
-    }
-    const auto caps = QuantFormatRegistry::instance().capabilities(type);
-    const auto dt = gguf_to_dtype(type);
-    if ((caps & QuantCapability::kHasGpuKernel) == 0u || !dt.has_value() ||
-        ops::find_gpu_quant_kernel(*dt) == nullptr) {
-        throw std::invalid_argument(
-            "load_backbone_weights: tensor '" + std::string(tensor_name) + "' uses unsupported GGML quant " +
-            std::string(gguf::type_name(type)) + " (no registered GPU kernel)");
-    }
-}
-
-[[nodiscard]] ShardTensor require_tensor(const GgufSet& gguf, std::string_view name) {
-    const auto found = gguf.find(name);
-    if (!found.has_value() || found->info == nullptr) {
-        throw LoadError(gguf.shard_paths()[0], "missing required tensor '" + std::string(name) + "'");
-    }
-    return *found;
-}
-
-void check_ne_1d(const GgufSet& gguf, const ShardTensor& st, std::size_t expected0) {
-    if (st.info->ne.size() != 1u || st.info->ne[0] != expected0) {
-        throw LoadError(
-            gguf.shard_paths()[st.shard], st.info->name + ": expected 1-D ne=[" + std::to_string(expected0) + "]");
-    }
-}
-
-void check_ne_2d(const GgufSet& gguf, const ShardTensor& st, std::size_t expected_cols, std::size_t expected_rows) {
-    if (st.info->ne.size() != 2u || st.info->ne[0] != expected_cols || st.info->ne[1] != expected_rows) {
-        throw LoadError(
-            gguf.shard_paths()[st.shard],
-            st.info->name + ": expected 2-D ne=[" + std::to_string(expected_cols) + ", " +
-                std::to_string(expected_rows) + "]");
-    }
-}
-
-[[nodiscard]] Tensor upload_bytes(Device& dev, std::span<const std::byte> src, Shape shape, DataType dtype) {
-    Tensor t = create_device_tensor(std::move(shape), dtype, dev);
-    if (!src.empty()) {
-        copy_to_device(dev.transfer_stream(), src, t, 0);
-        dev.transfer_stream().synchronize();
-    }
-    return t;
-}
-
-[[nodiscard]] std::vector<Tensor> load_replicated_f32(
-    const GgufSet& gguf,
-    std::span<Device* const> devices,
-    std::string_view name,
-    const Shape& shape,
-    io::AlignedBuffer& io_buf) {
-    const ShardTensor st = require_tensor(gguf, name);
-    if (shape.rank() == 1u) {
-        check_ne_1d(gguf, st, shape[0]);
-    } else if (shape.rank() == 2u) {
-        check_ne_2d(gguf, st, shape[1], shape[0]);
-    } else {
-        throw std::invalid_argument("load_replicated_f32: unsupported shape rank");
-    }
-
-    const std::span<const std::byte> raw = gguf.read(FileRange{st.shard, st.info->offset, st.info->size}, io_buf);
-    std::vector<float> tmp;
-    std::span<const std::byte> upload_span = raw;
-    if (st.info->type != gguf::Type::F32) {
-        const std::size_t rows = (shape.rank() == 1u) ? 1u : shape[0];
-        const std::size_t cols = (shape.rank() == 1u) ? shape[0] : shape[1];
-        tmp.resize(rows * cols);
-        detail::decode_rows_to_f32(st.info->type, raw, rows, cols, tmp);
-        upload_span = std::as_bytes(std::span<const float>{tmp});
-    }
-
-    std::vector<Tensor> out;
-    out.reserve(devices.size());
-    for (Device* dev : devices) {
-        out.push_back(upload_bytes(*dev, upload_span, shape, DataType::F32));
-    }
-    return out;
-}
-
-[[nodiscard]] std::vector<Tensor> load_sharded_1d_f32(
-    const GgufSet& gguf,
-    std::span<Device* const> devices,
-    std::string_view name,
-    std::size_t full_len,
-    std::size_t local_len,
-    io::AlignedBuffer& io_buf) {
-    const ShardTensor st = require_tensor(gguf, name);
-    check_ne_1d(gguf, st, full_len);
-    const std::span<const std::byte> raw = gguf.read(FileRange{st.shard, st.info->offset, st.info->size}, io_buf);
-    std::vector<float> full_f32(full_len);
-    detail::decode_rows_to_f32(st.info->type, raw, 1u, full_len, full_f32);
-
-    std::vector<Tensor> out;
-    out.reserve(devices.size());
-    for (std::size_t r = 0; r < devices.size(); ++r) {
-        const auto slice = std::span<const float>(full_f32.data() + r * local_len, local_len);
-        out.push_back(upload_bytes(*devices[r], std::as_bytes(slice), Shape{local_len}, DataType::F32));
-    }
-    return out;
-}
-
-[[nodiscard]] std::vector<Tensor> load_replicated_bf16(
-    const GgufSet& gguf,
-    std::span<Device* const> devices,
-    std::string_view name,
-    std::size_t rows,
-    std::size_t cols,
-    io::AlignedBuffer& io_buf) {
-    const ShardTensor st = require_tensor(gguf, name);
-    check_ne_2d(gguf, st, cols, rows);
-    require_gpu_quant_kernel(st.info->type, st.info->name);
-
-    const std::span<const std::byte> raw = gguf.read(FileRange{st.shard, st.info->offset, st.info->size}, io_buf);
-    std::vector<std::uint16_t> tmp;
-    std::span<const std::byte> upload_span = raw;
-    if (st.info->type != gguf::Type::BF16) {
-        tmp.resize(checked_mul(rows, cols, "replicated bf16"));
-        detail::decode_rows_to_bf16(st.info->type, raw, rows, cols, tmp);
-        upload_span = std::as_bytes(std::span<const std::uint16_t>{tmp});
-    }
-
-    std::vector<Tensor> out;
-    out.reserve(devices.size());
-    for (Device* dev : devices) {
-        out.push_back(upload_bytes(*dev, upload_span, Shape{rows, cols}, DataType::BF16));
-    }
-    return out;
-}
-
 [[nodiscard]] std::vector<Tensor> load_replicated_bf16_or_f32(
-    const GgufSet& gguf,
+    const detail::WeightReadSource& src,
     std::span<Device* const> devices,
     std::string_view name,
     std::size_t rows,
     std::size_t cols,
     io::AlignedBuffer& io_buf) {
-    const ShardTensor st = require_tensor(gguf, name);
-    check_ne_2d(gguf, st, cols, rows);
+    const ShardTensor st = require_tensor(src, name);
+    check_ne_2d(src, st, cols, rows);
     require_gpu_quant_kernel(st.info->type, st.info->name);
 
-    const std::span<const std::byte> raw = gguf.read(FileRange{st.shard, st.info->offset, st.info->size}, io_buf);
+    const std::span<const std::byte> raw = src.read_tensor(st, io_buf);
     DataType target_dt = DataType::BF16;
     std::vector<std::uint16_t> tmp;
     std::span<const std::byte> upload_span = raw;
@@ -309,213 +162,24 @@ void check_ne_2d(const GgufSet& gguf, const ShardTensor& st, std::size_t expecte
     return out;
 }
 
-[[nodiscard]] DenseMatrixWeight upload_fp8_result(Device& dev, const detail::Fp8RepackResult& repacked) {
-    DenseMatrixWeight w;
-    w.kind = DenseMatrixWeight::Kind::Fp8;
-    w.fp8.codes = upload_bytes(
-        dev,
-        std::as_bytes(std::span<const std::uint8_t>{repacked.codes}),
-        Shape{repacked.n, repacked.k},
-        DataType::F8_E4M3);
-    w.fp8.scales = upload_bytes(
-        dev,
-        std::as_bytes(std::span<const std::uint8_t>{repacked.scales}),
-        Shape{repacked.scale_rows, repacked.scale_cols},
-        DataType::U8);
-    return w;
-}
-
-[[nodiscard]] std::vector<DenseMatrixWeight> load_col_parallel_matrix(
-    const GgufSet& gguf,
-    std::span<Device* const> devices,
-    std::string_view name,
-    std::size_t rows_full,
-    std::size_t cols,
-    bool allow_fp8_repack,
-    const WeightLoadConfig& cfg,
-    Fp8RepackStats& stats,
-    io::AlignedBuffer& io_buf) {
-    const ShardTensor st = require_tensor(gguf, name);
-    check_ne_2d(gguf, st, cols, rows_full);
-    require_gpu_quant_kernel(st.info->type, st.info->name);
-
-    const std::size_t ws = devices.size();
-    if (rows_full % ws != 0u) {
-        throw std::invalid_argument(
-            "load_col_parallel_matrix: rows=" + std::to_string(rows_full) + " not divisible by world_size");
-    }
-    const std::size_t rows_local = rows_full / ws;
-    const std::size_t row_bytes = detail::gguf_row_bytes(st.info->type, cols);
-    const std::size_t slice_bytes = checked_mul(rows_local, row_bytes, "col-parallel slice bytes");
-
-    std::vector<DenseMatrixWeight> out(ws);
-    if (allow_fp8_repack && cfg.enable_fp8_repack && st.info->type == gguf::Type::BF16) {
-        ++stats.attempted_matrices;
-        std::vector<detail::Fp8RepackResult> repacks(ws);
-        bool all_exact = true;
-        for (std::size_t r = 0; r < ws; ++r) {
-            const std::span<const std::byte> raw =
-                gguf.read(FileRange{st.shard, st.info->offset + r * slice_bytes, slice_bytes}, io_buf);
-            std::vector<std::uint16_t> bf16(rows_local * cols);
-            std::memcpy(bf16.data(), raw.data(), slice_bytes);
-            repacks[r] = detail::repack_bf16_to_fp8(bf16, rows_local, cols);
-            if (!repacks[r].exact) {
-                all_exact = false;
-                break;
-            }
-        }
-        if (all_exact) {
-            std::size_t saved = 0;
-            for (std::size_t r = 0; r < ws; ++r) {
-                out[r] = upload_fp8_result(*devices[r], repacks[r]);
-                const std::size_t fp8_bytes = out[r].byte_size();
-                if (slice_bytes > fp8_bytes) {
-                    saved += slice_bytes - fp8_bytes;
-                }
-            }
-            ++stats.repacked_matrices;
-            stats.bytes_saved += saved;
-            return out;
-        }
-        ++stats.fallback_matrices;
-    }
-
-    const bool ggml = is_ggml_quant(st.info->type);
-    const DataType target_dt = ggml ? require_mapped_dtype(st.info->type, st.info->name) : DataType::BF16;
-    const DenseMatrixWeight::Kind target_kind =
-        ggml ? DenseMatrixWeight::Kind::GgmlQuant : DenseMatrixWeight::Kind::Bf16;
-
-    std::vector<std::uint16_t> tmp;
-    for (std::size_t r = 0; r < ws; ++r) {
-        const std::span<const std::byte> raw =
-            gguf.read(FileRange{st.shard, st.info->offset + r * slice_bytes, slice_bytes}, io_buf);
-        std::span<const std::byte> upload_span = raw;
-        if (!ggml && st.info->type != gguf::Type::BF16) {
-            tmp.resize(rows_local * cols);
-            detail::decode_rows_to_bf16(st.info->type, raw, rows_local, cols, tmp);
-            upload_span = std::as_bytes(std::span<const std::uint16_t>{tmp});
-        }
-        out[r].kind = target_kind;
-        out[r].raw = upload_bytes(*devices[r], upload_span, Shape{rows_local, cols}, target_dt);
-    }
-    return out;
-}
-
-[[nodiscard]] std::vector<DenseMatrixWeight> load_row_parallel_matrix(
-    const GgufSet& gguf,
-    std::span<Device* const> devices,
-    std::string_view name,
-    std::size_t rows,
-    std::size_t cols_full,
-    bool allow_fp8_repack,
-    const WeightLoadConfig& cfg,
-    Fp8RepackStats& stats,
-    io::AlignedBuffer& io_buf) {
-    const ShardTensor st = require_tensor(gguf, name);
-    check_ne_2d(gguf, st, cols_full, rows);
-    require_gpu_quant_kernel(st.info->type, st.info->name);
-
-    const std::size_t ws = devices.size();
-    if (cols_full % ws != 0u) {
-        throw std::invalid_argument(
-            "load_row_parallel_matrix: cols=" + std::to_string(cols_full) + " not divisible by world_size");
-    }
-    const std::size_t cols_local = cols_full / ws;
-    const std::span<const std::byte> full_raw = gguf.read(FileRange{st.shard, st.info->offset, st.info->size}, io_buf);
-
-    std::vector<DenseMatrixWeight> out(ws);
-    if (allow_fp8_repack && cfg.enable_fp8_repack && st.info->type == gguf::Type::BF16) {
-        ++stats.attempted_matrices;
-        std::vector<std::vector<std::byte>> slices(ws);
-        std::vector<detail::Fp8RepackResult> repacks(ws);
-        bool all_exact = true;
-        for (std::size_t r = 0; r < ws; ++r) {
-            if (ws == 1u) {
-                slices[r].assign(full_raw.begin(), full_raw.end());
-            } else {
-                slices[r] = detail::slice_row_parallel_bytes(
-                    gguf::Type::BF16, full_raw, rows, cols_full, r * cols_local, cols_local);
-            }
-            std::vector<std::uint16_t> bf16(rows * cols_local);
-            std::memcpy(bf16.data(), slices[r].data(), slices[r].size());
-            repacks[r] = detail::repack_bf16_to_fp8(bf16, rows, cols_local);
-            if (!repacks[r].exact) {
-                all_exact = false;
-                break;
-            }
-        }
-        if (all_exact) {
-            std::size_t saved = 0;
-            const std::size_t bf16_slice_bytes = checked_mul(rows, cols_local, "bf16 row-parallel") * 2u;
-            for (std::size_t r = 0; r < ws; ++r) {
-                out[r] = upload_fp8_result(*devices[r], repacks[r]);
-                const std::size_t fp8_bytes = out[r].byte_size();
-                if (bf16_slice_bytes > fp8_bytes) {
-                    saved += bf16_slice_bytes - fp8_bytes;
-                }
-            }
-            ++stats.repacked_matrices;
-            stats.bytes_saved += saved;
-            return out;
-        }
-        ++stats.fallback_matrices;
-    }
-
-    const gguf::TypeTraits tr = gguf::traits(st.info->type);
-    const bool keep_ggml = (tr.block_elems > 1u) && (cols_local % tr.block_elems == 0u);
-    if (keep_ggml) {
-        const DataType dt = require_mapped_dtype(st.info->type, st.info->name);
-        for (std::size_t r = 0; r < ws; ++r) {
-            out[r].kind = DenseMatrixWeight::Kind::GgmlQuant;
-            if (ws == 1u) {
-                out[r].raw = upload_bytes(*devices[r], full_raw, Shape{rows, cols_local}, dt);
-            } else {
-                const auto sliced = detail::slice_row_parallel_bytes(
-                    st.info->type, full_raw, rows, cols_full, r * cols_local, cols_local);
-                out[r].raw = upload_bytes(*devices[r], sliced, Shape{rows, cols_local}, dt);
-            }
-        }
-        return out;
-    }
-
-    std::vector<std::uint16_t> full_bf16;
-    std::span<const std::byte> bf16_bytes = full_raw;
-    if (st.info->type != gguf::Type::BF16) {
-        full_bf16.resize(checked_mul(rows, cols_full, "row-parallel bf16 decode"));
-        detail::decode_rows_to_bf16(st.info->type, full_raw, rows, cols_full, full_bf16);
-        bf16_bytes = std::as_bytes(std::span<const std::uint16_t>{full_bf16});
-    }
-    for (std::size_t r = 0; r < ws; ++r) {
-        out[r].kind = DenseMatrixWeight::Kind::Bf16;
-        if (ws == 1u) {
-            out[r].raw = upload_bytes(*devices[r], bf16_bytes, Shape{rows, cols_local}, DataType::BF16);
-        } else {
-            const auto sliced = detail::slice_row_parallel_bytes(
-                gguf::Type::BF16, bf16_bytes, rows, cols_full, r * cols_local, cols_local);
-            out[r].raw = upload_bytes(*devices[r], sliced, Shape{rows, cols_local}, DataType::BF16);
-        }
-    }
-    return out;
-}
-
 [[nodiscard]] std::vector<DenseMatrixWeight> load_replicated_dense_matrix(
-    const GgufSet& gguf,
+    const detail::WeightReadSource& src,
     std::span<Device* const> devices,
     const ShardTensor& st,
     std::size_t rows,
     std::size_t cols,
     bool allow_fp8_repack,
-    const WeightLoadConfig& cfg,
+    bool enable_fp8_repack,
     Fp8RepackStats& stats,
     io::AlignedBuffer& io_buf) {
-    check_ne_2d(gguf, st, cols, rows);
+    check_ne_2d(src, st, cols, rows);
     require_gpu_quant_kernel(st.info->type, st.info->name);
 
     const std::size_t ws = devices.size();
-    const std::span<const std::byte> raw = gguf.read(FileRange{st.shard, st.info->offset, st.info->size}, io_buf);
+    const std::span<const std::byte> raw = src.read_tensor(st, io_buf);
 
     std::vector<DenseMatrixWeight> out(ws);
-    if (allow_fp8_repack && cfg.enable_fp8_repack && st.info->type == gguf::Type::BF16) {
+    if (allow_fp8_repack && enable_fp8_repack && st.info->type == gguf::Type::BF16) {
         ++stats.attempted_matrices;
         std::vector<std::uint16_t> bf16(checked_mul(rows, cols, "replicated fp8 repack"));
         std::memcpy(bf16.data(), raw.data(), raw.size());
@@ -555,53 +219,8 @@ void check_ne_2d(const GgufSet& gguf, const ShardTensor& st, std::size_t expecte
     return out;
 }
 
-[[nodiscard]] std::vector<Tensor> load_wo_a_sharded_bf16(
-    const GgufSet& gguf,
-    std::span<Device* const> devices,
-    std::string_view name,
-    const detail::Tp4Geometry& geom,
-    std::size_t o_groups_full,
-    io::AlignedBuffer& io_buf) {
-    const ShardTensor st = require_tensor(gguf, name);
-    const std::size_t total_rows = checked_mul(o_groups_full, geom.o_lora_rank, "wo_a total rows");
-    const bool ok_2d =
-        (st.info->ne.size() == 2u && st.info->ne[0] == geom.wo_a_group_in && st.info->ne[1] == total_rows);
-    const bool ok_3d =
-        (st.info->ne.size() == 3u && st.info->ne[0] == geom.wo_a_group_in && st.info->ne[1] == geom.o_lora_rank &&
-         st.info->ne[2] == o_groups_full);
-    if (!ok_2d && !ok_3d) {
-        throw LoadError(
-            gguf.shard_paths()[st.shard],
-            st.info->name + ": expected 2-D [group_in, o_groups*o_lora] or 3-D [group_in, o_lora, o_groups]");
-    }
-    require_gpu_quant_kernel(st.info->type, st.info->name);
-
-    const std::size_t local_rows = checked_mul(geom.o_groups_local, geom.o_lora_rank, "wo_a local rows");
-    const std::size_t row_bytes = detail::gguf_row_bytes(st.info->type, geom.wo_a_group_in);
-    const std::size_t slice_bytes = checked_mul(local_rows, row_bytes, "wo_a slice bytes");
-
-    std::vector<Tensor> out;
-    out.reserve(devices.size());
-    std::vector<std::uint16_t> bf16_buf;
-    for (std::size_t r = 0; r < devices.size(); ++r) {
-        const std::span<const std::byte> raw =
-            gguf.read(FileRange{st.shard, st.info->offset + r * slice_bytes, slice_bytes}, io_buf);
-        std::span<const std::byte> upload_span = raw;
-        if (st.info->type != gguf::Type::BF16) {
-            bf16_buf.resize(checked_mul(local_rows, geom.wo_a_group_in, "wo_a bf16 upcast"));
-            detail::decode_rows_to_bf16(st.info->type, raw, local_rows, geom.wo_a_group_in, bf16_buf);
-            upload_span = std::as_bytes(std::span<const std::uint16_t>{bf16_buf});
-        }
-        out.push_back(upload_bytes(
-            *devices[r],
-            upload_span,
-            Shape{geom.o_groups_local, geom.o_lora_rank, geom.wo_a_group_in},
-            DataType::BF16));
-    }
-    return out;
-}
-
-[[nodiscard]] int resolve_index_n_heads(const GgufSet& gguf, const ModelArgs& args) {
+[[nodiscard]] int resolve_index_n_heads(
+    const GgufSet& gguf, const detail::WeightReadSource& src, const ModelArgs& args) {
     const auto& meta = gguf.metadata();
     if (const auto info = meta.value_info("deepseek41.attention.indexer.head_count"); info && !info->array) {
         if (info->type == gguf::ValueType::UINT32) {
@@ -614,9 +233,9 @@ void check_ne_2d(const GgufSet& gguf, const ShardTensor& st, std::size_t expecte
     if (!args.index_source_layers.empty()) {
         const std::string proj_name =
             "blk." + std::to_string(args.index_source_layers.front()) + ".indexer.proj.weight";
-        const ShardTensor st = require_tensor(gguf, proj_name);
+        const ShardTensor st = require_tensor(src, proj_name);
         if (st.info->ne.size() != 2u || st.info->ne[1] == 0u) {
-            throw LoadError(gguf.shard_paths()[st.shard], proj_name + ": invalid 2-D shape");
+            throw LoadError(src.tensor_path(st), proj_name + ": invalid 2-D shape");
         }
         return static_cast<int>(st.info->ne[1]);
     }
@@ -1008,8 +627,9 @@ BackboneWeights load_backbone_weights(const GgufSet& gguf, std::vector<Device*> 
         throw std::invalid_argument("load_backbone_weights: GgufSet dimensions do not match ModelArgs");
     }
 
+    const detail::GgufSetSource src(gguf);
     const detail::Tp4Geometry geom = detail::compute_tp4_geometry(args, cfg.world_size);
-    const int index_n_heads = resolve_index_n_heads(gguf, args);
+    const int index_n_heads = resolve_index_n_heads(gguf, src, args);
     const bool external_engram = validate_engram_availability(gguf, args, cfg);
 
     // Enable P2P access across all distinct rank pairs where supported.
@@ -1054,10 +674,10 @@ BackboneWeights load_backbone_weights(const GgufSet& gguf, std::vector<Device*> 
 
     // 1. Host-only TokenEmbedding (zero VRAM).
     {
-        const ShardTensor st = require_tensor(gguf, "token_embd.weight");
-        check_ne_2d(gguf, st, static_cast<std::size_t>(args.dim), static_cast<std::size_t>(args.vocab_size));
+        const ShardTensor st = require_tensor(src, "token_embd.weight");
+        check_ne_2d(src, st, static_cast<std::size_t>(args.dim), static_cast<std::size_t>(args.vocab_size));
         require_gpu_quant_kernel(st.info->type, st.info->name);
-        const std::span<const std::byte> raw = gguf.read(FileRange{st.shard, st.info->offset, st.info->size}, io_buf);
+        const std::span<const std::byte> raw = src.read_tensor(st, io_buf);
         std::vector<std::byte> host_bytes(raw.begin(), raw.end());
         bw.embed = TokenEmbedding::from_raw(
             st.info->type, args.vocab_size, static_cast<std::size_t>(args.dim), std::move(host_bytes));
@@ -1076,15 +696,15 @@ BackboneWeights load_backbone_weights(const GgufSet& gguf, std::vector<Device*> 
 
     // 2. Global output_norm and col-parallel output.weight (LM head).
     {
-        auto norms = load_replicated_f32(gguf, devices, "output_norm.weight", Shape{geom.dim}, io_buf);
+        auto norms = load_replicated_f32(src, devices, "output_norm.weight", Shape{geom.dim}, io_buf);
         auto heads = load_col_parallel_matrix(
-            gguf,
+            src,
             devices,
             "output.weight",
             static_cast<std::size_t>(args.vocab_size),
             geom.dim,
             false,
-            cfg,
+            cfg.enable_fp8_repack,
             bw.fp8_repack_stats,
             io_buf);
         for (std::size_t r = 0; r < ws; ++r) {
@@ -1114,33 +734,41 @@ BackboneWeights load_backbone_weights(const GgufSet& gguf, std::vector<Device*> 
         const auto lu = static_cast<std::size_t>(l);
         const std::string p = "blk." + std::to_string(l) + ".";
 
-        auto attn_norm = load_replicated_f32(gguf, devices, p + "attn_norm.weight", Shape{geom.dim}, io_buf);
-        auto q_a_norm = load_replicated_f32(gguf, devices, p + "attn_q_a_norm.weight", Shape{q_lora}, io_buf);
-        auto kv_a_norm = load_replicated_f32(gguf, devices, p + "attn_kv_a_norm.weight", Shape{head_dim}, io_buf);
-        auto ffn_norm = load_replicated_f32(gguf, devices, p + "ffn_norm.weight", Shape{geom.dim}, io_buf);
+        auto attn_norm = load_replicated_f32(src, devices, p + "attn_norm.weight", Shape{geom.dim}, io_buf);
+        auto q_a_norm = load_replicated_f32(src, devices, p + "attn_q_a_norm.weight", Shape{q_lora}, io_buf);
+        auto kv_a_norm = load_replicated_f32(src, devices, p + "attn_kv_a_norm.weight", Shape{head_dim}, io_buf);
+        auto ffn_norm = load_replicated_f32(src, devices, p + "ffn_norm.weight", Shape{geom.dim}, io_buf);
 
         auto attn_sink = load_sharded_1d_f32(
-            gguf,
+            src,
             devices,
             p + "attn_sinks.weight",
             static_cast<std::size_t>(args.n_heads),
             geom.attn_sink_local,
             io_buf);
-        auto wq_a = load_replicated_bf16(gguf, devices, p + "attn_q_a.weight", q_lora, geom.dim, io_buf);
+        auto wq_a = load_replicated_bf16(src, devices, p + "attn_q_a.weight", q_lora, geom.dim, io_buf);
         auto wq_b = load_col_parallel_matrix(
-            gguf,
+            src,
             devices,
             p + "attn_q_b.weight",
             static_cast<std::size_t>(args.n_heads) * head_dim,
             q_lora,
             true,
-            cfg,
+            cfg.enable_fp8_repack,
             bw.fp8_repack_stats,
             io_buf);
-        auto wkv = load_replicated_bf16(gguf, devices, p + "attn_kv.weight", head_dim, geom.dim, io_buf);
-        auto wo_a = load_wo_a_sharded_bf16(gguf, devices, p + "attn_output_a.weight", geom, o_groups_full, io_buf);
+        auto wkv = load_replicated_bf16(src, devices, p + "attn_kv.weight", head_dim, geom.dim, io_buf);
+        auto wo_a = load_wo_a_sharded_bf16(src, devices, p + "attn_output_a.weight", geom, io_buf);
         auto wo_b = load_row_parallel_matrix(
-            gguf, devices, p + "attn_output_b.weight", geom.dim, wo_b_k_full, true, cfg, bw.fp8_repack_stats, io_buf);
+            src,
+            devices,
+            p + "attn_output_b.weight",
+            geom.dim,
+            wo_b_k_full,
+            true,
+            cfg.enable_fp8_repack,
+            bw.fp8_repack_stats,
+            io_buf);
 
         for (std::size_t r = 0; r < ws; ++r) {
             auto& lw = bw.ranks[r].layers[lu];
@@ -1158,18 +786,18 @@ BackboneWeights load_backbone_weights(const GgufSet& gguf, std::vector<Device*> 
 
         if (kv_sources.contains(l)) {
             auto comp_norm =
-                load_replicated_f32(gguf, devices, p + "attn_compressor_norm.weight", Shape{head_dim}, io_buf);
+                load_replicated_f32(src, devices, p + "attn_compressor_norm.weight", Shape{head_dim}, io_buf);
             auto comp_wkv =
-                load_replicated_bf16(gguf, devices, p + "attn_compressor_kv.weight", head_dim, geom.dim, io_buf);
+                load_replicated_bf16(src, devices, p + "attn_compressor_kv.weight", head_dim, geom.dim, io_buf);
             std::vector<Tensor> comp_wgate;
             if (args.compress_ratios[lu] > 1) {
                 comp_wgate =
-                    load_replicated_bf16(gguf, devices, p + "attn_compressor_gate.weight", head_dim, geom.dim, io_buf);
+                    load_replicated_bf16(src, devices, p + "attn_compressor_gate.weight", head_dim, geom.dim, io_buf);
             }
             auto idx_wk =
-                load_replicated_bf16(gguf, devices, p + "indexer.attn_k.weight", idx_head_dim, head_dim, io_buf);
+                load_replicated_bf16(src, devices, p + "indexer.attn_k.weight", idx_head_dim, head_dim, io_buf);
             auto idx_k_norm =
-                load_replicated_f32(gguf, devices, p + "indexer.k_norm.weight", Shape{idx_head_dim}, io_buf);
+                load_replicated_f32(src, devices, p + "indexer.k_norm.weight", Shape{idx_head_dim}, io_buf);
             for (std::size_t r = 0; r < ws; ++r) {
                 auto& lw = bw.ranks[r].layers[lu];
                 lw.comp_norm = std::move(comp_norm[r]);
@@ -1184,13 +812,13 @@ BackboneWeights load_backbone_weights(const GgufSet& gguf, std::vector<Device*> 
 
         if (idx_sources.contains(l)) {
             auto idx_wq_b = load_replicated_bf16(
-                gguf,
+                src,
                 devices,
                 p + "indexer.attn_q_b.weight",
                 checked_mul(idx_heads, idx_head_dim, "idx_wq_b"),
                 q_lora,
                 io_buf);
-            auto idx_proj = load_replicated_bf16(gguf, devices, p + "indexer.proj.weight", idx_heads, geom.dim, io_buf);
+            auto idx_proj = load_replicated_bf16(src, devices, p + "indexer.proj.weight", idx_heads, geom.dim, io_buf);
             for (std::size_t r = 0; r < ws; ++r) {
                 auto& lw = bw.ranks[r].layers[lu];
                 lw.idx_wq_b = std::move(idx_wq_b[r]);
@@ -1199,13 +827,13 @@ BackboneWeights load_backbone_weights(const GgufSet& gguf, std::vector<Device*> 
         }
 
         auto hc_attn_fn =
-            load_replicated_f32(gguf, devices, p + "hc_attn_fn.weight", Shape{hc_mix_dim, hc_flat_k}, io_buf);
-        auto hc_attn_base = load_replicated_f32(gguf, devices, p + "hc_attn_base.weight", Shape{hc_mix_dim}, io_buf);
-        auto hc_attn_scale = load_replicated_f32(gguf, devices, p + "hc_attn_scale.weight", Shape{3}, io_buf);
+            load_replicated_f32(src, devices, p + "hc_attn_fn.weight", Shape{hc_mix_dim, hc_flat_k}, io_buf);
+        auto hc_attn_base = load_replicated_f32(src, devices, p + "hc_attn_base.weight", Shape{hc_mix_dim}, io_buf);
+        auto hc_attn_scale = load_replicated_f32(src, devices, p + "hc_attn_scale.weight", Shape{3}, io_buf);
         auto hc_ffn_fn =
-            load_replicated_f32(gguf, devices, p + "hc_ffn_fn.weight", Shape{hc_mix_dim, hc_flat_k}, io_buf);
-        auto hc_ffn_base = load_replicated_f32(gguf, devices, p + "hc_ffn_base.weight", Shape{hc_mix_dim}, io_buf);
-        auto hc_ffn_scale = load_replicated_f32(gguf, devices, p + "hc_ffn_scale.weight", Shape{3}, io_buf);
+            load_replicated_f32(src, devices, p + "hc_ffn_fn.weight", Shape{hc_mix_dim, hc_flat_k}, io_buf);
+        auto hc_ffn_base = load_replicated_f32(src, devices, p + "hc_ffn_base.weight", Shape{hc_mix_dim}, io_buf);
+        auto hc_ffn_scale = load_replicated_f32(src, devices, p + "hc_ffn_scale.weight", Shape{3}, io_buf);
         for (std::size_t r = 0; r < ws; ++r) {
             auto& lw = bw.ranks[r].layers[lu];
             lw.hc_attn_fn = std::move(hc_attn_fn[r]);
@@ -1235,18 +863,26 @@ BackboneWeights load_backbone_weights(const GgufSet& gguf, std::vector<Device*> 
             }
             const auto engram_in = static_cast<std::size_t>(wkv_st->info->ne[0]);
             auto engram_wkv = load_replicated_dense_matrix(
-                gguf, devices, *wkv_st, engram_rows, engram_in, true, cfg, bw.fp8_repack_stats, io_buf);
+                src,
+                devices,
+                *wkv_st,
+                engram_rows,
+                engram_in,
+                true,
+                cfg.enable_fp8_repack,
+                bw.fp8_repack_stats,
+                io_buf);
 
             std::vector<Tensor> engram_q;
             std::vector<Tensor> engram_k;
             const auto q_st = gguf.find(p + "engram_q.weight");
             const auto k_st = gguf.find(p + "engram_k.weight");
             if (q_st.has_value() && k_st.has_value()) {
-                engram_q = load_replicated_bf16_or_f32(gguf, devices, p + "engram_q.weight", hc_mult, geom.dim, io_buf);
-                engram_k = load_replicated_bf16_or_f32(gguf, devices, p + "engram_k.weight", hc_mult, geom.dim, io_buf);
+                engram_q = load_replicated_bf16_or_f32(src, devices, p + "engram_q.weight", hc_mult, geom.dim, io_buf);
+                engram_k = load_replicated_bf16_or_f32(src, devices, p + "engram_k.weight", hc_mult, geom.dim, io_buf);
             } else if (gguf.find(p + "engram_gate.weight").has_value()) {
                 engram_q =
-                    load_replicated_f32(gguf, devices, p + "engram_gate.weight", Shape{hc_mult, geom.dim}, io_buf);
+                    load_replicated_f32(src, devices, p + "engram_gate.weight", Shape{hc_mult, geom.dim}, io_buf);
                 const std::vector<float> ones(checked_mul(hc_mult, geom.dim, "engram ones"), 1.0f);
                 const auto ones_bytes = std::as_bytes(std::span<const float>{ones});
                 engram_k.reserve(ws);
@@ -1271,15 +907,38 @@ BackboneWeights load_backbone_weights(const GgufSet& gguf, std::vector<Device*> 
             }
         }
 
-        auto gate_w =
-            load_replicated_bf16_or_f32(gguf, devices, p + "ffn_gate_inp.weight", n_experts, geom.dim, io_buf);
-        auto gate_b = load_replicated_f32(gguf, devices, p + "exp_probs_b.bias", Shape{n_experts}, io_buf);
+        auto gate_w = load_replicated_bf16_or_f32(src, devices, p + "ffn_gate_inp.weight", n_experts, geom.dim, io_buf);
+        auto gate_b = load_replicated_f32(src, devices, p + "exp_probs_b.bias", Shape{n_experts}, io_buf);
         auto sh_w1 = load_col_parallel_matrix(
-            gguf, devices, p + "ffn_gate_shexp.weight", moe_inter, geom.dim, true, cfg, bw.fp8_repack_stats, io_buf);
+            src,
+            devices,
+            p + "ffn_gate_shexp.weight",
+            moe_inter,
+            geom.dim,
+            true,
+            cfg.enable_fp8_repack,
+            bw.fp8_repack_stats,
+            io_buf);
         auto sh_w3 = load_col_parallel_matrix(
-            gguf, devices, p + "ffn_up_shexp.weight", moe_inter, geom.dim, true, cfg, bw.fp8_repack_stats, io_buf);
+            src,
+            devices,
+            p + "ffn_up_shexp.weight",
+            moe_inter,
+            geom.dim,
+            true,
+            cfg.enable_fp8_repack,
+            bw.fp8_repack_stats,
+            io_buf);
         auto sh_w2 = load_row_parallel_matrix(
-            gguf, devices, p + "ffn_down_shexp.weight", geom.dim, moe_inter, true, cfg, bw.fp8_repack_stats, io_buf);
+            src,
+            devices,
+            p + "ffn_down_shexp.weight",
+            geom.dim,
+            moe_inter,
+            true,
+            cfg.enable_fp8_repack,
+            bw.fp8_repack_stats,
+            io_buf);
 
         for (std::size_t r = 0; r < ws; ++r) {
             auto& lw = bw.ranks[r].layers[lu];
