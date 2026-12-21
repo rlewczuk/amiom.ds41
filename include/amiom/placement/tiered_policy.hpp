@@ -26,6 +26,7 @@ public:
     explicit TieredPolicy(const StrataConfig& strata = {}, const TieredConfig& tiered = {});
     ~TieredPolicy() override;
     std::string_view name() const override { return "tiered"; }
+    using Policy::initial;
     Placement initial(const Budgets&, const UsageProfile&) override;
     void observe(const LayerStep&) override;
     Decisions tick(const Tick&) override;
@@ -34,7 +35,11 @@ public:
     // Whether the gates (G1-G3, tails, credit) are on: the Host classes cannot hold every record. Fixed at initial().
     bool gates() const { return gates_; }
 
+protected:
+    Placement initial_warm(const Budgets&, const UsageProfile&, const WarmStartConfig&) override;
+
 private:
+    Placement start(const Budgets&, const UsageProfile&, const WarmStartConfig*);
     struct Impl;
     StrataConfig strata_;
     TieredConfig config_;

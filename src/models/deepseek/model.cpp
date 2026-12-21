@@ -51,9 +51,15 @@ const std::vector<engine::HardwareRow>& hardware_rows() {
     return rows;
 }
 
+engine::VramModel vram_ledger() {
+    // 4x R9700 (31.25 GiB usable each) with DeepSeek-V4.1-Flash-1214 (research/hardware-and-capacity.md §§ 2-3): the
+    // VramModel defaults are its figures.
+    return {};
+}
+
 engine::LedgerModel ledger() {
-    // Placeholder pure-host constants; final 4x R9700 / 247 GiB figures belong to PLACEMENT-AND-STREAMING /
-    // SERVING-AND-EVAL.
+    // The host breakdown's measured constants (the ROCm/HIP runtime rows are memory_ledger.cpp's); the VRAM
+    // breakdown beside it is vram_ledger(). Measured 4x R9700 / 247 GiB rows belong to SERVING-AND-EVAL.
     return {
         .engram_allowance = 1'000'000'000,
         .fixed_buffers = 1'764'500'000 - 4'194'304,

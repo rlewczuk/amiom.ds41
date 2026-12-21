@@ -27,6 +27,8 @@ class KvReach;
 
 const std::vector<engine::HardwareRow>& hardware_rows();
 engine::LedgerModel ledger();
+// The VRAM ledger's constants for 4x R9700 (engine/memory_ledger.hpp VramModel).
+engine::VramModel vram_ledger();
 std::unique_ptr<engine::Codec> open_codec(const GgufSet& gguf);
 std::vector<std::int32_t> end_ids(const engine::Codec& codec);
 const engine::FakeCodec& fake_codec();

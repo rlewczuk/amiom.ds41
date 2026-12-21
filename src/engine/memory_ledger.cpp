@@ -26,8 +26,8 @@ namespace {
 constexpr int kAutoSweep = 32'768;
 // "Per-Session host state": ≈ 470 kB per Session (its per-token bytes are the Model's).
 constexpr std::uint64_t kSessionBytes = 470'000;
-// ROCm runtime placeholder allowances (final 4x R9700 / 247 GiB figures belong to PLACEMENT-AND-STREAMING /
-// SERVING-AND-EVAL).
+// The ROCm/HIP runtime's host allowances: pinned sysmem (hipHostMalloc staging, KFD queues) and the mapped libraries
+// (libamdhip64, rocBLAS/hipBLASLt code objects). Measured rows belong to SERVING-AND-EVAL.
 constexpr std::uint64_t kRocmRuntimeSysmem = 1ULL << 30;
 constexpr std::uint64_t kRocmRuntimeLibraries = 81'000'000;
 // "Kernel: slab for page cache": 0.16 GB at a 1 GB Engram allowance (A2's cgroup kernel memory).
@@ -41,6 +41,11 @@ constexpr std::uint64_t kGiB = 1ULL << 30;
 std::string bytes_text(std::uint64_t b) { return std::to_string(b) + " B"; }
 
 }  // namespace
+
+std::uint64_t thp_cap_for(std::uint64_t host_bytes) {
+    const std::uint64_t pages = (host_bytes + kThpPage - 1) / kThpPage * kThpPage;
+    return pages + (pages + kThpPageTableUnits - 1) / kThpPageTableUnits;
+}
 
 const char* prompt_cache_source_name(PromptCacheSource s) {
     switch (s) {
@@ -159,9 +164,11 @@ MemoryLedger split_memory(const LedgerInputs& in, const placement::UsageProfile&
         throw LedgerFailure(
             head + "the entries but the Host Cache need " + bytes_text(others) + ", more than the cap" + remedy, l);
     }
-    // The page tables take 8 B per 4 KiB page of the Host Cache: it gets 512/513 of the rest, in whole pages.
+    // The Host Cache is THP-backed (MADV_HUGEPAGE + MADV_COLLAPSE, THP-HOST-CACHE): its page tables take 8 B per
+    // 2 MiB huge page, so it gets 262,144/262,145 of the rest, in whole 2 MiB pages.
     const std::uint64_t rest = in.cap - others;
-    const auto host = static_cast<std::uint64_t>((static_cast<unsigned __int128>(rest) * 512 / 513) / 4096 * 4096);
+    const auto host = static_cast<std::uint64_t>(
+        (static_cast<unsigned __int128>(rest) * kThpPageTableUnits / (kThpPageTableUnits + 1)) / kThpPage * kThpPage);
     auto page_tables =
         std::find_if(l.entries.begin(), l.entries.end(), [](const LedgerEntry& e) { return e.name == "page_tables"; });
     page_tables->bytes = rest - host;
@@ -181,7 +188,7 @@ MemoryLedger split_memory(const LedgerInputs& in, const placement::UsageProfile&
             head + "the Host Cache of " + bytes_text(host) + " is below the reserve floors' " + bytes_text(floors) +
                 " (" + std::to_string(in.reserve_floor) + " slots of each of " + std::to_string(sizes.size()) +
                 " classes); the other entries take " + bytes_text(others + page_tables->bytes) + ", so the cap needs " +
-                bytes_text(others + floors + (floors + 511) / 512) + remedy,
+                bytes_text(others + thp_cap_for(floors)) + remedy,
             l);
     }
     l.host = placement::host_classes(host, in.slot_bytes, in.reserve_floor, profile);
@@ -190,6 +197,55 @@ MemoryLedger split_memory(const LedgerInputs& in, const placement::UsageProfile&
         l.region += std::uint64_t{c.slots} * c.slot_bytes;
     }
     return l;
+}
+
+VramLedger split_vram(const VramLedgerInputs& in) {
+    const VramModel& m = in.model;
+    VramLedger l;
+    l.usable = std::uint64_t{m.cards} * m.card_usable;
+    l.entries = {
+        {"dense_shared", m.dense_shared, "vram"},
+        {"drafter", m.drafter, "vram"},
+        {"active_kv", m.active_kv, "vram"},
+        {"graphs_prefill_staging", std::uint64_t{m.cards} * m.graphs_per_card, "vram"},
+        {"runtime", std::uint64_t{m.cards} * m.runtime_per_card, "vram"},
+    };
+    std::uint64_t fixed = 0;
+    for (const LedgerEntry& e : l.entries) {
+        fixed += e.bytes;
+    }
+    const std::string head = "memory: vram " + bytes_text(l.usable) + " (" + std::to_string(m.cards) + " cards): ";
+    if (fixed > l.usable) {
+        throw LedgerFailure(
+            head + "dense, Drafter, active KV, graphs and runtime need " + bytes_text(fixed) + ", more than the VRAM",
+            MemoryLedger{});
+    }
+    l.expert_cache = l.usable - fixed;
+    l.card_expert_cache = m.cards == 0 ? 0 : l.expert_cache / m.cards;
+    if (l.expert_cache < in.floor_bytes) {
+        throw LedgerFailure(
+            head + "the Expert Cache of " + bytes_text(l.expert_cache) + " is below its per-layer floors' " +
+                bytes_text(in.floor_bytes) + " (picks, spares and the massive pins); the fixed rows take " +
+                bytes_text(fixed),
+            MemoryLedger{});
+    }
+    return l;
+}
+
+void check_exclusive_residency(const VramLedger& vram, const MemoryLedger& host, std::uint64_t routed_expert_bytes) {
+    // The reserve-floor slots never hold a resident Host Variant (the Fill stops each class at slots − reserve_floor).
+    std::uint64_t host_bytes = host.host.classes.empty() ? host.host.bytes : 0;
+    for (const placement::HostClass& c : host.host.classes) {
+        host_bytes += std::uint64_t{c.slots - std::min(c.slots, c.reserve_floor)} * c.slot_bytes;
+    }
+    if (vram.expert_cache + host_bytes < routed_expert_bytes) {
+        throw LedgerFailure(
+            "memory: cap " + bytes_text(host.cap) + " (" + cap_source_name(host.cap_source) + "): the Expert Cache's " +
+                bytes_text(vram.expert_cache) + " and the Host Cache's " + bytes_text(host_bytes) +
+                " fall short of the Routed Experts' " + bytes_text(routed_expert_bytes) + " for exclusive residency" +
+                "; raise memory.cap_mib or RLIMIT_MEMLOCK",
+            host);
+    }
 }
 
 namespace {

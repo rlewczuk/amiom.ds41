@@ -169,3 +169,14 @@ target_link_libraries(test_prefill_coalescing_device
 amiom_add_test(NAME device_prefill_coalescing
                COMMAND test_prefill_coalescing_device --test-suite=device
                LABEL device GPUS 1)
+
+# Pure-host exclusive 4x R9700 / 247 GiB memory ledger (WARM-START): links only amiom_engine (HIP-free).
+add_executable(test_memory_ledger_amd test_memory_ledger_amd.cpp)
+target_include_directories(test_memory_ledger_amd PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test_memory_ledger_amd
+    PRIVATE
+        amiom_test_main
+        amiom_engine
+)
+target_compile_definitions(test_memory_ledger_amd PRIVATE AMIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+amiom_add_test(NAME host_memory_ledger_amd COMMAND test_memory_ledger_amd --test-suite=memory_amd LABEL host)

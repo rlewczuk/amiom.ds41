@@ -102,6 +102,14 @@ LedgerInputs mxfp4_at(std::uint64_t cap) {
 
 std::uint64_t mxfp4_scratch(int rows) { return static_cast<std::uint64_t>(rows) * kMxfp4RowScratch; }
 
+// The THP Host Cache (WARM-START): the rest of the cap a Host Cache of at least `bytes` needs, `bytes` rounded up to
+// 2 MiB pages plus 8 B of page table per page (1/262,144), rounded up.
+std::uint64_t thp_cap(std::uint64_t bytes) {
+    constexpr std::uint64_t kPage = 2ULL << 20;
+    const std::uint64_t pages = (bytes + kPage - 1) / kPage * kPage;
+    return pages + (pages + 262'143) / 262'144;
+}
+
 std::uint64_t others_but_page_tables(const LedgerInputs& in) {
     const MemoryLedger l = split_memory(in, shipped());
     return total(l) - l.host.bytes - by_name(l).at("page_tables");
@@ -122,7 +130,7 @@ TEST_SUITE("memory") {
             {"session_state", 31'796'208},
             {"rocm_runtime_sysmem", 1'073'741'824},
             {"rocm_runtime_libraries", 81'000'000},
-            {"page_tables", 325'100'592},
+            {"page_tables", 1'025'072},
             {"page_cache_slab", 160'000'000},
             {"malloc_slack", 550'000'000},
             {"host_cache_metadata", 983'040},
@@ -134,7 +142,7 @@ TEST_SUITE("memory") {
             CHECK(l.entries[i].name == want[i].first);
             CHECK(l.entries[i].bytes == want[i].second);
         }
-        CHECK(l.host.bytes == 166'449'840'128);
+        CHECK(l.host.bytes == 166'773'915'648);
         CHECK(total(l) == kCap);
         CHECK(l.host.classes.empty());
         CHECK(l.region == 0);
@@ -150,8 +158,8 @@ TEST_SUITE("memory") {
         const MemoryLedger a = split_memory(column_a(), shipped());
         auto m = by_name(b);
         CHECK(m.at("session_state") == 46'366'208);
-        CHECK(m.at("page_tables") == 325'071'392);
-        CHECK(b.host.bytes == 166'435'299'328);
+        CHECK(m.at("page_tables") == 1'135'136);
+        CHECK(b.host.bytes == 166'759'235'584);
         CHECK(total(b) == kCap);
         auto ma = by_name(a);
         for (const char* same :
@@ -184,8 +192,8 @@ TEST_SUITE("memory") {
         in.host_form_scratch = 123'456'789;
         const MemoryLedger l = split_memory(in, shipped());
         CHECK(by_name(l).at("host_form_scratch") == 123'456'789);
-        CHECK(l.host.bytes % 4096 == 0);
-        CHECK(l.host.bytes == 166'326'624'256);
+        CHECK(l.host.bytes % (2ULL << 20) == 0);
+        CHECK(l.host.bytes == 166'650'183'680);
         CHECK(total(l) == kCap);
     }
 
@@ -202,7 +210,7 @@ TEST_SUITE("memory") {
         in.slot_bytes = iq2xs_slots();
         in.reserve_floor = 17;
         const MemoryLedger l = split_memory(in, shipped());
-        CHECK(l.host.bytes == 166'449'840'128);
+        CHECK(l.host.bytes == 166'773'915'648);
         CHECK(l.host.classes.size() == 7);
         CHECK(l.region == 150'309'363'712);
         CHECK(l.anonymous() == 153'018'373'008);
@@ -261,7 +269,7 @@ TEST_SUITE("memory") {
             }
             CHECK(
                 j.at("host_cache") ==
-                nlohmann::json{{"bytes", 166'449'840'128}, {"region", 0}, {"classes", nlohmann::json::array()}});
+                nlohmann::json{{"bytes", 166'773'915'648}, {"region", 0}, {"classes", nlohmann::json::array()}});
             CHECK(j.at("anonymous") == 2'709'009'296);
             CHECK(j.at("sweep_tokens") == 2'048);
             CHECK(j.size() == 6);
@@ -302,16 +310,16 @@ TEST_SUITE("memory") {
                 CHECK(f.ledger.entries.size() == 14);
             }
         }
-        // Decision 6: the Host Cache and the floors are multiples of 4096, so the smallest passing cap gives a Host
-        // Cache exactly at the floors, and 1 B less a Host Cache 4096 B below them.
+        // Decision 6, with WARM-START's THP Host Cache: the Host Cache is a multiple of 2 MiB, so the smallest passing
+        // cap gives a Host Cache of the floors rounded up to 2 MiB, and 1 B less a Host Cache 2 MiB lower, below them.
         LedgerInputs in = column_a();
         in.slot_bytes = iq2xs_slots();
         in.reserve_floor = 17;
-        const std::uint64_t at_floors = others_but_page_tables(in) + (kIq2xsFloors * 513 + 511) / 512;
+        const std::uint64_t at_floors = others_but_page_tables(in) + thp_cap(kIq2xsFloors);
         SUBCASE("a Host Cache exactly at the floors passes") {
             in.cap = at_floors;
             const MemoryLedger l = split_memory(in, shipped());
-            CHECK(l.host.bytes == kIq2xsFloors);
+            CHECK(l.host.bytes == (kIq2xsFloors + (2ULL << 20) - 1) / (2ULL << 20) * (2ULL << 20));
             REQUIRE(l.host.classes.size() == 7);
             for (const auto& c : l.host.classes) {
                 CHECK(c.slots == 17);
@@ -431,10 +439,10 @@ TEST_SUITE("memory") {
             LedgerInputs in = mxfp4_at(64 * kGiB);
             in.host_form_scratch = mxfp4_scratch(2'048);
             const std::uint64_t floors = 17 * kMxfp4Slot;
-            in.cap = others_but_page_tables(in) + (floors * 513 + 511) / 512;
+            in.cap = others_but_page_tables(in) + thp_cap(floors);
             const MemoryLedger l = resolve_sweep(std::nullopt, in, mxfp4_scratch, shipped(), true);
             CHECK(l.sweep_tokens == 2'048);
-            CHECK(l.host.bytes == floors);
+            CHECK(l.host.bytes == (floors + (2ULL << 20) - 1) / (2ULL << 20) * (2ULL << 20));
             CHECK_THROWS_AS(resolve_sweep(32'768, in, mxfp4_scratch, shipped(), true), LedgerFailure);
         }
     }
@@ -442,16 +450,16 @@ TEST_SUITE("memory") {
     TEST_CASE("resolve_prompt_cache: \"auto\" takes the slack less 1 GiB, else the fallback from the Host Cache") {
         constexpr std::uint64_t kMiB = 1ULL << 20;
         const auto entry_of = [](const MemoryLedger& l) { return by_name(l).at("prompt_cache_host"); };
-        SUBCASE("case A, IQ2_XS: 14,368 MiB of slack, the region unchanged") {
+        SUBCASE("case A, IQ2_XS: 14,677 MiB of slack, the region unchanged") {
             LedgerInputs in = column_a();
             in.slot_bytes = iq2xs_slots();
             in.reserve_floor = 17;
             const MemoryLedger without = split_memory(in, shipped());
-            CHECK(without.host.bytes - without.region == 16'140'476'416);
+            CHECK(without.host.bytes - without.region == 16'464'551'936);
             const auto [l, host] = resolve_prompt_cache(std::nullopt, in, shipped(), without);
-            CHECK(host.bytes == 14'368 * kMiB);
+            CHECK(host.bytes == 14'677 * kMiB);
             CHECK(host.source == PromptCacheSource::slack);
-            CHECK(entry_of(l) == 14'368 * kMiB);
+            CHECK(entry_of(l) == 14'677 * kMiB);
             CHECK(l.region == without.region);
             CHECK(total(l) == kCap);
             // Right after the per-Session host state (§ 10.8's table).
@@ -462,7 +470,7 @@ TEST_SUITE("memory") {
             CHECK((at + 1)->kind == "anonymous");
             const nlohmann::json event = l.event();
             CHECK(std::any_of(event["entries"].begin(), event["entries"].end(), [](const nlohmann::json& e) {
-                return e["name"] == "prompt_cache_host" && e["bytes"] == 14'368 * kMiB;
+                return e["name"] == "prompt_cache_host" && e["bytes"] == 14'677 * kMiB;
             }));
         }
         SUBCASE("a region that fills the Host Cache: the 1,024 MiB fallback from it") {
@@ -472,7 +480,7 @@ TEST_SUITE("memory") {
             CHECK(host.bytes == 1'024 * kMiB);
             CHECK(host.source == PromptCacheSource::host_cache);
             CHECK(entry_of(l) == 1'024 * kMiB);
-            CHECK(without.host.bytes - l.host.bytes >= kGiB * 512 / 513);
+            CHECK(without.host.bytes - l.host.bytes >= kGiB - (2ULL << 20));
             CHECK(l.region < without.region);
             CHECK(total(l) == 64 * kGiB);
         }
@@ -481,7 +489,7 @@ TEST_SUITE("memory") {
             in.slot_bytes = iq2xs_slots();
             in.reserve_floor = 17;
             const MemoryLedger at_cap = split_memory(in, shipped());
-            in.cap = others_but_page_tables(in) + ((at_cap.region + 3 * kGiB / 2) * 513 + 511) / 512;
+            in.cap = others_but_page_tables(in) + thp_cap(at_cap.region + 3 * kGiB / 2);
             const MemoryLedger without = split_memory(in, shipped());
             REQUIRE(without.region == at_cap.region);
             REQUIRE(without.host.bytes - without.region > kGiB + kGiB / 4);
@@ -503,7 +511,7 @@ TEST_SUITE("memory") {
         SUBCASE("a Host Cache 512 MiB above its floors: \"auto\" keeps the split without the entry; a set N fails") {
             LedgerInputs in = mxfp4_at(64 * kGiB);
             const std::uint64_t floors = 17 * kMxfp4Slot;
-            in.cap = others_but_page_tables(in) + ((floors + kGiB / 2) * 513 + 511) / 512;
+            in.cap = others_but_page_tables(in) + thp_cap(floors + kGiB / 2);
             const MemoryLedger without = split_memory(in, shipped());
             REQUIRE(without.host.bytes >= floors);
             REQUIRE(without.host.bytes < floors + kGiB);

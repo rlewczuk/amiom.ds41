@@ -44,6 +44,17 @@ public:
     // Adds 1 per pick to the learned counts (nothing with shipped_only).
     void count(const LayerStep&);
 
+    // The 80/20 refresh (src.ref/project-maya/docs/DS4_PROFILE_REFRESH.md): per layer whose recent total R is > 0,
+    // counts become recent[e] + round(hist[e] · (R · (1 − w) / w) / H), H the layer's historical total, rounded half
+    // up and saturating at UINT64_MAX: the historical prior normalized to (1 − w) / w of the recent total (1/4 at the
+    // default w = 0.8), so recent and prior weigh w : 1 − w and the recent count scale is kept. A layer with H = 0
+    // takes the recent counts alone; a layer with R = 0 keeps its historical counts. The blend replaces counts(), and
+    // the learned counts become the blend itself, the shipped prior included: save() writes them with source
+    // "learned+shipped", and load() takes such a learned file as counts() without adding the shipped counts again,
+    // so the blend survives restarts (counts() == learned, else shipped + learned). std::invalid_argument when w is
+    // not in (0, 1] or the dimensions differ.
+    void refresh_80_20(const UsageProfile& recent, float recent_weight = 0.8f);
+
     // Writes <learned>.tmp, fsyncs it and renames it over <learned>. Does nothing
     // and returns true with read_only or shipped_only. On failure: a warning,
     // false, and the old file left intact.
@@ -56,7 +67,8 @@ private:
     std::uint32_t k_ = 0;
     std::string model_;
     std::vector<std::uint64_t> learned_;   // layer-major
-    std::vector<std::uint64_t> combined_;  // what counts() returns
+    std::vector<std::uint64_t> combined_;  // what counts() returns: learned_ + (shipped, unless learned_has_shipped_)
+    bool learned_has_shipped_ = false;     // learned_ holds the shipped prior too (after refresh_80_20)
     std::uint64_t learned_tokens_ = 0;
 };
 

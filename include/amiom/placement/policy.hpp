@@ -17,6 +17,7 @@ namespace amiom::placement {
 
 struct Config;
 class UsageProfile;
+struct WarmStartConfig;  // warm_start.hpp
 
 // Prefetch ids (the fill's and the prefetches') count up from here; Promotion ids from 1 stay below it, so an id
 // tells its cache, and Promotion ids do not depend on the Host budget.
@@ -56,6 +57,8 @@ struct LayerTiming {  // MOE's measured layer times, recorded by TraceRecorder
 };
 
 struct CardBudget {  // one Expert Cache; its card index is its position in Budgets::cards
+    // The Expert Cache's bytes alone: on the 4x R9700 engine::split_vram's card_expert_cache, the Drafter (DSpark),
+    // dense weights, KV, graphs and runtime already left out; no policy takes anything more off.
     std::uint64_t cache_bytes;
     std::vector<std::uint64_t> slot_bytes;  // per layer
 };
@@ -79,7 +82,7 @@ struct Drive {                 // one drive pool of the reader (§ 10.4)
 struct Budgets {
     // The Coded Pack's expert.layers and .count, and its picks per token (k, config.inference's n_activated_experts).
     std::uint16_t layers = 0, experts = 0, picks = 0;
-    std::vector<CardBudget> cards;  // one in v1
+    std::vector<CardBudget> cards;  // 1, or 4 (EP4 inside TP4: each card owns whole experts)
     HostBudget host{};
     std::vector<Drive> drives{};
 };
@@ -158,19 +161,29 @@ struct Placement {
 
 // Contract violations throw: an unknown or repeated Result id, or tick()/observe()
 // before initial(), std::logic_error; a layer or expert out of range, a step whose
-// picks are not tokens · picks, budgets with other than one card, or a profile whose
+// picks are not tokens · picks, budgets with other than 1 or 4 cards, or a profile whose
 // layers or experts differ from the budgets', std::invalid_argument.
 class Policy {
 public:
     virtual ~Policy() = default;
     virtual std::string_view name() const = 0;
-    // Resets all state; Promotion ids restart at 1.
+    // Resets all state; Promotion ids restart at 1 (across all cards, in load order). The legacy start: Strata's slot
+    // arithmetic on each card's budget, no pins, the Host Cache fill in rank order.
     virtual Placement initial(const Budgets&, const UsageProfile&) = 0;
+    // The warm start (warm_start.hpp): allocate_marginal_utility_slots' slot counts, the pinned massive experts first
+    // in each layer (never a swap's victim), the Hot Experts striped over the cards, and the expert-major fill.
+    // std::logic_error for a Policy without one.
+    Placement initial(const Budgets& b, const UsageProfile& p, const WarmStartConfig& w) {
+        return initial_warm(b, p, w);
+    }
     virtual void observe(const LayerStep&) = 0;
     virtual Decisions tick(const Tick&) = 0;
     // Per (layer, expert), layer-major, valid until the next tick() or initial(): the Host Cache's wave reuse order.
     // Empty: the Policy has no heat of its own, and the Host Cache keeps the scaled Usage Profile.
     virtual std::span<const float> heat() const { return {}; }
+
+protected:
+    virtual Placement initial_warm(const Budgets&, const UsageProfile&, const WarmStartConfig&);
 };
 
 // The policy that `placement.policy` names.

@@ -6,6 +6,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -22,6 +24,8 @@ namespace {
 
 constexpr std::size_t kHeaderBytes = 128;
 constexpr const char* kModel = "DeepSeek-V4.1-Flash-1017";
+// The source of a learned file written after refresh_80_20: its counts already hold the shipped prior.
+constexpr const char* kLearnedWithShipped = "learned+shipped";
 
 template <typename T>
 T get(const std::vector<std::uint8_t>& b, std::size_t off) {
@@ -44,6 +48,7 @@ struct ProfileData {
     std::uint32_t k = 0;
     std::uint64_t tokens = 0;
     std::string model;
+    std::string source;
     std::uint16_t layers = 0, experts = 0;  // the rows used
     std::vector<std::uint64_t> counts;      // rows 0…layers−1, layer-major
 };
@@ -102,6 +107,7 @@ std::optional<ProfileData> read_profile(
     ProfileData d;
     d.k = get<std::uint32_t>(b, 28);
     d.tokens = get<std::uint64_t>(b, 32);
+    d.source = text(b, 40, 56);
     d.model = text(b, 96, 32);
     d.layers = static_cast<std::uint16_t>(use_layers);
     d.experts = static_cast<std::uint16_t>(use_experts);
@@ -168,8 +174,13 @@ UsageProfile UsageProfile::load(const ProfileOptions& options) {
         if (learned) {
             p.learned_ = std::move(learned->counts);
             p.learned_tokens_ = learned->tokens;
-            for (std::size_t i = 0; i < p.combined_.size(); ++i) {
-                p.combined_[i] += p.learned_[i];
+            p.learned_has_shipped_ = learned->source == kLearnedWithShipped;
+            if (p.learned_has_shipped_) {
+                p.combined_ = p.learned_;
+            } else {
+                for (std::size_t i = 0; i < p.combined_.size(); ++i) {
+                    p.combined_[i] += p.learned_[i];
+                }
             }
         } else if (!reason.empty()) {
             warn("learned usage profile ignored", options.learned, reason);
@@ -208,6 +219,46 @@ void UsageProfile::count(const LayerStep& step) {
     }
 }
 
+void UsageProfile::refresh_80_20(const UsageProfile& recent, float recent_weight) {
+    if (!(recent_weight > 0.0f && recent_weight <= 1.0f)) {
+        throw std::invalid_argument(
+            "usage profile: refresh weight " + std::to_string(recent_weight) + " outside (0, 1]");
+    }
+    if (recent.layers_ != layers_ || recent.experts_ != experts_) {
+        throw std::invalid_argument(
+            "usage profile: refresh with " + std::to_string(recent.layers_) + " x " + std::to_string(recent.experts_) +
+            " experts, the profile has " + std::to_string(layers_) + " x " + std::to_string(experts_));
+    }
+    // The weight in millionths, so 0.8f is 4/5 exactly and the prior is a quarter of the recent total.
+    const long double num = std::round((1.0L - static_cast<long double>(recent_weight)) * 1e6L);
+    const long double den = std::round(static_cast<long double>(recent_weight) * 1e6L);
+    constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+    for (std::size_t l = 0; l < layers_; ++l) {
+        const std::size_t row = l * experts_;
+        unsigned __int128 rt = 0, ht = 0;
+        for (std::size_t e = 0; e < experts_; ++e) {
+            rt += recent.combined_[row + e];
+            ht += combined_[row + e];
+        }
+        if (rt == 0) {
+            continue;  // nothing recent: the historical counts stay
+        }
+        const long double prior = static_cast<long double>(rt) * num / den;  // the prior's total
+        for (std::size_t e = 0; e < experts_; ++e) {
+            unsigned __int128 v = recent.combined_[row + e];
+            if (ht != 0) {
+                const long double share =
+                    static_cast<long double>(combined_[row + e]) * prior / static_cast<long double>(ht);
+                const long double rounded = std::floor(share + 0.5L);
+                v += rounded >= static_cast<long double>(kMax) ? kMax : static_cast<std::uint64_t>(rounded);
+            }
+            combined_[row + e] = v > kMax ? kMax : static_cast<std::uint64_t>(v);
+        }
+    }
+    learned_ = combined_;
+    learned_has_shipped_ = true;
+}
+
 bool UsageProfile::save() const {
     if (options_.read_only || options_.shipped_only) {
         return true;
@@ -223,7 +274,8 @@ bool UsageProfile::save() const {
     put<std::uint32_t>(b, 24, 1);
     put<std::uint32_t>(b, 28, k_);
     put<std::uint64_t>(b, 32, learned_tokens_);
-    std::memcpy(b.data() + 40, "learned", 7);
+    const std::string source = learned_has_shipped_ ? kLearnedWithShipped : "learned";
+    std::memcpy(b.data() + 40, source.data(), source.size());
     const std::string model = model_.empty() ? kModel : model_;
     std::memcpy(b.data() + 96, model.data(), std::min<std::size_t>(model.size(), 32));
     std::memcpy(b.data() + kHeaderBytes, learned_.data(), cells * 8);

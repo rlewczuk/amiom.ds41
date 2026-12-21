@@ -52,3 +52,12 @@ amiom_add_test(NAME host_placement_properties COMMAND test_placement --test-suit
 amiom_add_test(NAME host_placement_perf COMMAND test_placement --test-suite=perf LABEL host)
 set_tests_properties(host_placement_perf PROPERTIES RUN_SERIAL TRUE)  # alone under ctest -j: its bound
 amiom_add_test(NAME host_placement_sweep COMMAND test_placement --test-suite=sweep LABEL host)
+
+# The warm start: massive pins, EP4 placement, the marginal-utility allocator, the expert-major fill, the 80/20 refresh.
+add_executable(test_warm_start placement_test.hpp test_warm_start.cpp)
+target_link_libraries(test_warm_start PRIVATE amiom_test_main amiom_placement)
+target_compile_definitions(test_warm_start
+    PRIVATE
+        AMIOM_SHIPPED_PROFILE="${PROJECT_SOURCE_DIR}/data/usage-profile/usage-profile.shipped"
+)
+amiom_add_test(NAME host_warm_start COMMAND test_warm_start LABEL host)

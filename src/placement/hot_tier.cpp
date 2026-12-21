@@ -14,30 +14,47 @@
 
 namespace amiom::placement::detail {
 
-CardPlacement HotTier::initial(const Budgets& budgets, const UsageProfile& profile) {
-    InitialPlacement p = place(budgets, profile, config_.heat_scale, true);
+std::vector<CardPlacement> HotTier::initial(
+    const Budgets& budgets, const UsageProfile& profile, const WarmStartConfig* warm) {
+    InitialPlacement p = place_for(budgets, profile, config_.heat_scale, true, warm);
     layers_ = budgets.layers;
     experts_ = budgets.experts;
     picks_ = budgets.picks;
+    cards_ = p.cards.size();
     heat_ = std::move(p.heat);
+    pinned_ = std::move(p.pinned);
+    card_.assign(heat_.size(), kNoCard);
     hot_.assign(heat_.size(), 0);  // Cold until its load's Result
     hot_list_.assign(layers_, {});
-    spare_ = p.placement.spare;
+    spare_.assign(layers_, 0);
+    card_spare_.assign(std::size_t{layers_} * cards_, 0);
+    for (std::size_t c = 0; c < cards_; ++c) {
+        for (std::size_t l = 0; l < layers_; ++l) {
+            card_spare_[l * cards_ + c] = p.cards[c].spare[l];
+            spare_[l] |= p.cards[c].spare[l];
+        }
+    }
     empty_.assign(layers_, 0);
+    card_empty_.assign(std::size_t{layers_} * cards_, 0);
     loads_left_.assign(layers_, 0);
     pending_.assign(layers_, 0);
     candidates_.assign(layers_, {});
     chunk_picks_.assign(experts_, 0);
     chunk_on_cpu_.assign(experts_, 0);
     promotions_.clear();
-    for (const Promotion& load : p.placement.loads) {
-        promotions_[load.id] = {load.layer, load.expert, -1, true};
-        ++loads_left_[load.layer];
+    std::size_t loads = 0;
+    for (const CardPlacement& c : p.cards) {
+        for (const Promotion& load : c.loads) {
+            promotions_[load.id] = {load.layer, load.expert, -1, true, load.card};
+            card_[std::size_t{load.layer} * experts_ + static_cast<std::size_t>(load.expert)] = load.card;
+            ++loads_left_[load.layer];
+        }
+        loads += c.loads.size();
     }
     inflight_.clear();
     counter_ = 0;
-    next_id_ = static_cast<std::uint32_t>(p.placement.loads.size()) + 1;
-    return std::move(p.placement);
+    next_id_ = static_cast<std::uint32_t>(loads) + 1;
+    return std::move(p.cards);
 }
 
 void HotTier::observe(const char* who, const LayerStep& step) {
@@ -135,6 +152,8 @@ HotTier::ApplyResult HotTier::apply(const char* who, const Result& r) {
             return {p.layer, p.expert, -1};
         }
         ++empty_[p.layer];
+        ++card_empty_[std::size_t{p.layer} * cards_ + p.card];
+        card_[row + static_cast<std::size_t>(p.expert)] = kNoCard;
         return {p.layer, -1, -1};
     }
     // L7023-7078: a done swap makes `in` Hot and `out` Cold (its slot is the new spare); a failed
@@ -145,9 +164,11 @@ HotTier::ApplyResult HotTier::apply(const char* who, const Result& r) {
         return {p.layer, -1, -1};
     }
     hot_[row + static_cast<std::size_t>(p.expert)] = 1;
+    card_[row + static_cast<std::size_t>(p.expert)] = p.card;
     std::vector<Expert>& hl = hot_list_[p.layer];
     if (p.replaces >= 0) {
         hot_[row + static_cast<std::size_t>(p.replaces)] = 0;
+        card_[row + static_cast<std::size_t>(p.replaces)] = kNoCard;
         if (const auto hit = std::find(hl.begin(), hl.end(), p.replaces); hit != hl.end()) {
             *hit = p.expert;
         } else {
@@ -155,6 +176,7 @@ HotTier::ApplyResult HotTier::apply(const char* who, const Result& r) {
         }
     } else {
         --empty_[p.layer];
+        --card_empty_[std::size_t{p.layer} * cards_ + p.card];
         hl.push_back(p.expert);
     }
     return {p.layer, p.expert, p.replaces};
@@ -173,8 +195,8 @@ bool HotTier::decay(std::uint32_t tokens) {
 }
 
 Promotion HotTier::promote(const Swap& s) {
-    const Promotion p{next_id_++, s.layer, s.candidate, s.victim};
-    promotions_[p.id] = {s.layer, s.candidate, s.victim, false};
+    const Promotion p{next_id_++, s.layer, s.candidate, s.victim, s.card};
+    promotions_[p.id] = {s.layer, s.candidate, s.victim, false, s.card};
     pending_[s.layer] = 1;
     inflight_.push_back({p.id, s.layer, s.candidate, s.victim});
     return p;

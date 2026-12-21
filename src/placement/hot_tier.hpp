@@ -13,6 +13,7 @@
 
 #include "amiom/placement/config.hpp"
 #include "amiom/placement/policy.hpp"
+#include "amiom/placement/warm_start.hpp"
 
 namespace amiom::placement::detail {
 
@@ -26,8 +27,9 @@ public:
     struct Swap {
         std::uint16_t layer;
         Expert candidate;
-        Expert victim;  // -1: an empty slot
-        float gain;     // heat_c − (heat_v · margin + bonus), in float; > 0
+        Expert victim;          // -1: an empty slot
+        float gain;             // heat_c − (heat_v · margin + bonus), in float; > 0
+        std::uint8_t card = 0;  // the victim's card, or the lowest card with an empty slot in the layer
     };
     struct InFlight {  // a swap without its Result
         std::uint32_t id;
@@ -38,8 +40,9 @@ public:
 
     explicit HotTier(const StrataConfig& config) : config_(config) {}
 
-    // Resets the tier: slot counts, initial loads (ids from 1) and the profile heat. `who` names the policy in errors.
-    CardPlacement initial(const Budgets&, const UsageProfile&);
+    // Resets the tier: slot counts, initial loads (ids from 1) and the profile heat, on 1 or 4 cards; with `warm`, the
+    // warm start's slot counts and pinned massive experts, which are never a swap's victim.
+    std::vector<CardPlacement> initial(const Budgets&, const UsageProfile&, const WarmStartConfig* warm = nullptr);
     void observe(const char* who, const LayerStep&);
     // A Promotion id's Result; returns its layer and any promoted/demoted experts. std::logic_error naming `who` when
     // the id is unknown or repeated.
@@ -48,8 +51,9 @@ public:
     bool decay(std::uint32_t tokens);
 
     // The layer's swap, or none: the hottest Cold CPU hit of this tick that `accept(expert)` passes (the first on
-    // ties), with a spare, no swap pending and no initial load outstanding, against the coldest Hot Expert (an empty
-    // slot first, as heat 0), if heat_c > heat_v · margin + bonus. Clears the layer's hits either way.
+    // ties), with a spare, no swap pending and no initial load outstanding, against the coldest Hot Expert that is not
+    // pinned and whose card keeps a spare in the layer (an empty slot first, as heat 0), if heat_c > heat_v · margin +
+    // bonus. The swap's Promotion goes to the victim's card. Clears the layer's hits either way.
     template <class Accept>
     std::optional<Swap> eligible(std::uint16_t layer, Accept&& accept);
     std::optional<Swap> eligible(std::uint16_t layer) {
@@ -66,6 +70,15 @@ public:
         return std::span<const float>(heat_).subspan(std::size_t{layer} * experts_, experts_);
     }
     std::span<const Expert> hot_experts(std::uint16_t layer) const { return hot_list_[layer]; }
+    bool pinned(std::uint16_t layer, Expert e) const { return pinned_[std::size_t{layer} * experts_ + e] != 0; }
+    std::span<const std::uint8_t> pinned() const { return pinned_; }  // per (layer, expert), layer-major: 1 = pinned
+    std::span<const std::uint8_t> pinned(std::uint16_t layer) const {
+        return std::span<const std::uint8_t>(pinned_).subspan(std::size_t{layer} * experts_, experts_);
+    }
+    // The card holding (or loading) an initial load or a Hot Expert; kNoCard: none.
+    static constexpr std::uint8_t kNoCard = 0xFF;
+    std::uint8_t card(std::uint16_t layer, Expert e) const { return card_[std::size_t{layer} * experts_ + e]; }
+    std::size_t cards() const { return cards_; }
     std::span<const InFlight> inflight() const { return inflight_; }
     std::uint16_t layers() const { return layers_; }
     std::uint16_t experts() const { return experts_; }
@@ -76,6 +89,7 @@ private:
         Expert expert;
         Expert replaces;
         bool load;  // an initial load, not a swap
+        std::uint8_t card;
     };
     void observe_rows(std::uint16_t layer, Phase, std::span<const Expert>, std::span<const std::uint8_t> on_device);
 
@@ -84,8 +98,13 @@ private:
     std::vector<float> heat_;                             // layer-major
     std::vector<std::uint8_t> hot_;              // layer-major: 1 = Hot Expert (its Promotion's Result was done)
     std::vector<std::vector<Expert>> hot_list_;  // per layer: its Hot Experts (in no order)
-    std::vector<std::uint8_t> spare_;
+    std::size_t cards_ = 1;
+    std::vector<std::uint8_t> card_;               // per (layer, expert): its card while loading or Hot, else kNoCard
+    std::vector<std::uint8_t> pinned_;             // per (layer, expert): 1 = a pinned massive expert
+    std::vector<std::uint8_t> spare_;              // per layer: some card keeps a spare
+    std::vector<std::uint8_t> card_spare_;         // per (layer, card): the card keeps a spare in the layer
     std::vector<std::uint16_t> empty_;             // slots left empty by failed loads, per layer
+    std::vector<std::uint16_t> card_empty_;        // the same per (layer, card)
     std::vector<std::uint16_t> loads_left_;        // initial loads without a Result, per layer
     std::vector<std::uint8_t> pending_;            // one swap in flight, per layer
     std::vector<std::vector<Expert>> candidates_;  // per layer, this tick's CPU picks in order
@@ -117,8 +136,14 @@ std::optional<HotTier::Swap> HotTier::eligible(std::uint16_t l, Accept&& accept)
     }
     float cold_heat = 0.0f;  // ttiom: an empty slot is a Hot Expert of heat 0, chosen first
     int cold = -1;
+    std::uint8_t card = 0;
     if (empty_[l] == 0) {
+        const std::uint8_t* pinned = pinned_.data() + std::size_t{l} * experts_;
+        const std::uint8_t* where = card_.data() + std::size_t{l} * experts_;
         for (const Expert e : hot_list_[l]) {  // the coldest Hot Expert, the lowest id on ties
+            if (pinned[e] != 0 || card_spare_[std::size_t{l} * cards_ + where[e]] == 0) {
+                continue;  // a pin is never a victim; nor is an expert of a card without a spare
+            }
             if (cold < 0 || heat[e] < cold_heat || (heat[e] == cold_heat && e < cold)) {
                 cold = e;
                 cold_heat = heat[e];
@@ -127,12 +152,17 @@ std::optional<HotTier::Swap> HotTier::eligible(std::uint16_t l, Accept&& accept)
         if (cold < 0) {
             return std::nullopt;
         }
+        card = where[cold];
+    } else {
+        while (card_empty_[std::size_t{l} * cards_ + card] == 0) {
+            ++card;
+        }
     }
     const float bar = cold_heat * config_.margin + config_.bonus;
     if (!(heat[best] > bar)) {  // L7097, in float
         return std::nullopt;
     }
-    return Swap{l, static_cast<Expert>(best), static_cast<Expert>(cold), heat[best] - bar};
+    return Swap{l, static_cast<Expert>(best), static_cast<Expert>(cold), heat[best] - bar, card};
 }
 
 }  // namespace amiom::placement::detail

@@ -72,6 +72,13 @@ struct MemoryLedger {
     nlohmann::json event() const;      // the memory_ledger event's fields, without type and t
 };
 
+// The THP Host Cache's page size and its page tables' share: 8 B per 2 MiB page, 1/262,144 of the Host Cache.
+inline constexpr std::uint64_t kThpPage = 2ULL << 20;
+inline constexpr std::uint64_t kThpPageTableUnits = 262'144;
+// The rest of the cap (after the other entries) that split_memory needs for a Host Cache of at least `host_bytes`:
+// host_bytes rounded up to 2 MiB, plus its page tables.
+std::uint64_t thp_cap_for(std::uint64_t host_bytes);
+
 // The ledger that failed (no classes) and the startup message, which starts "memory: cap <cap> B (<source>): ".
 struct LedgerFailure : std::runtime_error {
     LedgerFailure(const std::string& message, MemoryLedger l) : std::runtime_error(message), ledger(std::move(l)) {}
@@ -116,5 +123,36 @@ PromptCacheLedger resolve_prompt_cache(
     std::optional<std::uint64_t> mib, LedgerInputs in, const placement::UsageProfile&, const MemoryLedger& without);
 
 const char* cap_source_name(CapSource);
+
+// The VRAM ledger (017-AMD-DS41/PLACEMENT-AND-STREAMING/WARM-START), beside the host one: the cards' usable VRAM split
+// once at startup into fixed rows and the Expert Cache, the remainder. Its constants (research/hardware-and-capacity.md
+// §§ 2-3; DeepSeek's in src/models/deepseek/model.cpp vram_ledger()), in bytes:
+struct VramModel {
+    std::uint32_t cards = 4;                      // R9700s, EP4 inside TP4
+    std::uint64_t card_usable = 33'554'432'000;   // 31.25 GiB of each card's 32 GiB
+    std::uint64_t dense_shared = 9'840'000'000;   // dense, shared experts, router, mHC, embed, LM head (TP4-split)
+    std::uint64_t drafter = 7'940'000'000;        // DSpark mtp.0..2: the Drafter reserve's one owner (not Expert Cache)
+    std::uint64_t active_kv = 3'758'096'384;      // 3.5 GiB: the active sets of the 3x Prompt Cache KV
+    std::uint64_t graphs_per_card = 4ULL << 30;   // graphs, prefill scratch and Promotion staging
+    std::uint64_t runtime_per_card = 1ULL << 30;  // HIP context, code objects, library workspaces
+};
+struct VramLedgerInputs {
+    VramModel model{};
+    std::uint64_t floor_bytes = 0;  // the Expert Cache's per-layer floors (picks + spares + pins) x slot bytes
+};
+struct VramLedger {
+    std::uint64_t usable = 0;             // cards x card_usable
+    std::vector<LedgerEntry> entries;     // the fixed rows, kind "vram", in VramModel's order
+    std::uint64_t expert_cache = 0;       // the remainder: the Expert Cache pool across the cards
+    std::uint64_t card_expert_cache = 0;  // expert_cache / cards: placement::CardBudget::cache_bytes as is
+};
+// Throws LedgerFailure (its ledger empty) when the fixed rows exceed the usable VRAM or the remainder is below
+// floor_bytes; the message starts "memory: vram <usable> B (<cards> cards): ".
+VramLedger split_vram(const VramLedgerInputs&);
+// Exclusive residency (no full-host mirror): the Expert Cache and the Host Cache's resident slots, Σ (slots −
+// reserve_floor) · slot_bytes over its classes (its bytes without classes), together hold every Routed Expert once.
+// Throws LedgerFailure (carrying `host`) when they fall short of routed_expert_bytes; the message starts as
+// split_memory's.
+void check_exclusive_residency(const VramLedger&, const MemoryLedger& host, std::uint64_t routed_expert_bytes);
 
 }  // namespace amiom::engine

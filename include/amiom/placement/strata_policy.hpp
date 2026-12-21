@@ -27,6 +27,7 @@ public:
     explicit StrataPolicy(const StrataConfig& config = {});
     ~StrataPolicy() override;
     std::string_view name() const override { return "strata"; }
+    using Policy::initial;
     Placement initial(const Budgets&, const UsageProfile&) override;
     void observe(const LayerStep&) override;
     Decisions tick(const Tick&) override;
@@ -34,7 +35,11 @@ public:
     // The float32 heat per (layer, expert), layer-major; empty before initial().
     std::span<const float> heat() const override;
 
+protected:
+    Placement initial_warm(const Budgets&, const UsageProfile&, const WarmStartConfig&) override;
+
 private:
+    Placement start(const Budgets&, const UsageProfile&, const WarmStartConfig*);
     std::unique_ptr<detail::HotTier> tier_;
     bool started_ = false;
     std::vector<std::uint8_t> host_outstanding_;  // by id - kFirstPrefetchId: 1 while the fill load has no Result
@@ -47,12 +52,17 @@ class StaticPolicy final : public Policy {
 public:
     explicit StaticPolicy(const StrataConfig& config = {});
     std::string_view name() const override { return "static"; }
+    using Policy::initial;
     Placement initial(const Budgets&, const UsageProfile&) override;
     void observe(const LayerStep&) override;
     Decisions tick(const Tick&) override;
     std::span<const float> heat() const override { return heat_; }  // the scaled profile
 
+protected:
+    Placement initial_warm(const Budgets&, const UsageProfile&, const WarmStartConfig&) override;
+
 private:
+    Placement start(const Budgets&, const UsageProfile&, const WarmStartConfig*);
     StrataConfig config_;
     bool started_ = false;
     std::uint16_t layers_ = 0, experts_ = 0, picks_ = 0;  // the budgets'

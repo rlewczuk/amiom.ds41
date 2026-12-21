@@ -18,6 +18,7 @@
 
 #include "hot_tier.hpp"
 #include "amiom/placement/usage_profile.hpp"
+#include "amiom/placement/warm_start.hpp"
 
 namespace amiom::placement {
 
@@ -39,11 +40,16 @@ std::uint64_t saturating_mul(std::uint64_t a, std::uint64_t b) {
         "TieredPolicy: transient (" + std::to_string(t.layer) + ", " + std::to_string(t.expert) + ") " + why);
 }
 
-// The tail rule (§ 10.2, tiered, rule 7): the `keep` coldest experts of `hot` (plus `add` >= 0, skipping `skip`), by
-// heat `h`, the lowest id on ties; -1: none. Step 5 sets the tails by it and G2 charges the tails after a swap by it,
-// so the two agree by construction.
+// The tail rule (§ 10.2, tiered, rule 7): the `keep` coldest experts of `hot` (plus `add` >= 0, skipping `skip` and
+// the experts `pinned` marks, which are never demoted), by heat `h`, the lowest id on ties; -1: none. Step 5 sets the
+// tails by it and G2 charges the tails after a swap by it, so the two agree by construction.
 std::array<Expert, kMaxTails> coldest_hot(
-    std::span<const float> h, std::span<const Expert> hot, std::size_t keep, Expert add = -1, Expert skip = -1) {
+    std::span<const float> h,
+    std::span<const Expert> hot,
+    std::span<const std::uint8_t> pinned,
+    std::size_t keep,
+    Expert add = -1,
+    Expert skip = -1) {
     std::array<Expert, kMaxTails> out{-1, -1};
     if (keep == 0) {
         return out;
@@ -60,7 +66,7 @@ std::array<Expert, kMaxTails> coldest_hot(
         }
     };
     for (const Expert e : hot) {
-        if (e != skip) {
+        if (e != skip && pinned[e] == 0) {
             consider(e);
         }
     }
@@ -247,7 +253,15 @@ TieredPolicy::~TieredPolicy() = default;
 std::span<const float> TieredPolicy::heat() const { return tier_->heat(); }
 
 Placement TieredPolicy::initial(const Budgets& budgets, const UsageProfile& profile) {
-    Placement out{.cards = {tier_->initial(budgets, profile)}};
+    return start(budgets, profile, nullptr);
+}
+
+Placement TieredPolicy::initial_warm(const Budgets& budgets, const UsageProfile& profile, const WarmStartConfig& warm) {
+    return start(budgets, profile, &warm);
+}
+
+Placement TieredPolicy::start(const Budgets& budgets, const UsageProfile& profile, const WarmStartConfig* warm) {
+    Placement out{.cards = tier_->initial(budgets, profile, warm)};
     Impl& m = *m_;
     m = Impl{};
     m.layers = budgets.layers;
@@ -288,13 +302,20 @@ Placement TieredPolicy::initial(const Budgets& budgets, const UsageProfile& prof
             gates_ = gates_ || room < count[c];
         }
         // The fill (rule 3): the rank over the records that are not initial loads plus each layer's tail_keep
-        // coldest initial loads, per class up to slots - floor; then the other initial loads, coldest first.
+        // coldest initial loads, per class up to slots - floor; then the other initial loads, coldest first. Pinned
+        // loads are never demoted, so they are neither tails nor filled; the warm start fills expert-major.
         const std::span<const float> heat = tier_->heat();
         std::vector<std::uint8_t> skip(records, 0);
         std::vector<std::vector<std::uint32_t>> loads(m.layers);
-        for (const Promotion& p : out.cards[0].loads) {
-            skip[m.index(p.layer, p.expert)] = 1;
-            loads[p.layer].push_back(static_cast<std::uint32_t>(m.index(p.layer, p.expert)));
+        const std::span<const std::uint8_t> pinned = tier_->pinned();
+        for (const CardPlacement& card : out.cards) {
+            for (const Promotion& p : card.loads) {
+                const std::size_t r = m.index(p.layer, p.expert);
+                skip[r] = 1;
+                if (pinned[r] == 0) {
+                    loads[p.layer].push_back(static_cast<std::uint32_t>(r));
+                }
+            }
         }
         const auto colder = [&](std::uint32_t a, std::uint32_t b) {
             return heat[a] != heat[b] ? heat[a] < heat[b] : a < b;
@@ -310,7 +331,8 @@ Placement TieredPolicy::initial(const Budgets& budgets, const UsageProfile& prof
                 }
             }
         }
-        out.host_loads = host_loads(host, heat, skip, m.experts);
+        out.host_loads = warm == nullptr ? host_loads(host, heat, skip, m.experts)
+                                         : expert_major_fill_order(host, heat, skip, m.layers, m.experts);
         std::vector<std::uint32_t> used(m.classes.size(), 0);
         for (const Prefetch& p : out.host_loads) {
             ++used[m.record_class[m.index(p.layer, p.expert)]];
@@ -475,7 +497,7 @@ Decisions TieredPolicy::tick(const Tick& tick) {
             }
             m.tails_dirty[l] = 0;
             const std::array<Expert, kMaxTails> next =
-                coldest_hot(tier_->heat(l), tier_->hot_experts(l), config_.tail_keep);
+                coldest_hot(tier_->heat(l), tier_->hot_experts(l), tier_->pinned(l), config_.tail_keep);
             std::array<Expert, kMaxTails>& prev = m.tails[l];
             const auto in = [](const std::array<Expert, kMaxTails>& a, Expert e) {
                 return e >= 0 && (a[0] == e || a[1] == e);
@@ -699,7 +721,12 @@ Decisions TieredPolicy::tick(const Tick& tick) {
             const std::uint64_t own = m.feed ? 0 : m.swap_bytes[s.layer];
             std::uint64_t cost = own;
             const std::array<Expert, kMaxTails> after = coldest_hot(
-                tier_->heat(s.layer), tier_->hot_experts(s.layer), config_.tail_keep, s.candidate, s.victim);
+                tier_->heat(s.layer),
+                tier_->hot_experts(s.layer),
+                tier_->pinned(s.layer),
+                config_.tail_keep,
+                s.candidate,
+                s.victim);
             for (const Expert e : after) {
                 if (e < 0) {
                     continue;

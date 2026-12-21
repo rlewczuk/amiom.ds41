@@ -5,24 +5,40 @@
 
 #include "initial_placement.hpp"
 #include "amiom/placement/strata_policy.hpp"
+#include "amiom/placement/warm_start.hpp"
 
 namespace amiom::placement {
 
 StaticPolicy::StaticPolicy(const StrataConfig& config) : config_(config) {}
 
 Placement StaticPolicy::initial(const Budgets& budgets, const UsageProfile& profile) {
-    detail::InitialPlacement p = detail::place(budgets, profile, config_.heat_scale, false);
+    return start(budgets, profile, nullptr);
+}
+
+Placement StaticPolicy::initial_warm(const Budgets& budgets, const UsageProfile& profile, const WarmStartConfig& warm) {
+    return start(budgets, profile, &warm);
+}
+
+Placement StaticPolicy::start(const Budgets& budgets, const UsageProfile& profile, const WarmStartConfig* warm) {
+    detail::InitialPlacement p = detail::place_for(budgets, profile, config_.heat_scale, false, warm);
     layers_ = budgets.layers;
     experts_ = budgets.experts;
     picks_ = budgets.picks;
     heat_ = std::move(p.heat);
     // The Host Cache holds the rank over the experts that are not Hot (all three tiers stay frozen).
     std::vector<std::uint8_t> hot(heat_.size(), 0);
-    for (const Promotion& load : p.placement.loads) {
-        hot[std::size_t{load.layer} * experts_ + static_cast<std::size_t>(load.expert)] = 1;
+    std::size_t loads = 0;
+    for (const CardPlacement& c : p.cards) {
+        for (const Promotion& load : c.loads) {
+            hot[std::size_t{load.layer} * experts_ + static_cast<std::size_t>(load.expert)] = 1;
+        }
+        loads += c.loads.size();
     }
-    Placement out{.cards = {std::move(p.placement)}, .host_loads = host_loads(budgets.host, heat_, hot, experts_)};
-    outstanding_.assign(out.cards[0].loads.size(), 1);
+    Placement out{
+        .cards = std::move(p.cards),
+        .host_loads = warm == nullptr ? host_loads(budgets.host, heat_, hot, experts_)
+                                      : expert_major_fill_order(budgets.host, heat_, hot, budgets.layers, experts_)};
+    outstanding_.assign(loads, 1);
     host_outstanding_.assign(out.host_loads.size(), 1);
     started_ = true;
     return out;
