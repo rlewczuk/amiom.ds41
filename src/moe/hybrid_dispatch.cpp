@@ -1163,7 +1163,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
             std::int32_t expert = 0;
             std::size_t slot = 0;
         };
-        std::vector<std::vector<RowContribution>> row_contribs(static_cast<std::size_t>(world) * R);
+        std::vector<std::vector<RowContribution>> row_contribs(R);
         std::vector<float> contrib_values;
         bool cpu_prepared = false;
         const auto prepare_cpu_x = [&]() {
@@ -1227,7 +1227,8 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
                     std::span<const host::ColdPick>{picks.data(), picks.size()},
                     std::span<float>{cpu_y_host.data(), R * dim},
                     config.spin_us,
-                    host::WaveReads{});
+                    host::WaveReads{},
+                    /*gpu_decode_math=*/true);
                 const auto wait_t0 = std::chrono::steady_clock::now();
                 const host::JobTimes jt = kernel_job.wait();
                 const auto wait_t1 = std::chrono::steady_clock::now();
@@ -1335,31 +1336,30 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
                 const std::size_t slot = next_slot++;
                 std::copy_n(
                     src_row_base + static_cast<std::size_t>(row) * dim, dim, contrib_values.data() + slot * dim);
-                row_contribs[static_cast<std::size_t>(rank) * R + static_cast<std::size_t>(row)].push_back(
-                    RowContribution{r.expert, slot});
+                row_contribs[static_cast<std::size_t>(row)].push_back(RowContribution{r.expert, slot});
             }
         }
 
-        // Fold every output rank's per-expert F32 contributions in ascending expert-ID order, then cast once.
+        // Execution rank can change with the split. Round the global expert-ID fold once on rank 0.
+        // Independent BF16 rank partials would change the next layer's router input.
         std::vector<std::uint16_t> out_bits(static_cast<std::size_t>(world) * R * dim, 0u);
         std::vector<float> folded(dim, 0.0f);
         std::vector<F32Contribution> row_list;
         row_list.reserve(top_k);
-        for (int r = 0; r < world; ++r) {
-            for (std::size_t row = 0; row < R; ++row) {
-                const auto& items = row_contribs[static_cast<std::size_t>(r) * R + row];
-                row_list.clear();
-                for (const RowContribution& item : items) {
-                    row_list.push_back(
-                        F32Contribution{
-                            item.expert, std::span<const float>{contrib_values.data() + item.slot * dim, dim}});
-                }
-                reduce_f32_ascending(std::span<const F32Contribution>{row_list.data(), row_list.size()}, folded);
-                std::uint16_t* dst = out_bits.data() + (static_cast<std::size_t>(r) * R + row) * dim;
-                for (std::size_t c = 0; c < dim; ++c) {
-                    dst[c] = BFloat16::from_float_rne(folded[c]).bits;
-                }
+        for (std::size_t row = 0; row < R; ++row) {
+            const auto& items = row_contribs[row];
+            row_list.clear();
+            for (const RowContribution& item : items) {
+                row_list.push_back(
+                    F32Contribution{item.expert, std::span<const float>{contrib_values.data() + item.slot * dim, dim}});
             }
+            reduce_f32_ascending(std::span<const F32Contribution>{row_list.data(), row_list.size()}, folded);
+            std::uint16_t* dst = out_bits.data() + row * dim;
+            for (std::size_t c = 0; c < dim; ++c) {
+                dst[c] = BFloat16::from_float_rne(folded[c]).bits;
+            }
+        }
+        for (int r = 0; r < world; ++r) {
             Tensor& out = outputs[static_cast<std::size_t>(r)];
             Device& dev = *devices[static_cast<std::size_t>(r)];
             Stream& comp = compute_stream_for(r, args);

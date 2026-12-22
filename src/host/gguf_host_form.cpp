@@ -15,6 +15,7 @@
 
 #include "amiom/host/quant_registry.hpp"
 #include "amiom/reader/reader.hpp"
+#include "host/decode.hpp"
 #include "host/sweep.hpp"
 
 namespace amiom::host::detail {
@@ -189,7 +190,8 @@ public:
         std::span<const ColdPick> picks,
         std::span<float> y,
         int spin_us,
-        const WaveReads& waves) override {
+        const WaveReads& waves,
+        bool gpu_decode_math) override {
         if (sweep_.in_flight()) {
             throw std::logic_error(std::string(kWho) + "::start: a run is in flight");
         }
@@ -200,6 +202,15 @@ public:
         if (n_picks == 0) {
             std::fill(y.begin(), y.begin() + static_cast<std::ptrdiff_t>(rows) * hidden_, 0.0F);
             return;
+        }
+        const auto& kernels = layout_.layers[static_cast<std::size_t>(layer)].kernels;
+        decode_ = gpu_decode_math && std::all_of(kernels.begin(), kernels.end(), [](auto* kernel) {
+                      return supports_decode(kernel->type);
+                  });
+        if (decode_) {
+            separate_up_ = (kernels[0]->type == gguf::Type::MXFP4) != (kernels[1]->type == gguf::Type::MXFP4);
+            decode_x_.resize(static_cast<std::size_t>(rows) * hidden_ * (separate_up_ ? 2 : 1));
+            decode_h_.resize(static_cast<std::size_t>(n_picks) * inter_);
         }
         layer_ = layer;
         x_data_ = x.data();
@@ -262,7 +273,7 @@ private:
     }
 
     static void quantize_task(void* ctx, std::size_t task, int /*worker*/) {
-        const auto& m = *static_cast<const GgufHostKernel*>(ctx);
+        auto& m = *static_cast<GgufHostKernel*>(ctx);
         const LayerMeta& lm = m.layout_.layers[static_cast<std::size_t>(m.layer_)];
         const ActFormat fmt_g = lm.kernels[0]->act_format;
         const ActFormat fmt_u = lm.kernels[1]->act_format;
@@ -270,6 +281,21 @@ private:
         const int r1 = std::min(m.n_rows_, r0 + kQuantizeRows);
         for (int r = r0; r < r1; ++r) {
             const float* xr = m.x_data_ + static_cast<std::size_t>(r) * m.hidden_;
+            if (m.decode_) {
+                round_decode_activation(
+                    lm.kernels[0]->type == gguf::Type::MXFP4,
+                    xr,
+                    m.decode_x_.data() + static_cast<std::size_t>(r) * m.hidden_,
+                    m.hidden_);
+                if (m.separate_up_) {
+                    round_decode_activation(
+                        lm.kernels[1]->type == gguf::Type::MXFP4,
+                        xr,
+                        m.decode_x_.data() + static_cast<std::size_t>(m.n_rows_ + r) * m.hidden_,
+                        m.hidden_);
+                }
+                continue;
+            }
             quantize_act_row(fmt_g, xr, m.hidden_, m.x_row(fmt_g, r));
             if (fmt_u != fmt_g) {
                 quantize_act_row(fmt_u, xr, m.hidden_, m.x_row(fmt_u, r));
@@ -278,7 +304,7 @@ private:
     }
 
     static void gate_up_unit(void* ctx, int a, int unit, int worker) {
-        const auto& m = *static_cast<const GgufHostKernel*>(ctx);
+        auto& m = *static_cast<GgufHostKernel*>(ctx);
         const LayerMeta& lm = m.layout_.layers[static_cast<std::size_t>(m.layer_)];
         const Worker& w = m.workers_[static_cast<std::size_t>(worker)];
         const PickTable& t = m.table_;
@@ -295,6 +321,30 @@ private:
         const ActFormat fmt_h = lm.kernels[2]->act_format;
         const std::size_t h_off = act_bytes(fmt_h, c0);
         void* ws = m.layout_.max_workspace_bytes > 0 ? w.workspace.as<void>() : nullptr;
+
+        if (m.decode_) {
+            for (int s = es[e]; s < es[e + 1]; ++s) {
+                const auto* x = m.decode_x_.data() + static_cast<std::size_t>(t.slot_row()[s]) * m.hidden_;
+                const auto* xu = m.separate_up_ ? x + static_cast<std::size_t>(m.n_rows_) * m.hidden_ : x;
+                auto* h = m.decode_h_.data() + static_cast<std::size_t>(s) * m.inter_ + c0;
+                for (int c = c0; c < c1; ++c) {
+                    const float g = decode_dot(
+                        lm.kernels[0]->type, gate + c * lm.row_bytes[0], x, m.hidden_, es[e + 1] - es[e] == 1);
+                    const float u = decode_dot(
+                        lm.kernels[1]->type, up + c * lm.row_bytes[1], xu, m.hidden_, es[e + 1] - es[e] == 1);
+                    h[c - c0] = t.slot_weight()[s] * clamped_swiglu_f32(g, u, limit);
+                }
+                // Mixed GGML stages store BF16 before the grouped down projection.
+                const bool mx_down = lm.kernels[2]->type == gguf::Type::MXFP4;
+                if (!mx_down || m.separate_up_ || lm.kernels[0]->type != gguf::Type::MXFP4) {
+                    round_decode_activation(false, h, h, cols);
+                }
+                if (mx_down) {
+                    round_decode_activation(true, h, h, cols);
+                }
+            }
+            return;
+        }
 
         float* g_buf = w.g.as<float>();
         float* u_buf = w.u.as<float>();
@@ -346,6 +396,18 @@ private:
         const std::byte* down = t.record(e) + lm.down_offset;
         void* ws = m.layout_.max_workspace_bytes > 0 ? w.workspace.as<void>() : nullptr;
 
+        if (m.decode_) {
+            for (int s = es[e]; s < es[e + 1]; ++s) {
+                const auto* h = m.decode_h_.data() + static_cast<std::size_t>(s) * m.inter_;
+                auto* y = m.y_data_ + static_cast<std::size_t>(t.slot_row()[s]) * hidden;
+                for (int c = c0; c < c1; ++c) {
+                    y[c] += decode_dot(
+                        lm.kernels[2]->type, down + c * lm.row_bytes[2], h, m.inter_, es[e + 1] - es[e] == 1);
+                }
+            }
+            return;
+        }
+
         float* o_buf = w.o.as<float>();
         const void* acts[kChunk];
         float* op[kChunk];
@@ -377,6 +439,10 @@ private:
     JobTimes times_;
     std::chrono::steady_clock::time_point started_;
 
+    bool decode_ = false;
+    bool separate_up_ = false;
+    std::vector<float> decode_x_;
+    std::vector<float> decode_h_;
     int layer_ = 0;
     const float* x_data_ = nullptr;
     float* y_data_ = nullptr;

@@ -47,6 +47,7 @@
 #include "amiom/host/host_form.hpp"
 #include "amiom/hostcache/host_cache.hpp"
 #include "amiom/loader/gguf_set.hpp"
+#include "amiom/loader/quant_format.hpp"
 #include "amiom/model/backbone.hpp"
 #include "amiom/model/cold_expert_hook.hpp"
 #include "amiom/model/graph_runner.hpp"
@@ -1649,7 +1650,8 @@ struct TinyHookFixture {
             std::span<const amiom::host::ColdPick>{cpicks.data(), cpicks.size()},
             std::span<float>{y.data(), y.size()},
             0,
-            amiom::host::WaveReads{});
+            amiom::host::WaveReads{},
+            /*gpu_decode_math=*/true);
         (void)kernel->wait();
         return y;
     }
@@ -1787,6 +1789,58 @@ TEST_SUITE("device") {
             fx.check_parity(det, ref, true);
             const amiom::Tensor det_again = fx.dispatch_mode(DispatchMode::hybrid, picks, weights, true);
             CHECK(det.to_vector<std::uint16_t>() == det_again.to_vector<std::uint16_t>());
+            fx.hook->end_step();
+        }
+    }
+
+    TEST_CASE("deterministic PCIe dispatch rounds once across execution ranks") {
+        amiom::Device first(0), second(0);
+        TinyHookFixture fx(
+            {&first, &second}, amiom::gguf::Type::IQ3_XXS, amiom::DataType::IQ3_XXS, 256, 256, 4, 4, 1, 2);
+        auto picks = fx.default_picks();
+        std::reverse(picks.begin(), picks.begin() + 4);
+        const auto weights = fx.default_weights();
+        std::vector<float> sum(fx.dim * 2);
+        bool cancellation = false;
+        for (int e = 0; e < 4; ++e) {
+            const auto part = fx.contribution_f32_gpu(e, picks, weights);
+            for (std::size_t i = 0; i < sum.size(); ++i) {
+                cancellation |= sum[i] * part[i] < 0;
+                sum[i] += part[i];
+            }
+        }
+        REQUIRE(cancellation);
+        const auto outs = fx.dispatch_per_rank(
+            DispatchMode::all_pcie, picks, weights, true, amiom::placement::Phase::decode, -1, true);
+        const auto total = outs[0].to_vector<std::uint16_t>();
+        const auto other = outs[1].to_vector<std::uint16_t>();
+        for (std::size_t i = 0; i < sum.size(); ++i) {
+            REQUIRE(total[i] == amiom::BFloat16::from_float_rne(sum[i]).bits);
+            REQUIRE(other[i] == 0u);
+        }
+        fx.hook->end_step();
+    }
+
+    TEST_CASE("deterministic CPU dispatch matches one PCIe expert with non-exact activations") {
+        amiom::Device dev(0);
+        using amiom::gguf::Type;
+        for (auto type :
+             {Type::MXFP4, Type::IQ3_XXS, Type::IQ2_S, Type::IQ2_XS, Type::IQ2_XXS, Type::IQ3_S, Type::Q3_K}) {
+            CAPTURE(static_cast<int>(type));
+            TinyHookFixture fx(dev, type, *amiom::gguf_to_dtype(type), 512, 256, 2, 1, 3, 4);
+            for (std::size_t i = 0; i < fx.x_host.size(); ++i) {
+                fx.x_host[i] = amiom::BFloat16::from_float_rne(std::sin(static_cast<float>(i) * 0.13f)).bits;
+            }
+            fx.x_devs[0] = amiom::Tensor::from_vector<std::uint16_t>(
+                fx.x_host, amiom::Shape{4u, fx.dim}, amiom::DataType::BF16, dev);
+            const auto picks = fx.default_picks();
+            const auto weights = fx.default_weights();
+            const auto gpu = fx.dispatch_mode(DispatchMode::all_pcie, picks, weights, true).to_vector<std::uint16_t>();
+            fx.hook->end_step();
+            const auto cpu = fx.dispatch_mode(DispatchMode::all_cpu, picks, weights, true).to_vector<std::uint16_t>();
+            CHECK(fx.hook->telemetry().host_cpu_picks == 3u);
+            CHECK(fx.hook->telemetry().host_pcie_picks == 0u);
+            CHECK(cpu == gpu);
             fx.hook->end_step();
         }
     }
@@ -3693,7 +3747,7 @@ enum class ModelLogitTolerance : std::uint8_t {
 };
 
 void check_model_logits(
-    const std::vector<float>& got, const std::vector<float>& ref, ModelLogitTolerance tolerance, const char* label) {
+    std::span<const float> got, std::span<const float> ref, ModelLogitTolerance tolerance, const char* label) {
     REQUIRE(got.size() == ref.size());
     float max_abs = 0.0f;
     float max_val = 0.0f;
@@ -3709,7 +3763,8 @@ void check_model_logits(
         den += static_cast<double>(ref[i]) * ref[i];
     }
     const double rel_l2 = std::sqrt(num) / std::max(std::sqrt(den), 1e-12);
-    INFO(label << " max_abs=" << max_abs << " rel_l2=" << rel_l2 << " max_val=" << max_val);
+    std::cout << label << " max_abs=" << max_abs << " rel_l2=" << rel_l2 << " peak=" << max_val << std::endl;
+    INFO(std::string(label) << " max_abs=" << max_abs << " rel_l2=" << rel_l2 << " max_val=" << max_val);
     if (tolerance == ModelLogitTolerance::cpu_relaxed) {
         CHECK(max_abs <= 5e-2f * std::max(1.0f, max_val));
         CHECK(rel_l2 <= 5e-2);
@@ -3828,7 +3883,7 @@ void run_real_model_case(
         amiom::engine::LedgerInputs{
             .cap = kHostCap,
             .cap_source = amiom::engine::CapSource::set,
-            .sessions = 1,
+            .sessions = 8,
             .context_length = 64,
             .chunk_tokens = 64,
             .promotion_staging_bytes = 16'711'680,
@@ -4018,7 +4073,7 @@ void run_real_model_case(
     }
 
     amiom::moe::HybridDispatchConfig hd{};
-    hd.max_rows = 4;
+    hd.max_rows = 8;
     hd.decode_staging_slots = 2;
     hd.prefill_stages_per_rank = 2;
     hd.worker_threads = 8;
@@ -4050,7 +4105,7 @@ void run_real_model_case(
         std::vector<amiom::Device*>(devs.begin(), devs.end()),
         amiom::model::KvCacheConfig{
             .world_size = 4,
-            .max_sessions = 1,
+            .max_sessions = 8,
             .context_length = 64,
             .chunk_tokens = 64,
             .mode = amiom::model::KvMode::CompactFp4Fp8,
@@ -4060,11 +4115,11 @@ void run_real_model_case(
         backbone,
         kv,
         amiom::model::GraphBucketConfig{
-            .decode_buckets = {4},
+            .decode_buckets = {1, 4, 8},
             .prefill_buckets = {4},
             .enable_graphs = true,
             .poison_pad_rows = true,
-            .max_decode_logit_rows = 4u,
+            .max_decode_logit_rows = 8u,
             .max_prefill_logit_rows = 1u,
             .indexer_tile_rows = 16u,
         });
@@ -4118,6 +4173,93 @@ void run_real_model_case(
         }
         return mode == amiom::moe::DispatchMode::all_cpu ? "all_cpu" : "all_pcie";
     };
+
+    // Natural decode with independent sessions. Keep expert residency fixed throughout the comparison.
+    {
+        ReleaseAllPolicy freeze;
+        amiom::moe::HybridColdExpertHook parity(devs, form.get(), &host_cache, &expert_cache, &freeze, shape, hd);
+        struct Ordered final : amiom::model::ColdExpertHook {
+            explicit Ordered(amiom::model::ColdExpertHook& inner) : inner_(inner) {}
+            bool writes_per_rank_cold() const noexcept override { return true; }
+            void dispatch(const amiom::model::ColdExpertDispatchArgs& args) override {
+                auto ordered = args;
+                ordered.deterministic_reduce = true;
+                inner_.dispatch(ordered);
+            }
+            amiom::model::ColdExpertHook& inner_;
+        } ordered(parity);
+        using amiom::moe::DispatchMode;
+        bool mixed = false;
+        for (int n : {1, 4, 8}) {
+            const auto count = static_cast<std::size_t>(n);
+            auto logits = amiom::create_device_tensor(amiom::Shape{count, V}, amiom::DataType::BF16, *devs[0]);
+            std::vector<std::int32_t> ids(count), inputs(count);
+            std::vector<std::int64_t> positions(count, 0);
+            auto sample = [&](DispatchMode mode) {
+                for (int i = 0; i < n; ++i) {
+                    kv.reset_session(i);
+                    engram.reset_session(i);
+                    ids[i] = i;
+                    inputs[i] = (i + 1) * 101;
+                }
+                parity.set_mode(mode);
+                parity.reset_telemetry();
+                runner.run_step(
+                    kv,
+                    &engram,
+                    ordered,
+                    {.step_id = step_id++,
+                     .bucket_rows = n,
+                     .token_ids = inputs,
+                     .session_ids = ids,
+                     .positions = positions},
+                    {.logit_row_count = static_cast<unsigned>(n), .logits_rank0 = &logits, .compute_argmax = false});
+                parity.end_step();
+                for (auto* dev : devs) {
+                    dev->compute_stream().synchronize();
+                    dev->transfer_stream().synchronize();
+                }
+                const auto& t = parity.telemetry();
+                std::cout << "[ordered " << label << " C" << n << " " << mode_name(mode) << "] hot=" << t.hot_picks
+                          << " cpu=" << t.host_cpu_picks << " pcie=" << t.host_pcie_picks << std::endl;
+                CHECK(t.hot_picks + t.host_cpu_picks + t.host_pcie_picks == count * layers * picks);
+                CHECK(t.ssd_expert_bytes == 0u);
+                CHECK(t.loaned_picks == 0u);
+                if (mode == DispatchMode::all_cpu) {
+                    CHECK(t.host_cpu_picks > 0u);
+                    CHECK(t.host_pcie_picks == 0u);
+                } else if (mode == DispatchMode::all_pcie) {
+                    CHECK(t.host_pcie_picks > 0u);
+                    CHECK(t.host_cpu_picks == 0u);
+                } else if (t.host_cpu_picks && t.host_pcie_picks) {
+                    mixed = true;
+                }
+                std::vector<float> result;
+                for (auto x : logits.to_vector<std::uint16_t>()) {
+                    result.push_back(amiom::BFloat16{x}.to_float());
+                }
+                REQUIRE(result.size() == count * V);
+                return result;
+            };
+            const auto ref = sample(DispatchMode::all_pcie);
+            CHECK(sample(DispatchMode::all_pcie) == ref);
+            for (auto mode : {DispatchMode::hybrid, DispatchMode::all_cpu}) {
+                const auto got = sample(mode);
+                for (std::size_t row = 0; row < count; ++row) {
+                    const auto name = std::string(label) + " C" + std::to_string(n) + " " + mode_name(mode) + " row " +
+                                      std::to_string(row);
+                    check_model_logits(
+                        std::span(got).subspan(row * V, V),
+                        std::span(ref).subspan(row * V, V),
+                        ModelLogitTolerance::cpu_relaxed,
+                        name.c_str());
+                }
+            }
+        }
+        if (check_hybrid_latency) {
+            CHECK(mixed);
+        }
+    }
 
     // Natural-routing baseline reference: capture per-layer router picks/weights, and one real layer's MoE input
     // (ffn.x) for the per-layer hook-seam parity and decode-dispatch latency benchmark below.

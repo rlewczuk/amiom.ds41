@@ -64,7 +64,9 @@ public:
         std::span<const ColdPick> picks,
         std::span<float> y,
         int spin_us,
-        const WaveReads& waves) = 0;
+        const WaveReads& waves,
+        // Match GPU small-M arithmetic for deterministic routed decode.
+        bool gpu_decode_math = false) = 0;
     virtual JobTimes wait() = 0;
 };
 

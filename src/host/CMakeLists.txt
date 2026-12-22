@@ -5,6 +5,8 @@
 # instead of raising SIGILL; only explicit kernel TUs receive -mavx2 -mfma -mf16c -ffp-contract=off.
 add_library(amiom_host_moe STATIC
     cpu_features.cpp
+    decode.cpp
+    decode.hpp
     gguf_host_form.cpp
     gguf_host_form.hpp
     host_form.cpp
@@ -58,6 +60,7 @@ target_link_libraries(amiom_host_moe
 # Strict Zen-2 ISA flag set: never -mavx512*, -mavxvnni, or -march=native.
 set(amiom_host_isa -mavx2 -mfma -mf16c -ffp-contract=off)
 set(amiom_host_isa_sources
+    ${CMAKE_CURRENT_SOURCE_DIR}/decode.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/mxfp4_avx2.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ggml/iq_extra_vec_dot.c
     ${CMAKE_CURRENT_SOURCE_DIR}/ggml/iq_vec_dot.c
