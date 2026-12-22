@@ -1597,7 +1597,9 @@ TEST_SUITE("host") {
 
         // Now verify reservation release on failed/cancelled spare-slot promotion:
         // Victim is now expert 1 (at slot 1, unique because its RAM duplicate was GC'd).
-        // Pause writes, queue promotion 12 replacing victim 1, then cancel 12 while queued -> reservation released.
+        // Pause writes, queue promotion 12 replacing victim 1, then cancel 12 -> reservation released.
+        // pause_writes() only gates SlotWriter calls (not worker queue pops), so cancellation may
+        // settle either synchronously on the queued path or asynchronously on the in_flight path.
         cache.pause_writes();
         {
             placement::Decisions d{};
@@ -1608,8 +1610,7 @@ TEST_SUITE("host") {
             cache.apply(c);
         }
         cache.resume_writes();
-        const auto r12 = cache.commit();
-        REQUIRE(r12.size() == 1);
+        const auto r12 = wait_commit_results(cache, 1);
         CHECK(r12[0].id == 12);
         CHECK(r12[0].status == placement::Result::Status::cancelled);
         CHECK(cache.slot(0, 1).rank == 0);
