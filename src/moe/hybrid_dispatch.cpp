@@ -282,6 +282,7 @@ struct HybridColdExpertHook::Impl {
         const std::byte* record = nullptr;
         const std::atomic<bool>* landed = nullptr;
         cache::LoanedSlot loaned_slot{};
+        int destination = -1;
     };
 
     // Waits any in-flight HostKernel job before destruction (exception unwinding) so cpu_picks/span
@@ -902,7 +903,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
             if (!host_experts.empty()) {
                 const bool h2d_saturated =
                     layer_plan->queue_predictor(args.layer).value() > config.h2d_saturation_queue_us;
-                const SplitPlan split = layer_plan->plan(
+                SplitPlan split = layer_plan->plan(
                     args.layer,
                     host_experts,
                     host_rows,
@@ -914,6 +915,12 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
                     world);
                 for (std::size_t j = 0; j < host_resolved_indices.size(); ++j) {
                     Resolved& r = resolved[host_resolved_indices[j]];
+                    if (config.decode_cpu_override) {
+                        split.on_gpu[j] = !config.decode_cpu_override(args.layer, r.expert);
+                        if (split.on_gpu[j] && split.gpu_rank[j] < 0) {
+                            split.gpu_rank[j] = static_cast<int>(j % world);
+                        }
+                    }
                     if (split.on_gpu[j] != 0u) {
                         const std::int32_t rank = split.gpu_rank[j];
                         if (rank < 0 || rank >= world) {
@@ -925,6 +932,29 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
                         r.cpu = true;
                         r.rank = -1;
                     }
+                }
+            }
+        }
+
+        // The splitter sees only Host misses. Restore its round-robin order over *all*
+        // GPU experts for fast decode. Rank sums are rounded before the forward all-reduce.
+        if (args.phase != placement::Phase::prefill && !args.deterministic_reduce) {
+            std::vector<Resolved*> gpu;
+            for (auto& item : resolved) {
+                if (!item.cpu) {
+                    gpu.push_back(&item);
+                }
+            }
+            if (mode == DispatchMode::hybrid) {
+                // resolved is already in expert ID order, the splitter tie-breaker.
+                std::stable_sort(
+                    gpu.begin(), gpu.end(), [](auto* a, auto* b) { return a->entries_count > b->entries_count; });
+            }
+            int next = 0;
+            for (auto* item : gpu) {
+                item->destination = next++ % world;
+                if (!item->loaned) {
+                    item->rank = item->destination;
                 }
             }
         }
@@ -1396,22 +1426,11 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
         return;
     }
 
-    struct GpuItem {
-        std::int32_t expert;
-        const std::byte* record;
-    };
-    struct LoanedItem {
-        std::int32_t expert;
-        cache::LoanedSlot slot;
-    };
-    std::vector<std::vector<GpuItem>> gpu_items(static_cast<std::size_t>(world));
-    std::vector<std::vector<LoanedItem>> loaned_items(static_cast<std::size_t>(world));
+    std::vector<std::vector<const Resolved*>> gpu_items(static_cast<std::size_t>(world));
     std::vector<host::ColdPick> cpu_picks;
     std::size_t cpu_unique_experts = 0;
     for (const Resolved& r : resolved) {
-        if (r.loaned) {
-            loaned_items[static_cast<std::size_t>(r.rank)].push_back(LoanedItem{r.expert, r.loaned_slot});
-        } else if (r.cpu) {
+        if (r.cpu) {
             ++cpu_unique_experts;
             for (const ColdPickEntry& e : entries_by_idx[r.cold_index]) {
                 cpu_picks.push_back(
@@ -1425,7 +1444,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
                     });
             }
         } else {
-            gpu_items[static_cast<std::size_t>(r.rank)].push_back(GpuItem{r.expert, r.record});
+            gpu_items[static_cast<std::size_t>(r.destination)].push_back(&r);
         }
     }
 
@@ -1451,10 +1470,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
     std::vector<std::uint8_t> had_work(static_cast<std::size_t>(world), 0u);
     for (int r = 0; r < world; ++r) {
         had_work[static_cast<std::size_t>(r)] =
-            (!gpu_items[static_cast<std::size_t>(r)].empty() || !loaned_items[static_cast<std::size_t>(r)].empty() ||
-             (r == 0 && cpu_launched))
-                ? 1u
-                : 0u;
+            (!gpu_items[static_cast<std::size_t>(r)].empty() || (r == 0 && cpu_launched)) ? 1u : 0u;
         if (had_work[static_cast<std::size_t>(r)] == 0u || R == 0u) {
             continue;
         }
@@ -1499,13 +1515,33 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
             any = true;
             wait_pending(r);
             const std::size_t off = gpu_offset[static_cast<std::size_t>(r)];
-            const std::size_t batch = std::min(staging, list.size() - off);
+            // Stop at a loan so its contribution keeps its place. With three or more
+            // summands a partial batch could change F32 parenthesization. Keep batches
+            // row-disjoint in that case.
+            std::size_t batch = 0;
+            std::vector<bool> used(list.size() > 2 ? R : 0u);
+            while (batch < staging && off + batch < list.size()) {
+                const auto& item = *list[off + batch];
+                if (item.loaned) {
+                    break;
+                }
+                if (!used.empty()) {
+                    const auto& entries = entries_by_idx[item.cold_index];
+                    if (std::any_of(entries.begin(), entries.end(), [&](auto& e) { return used[e.row]; })) {
+                        break;
+                    }
+                    for (const auto& e : entries) {
+                        used[e.row] = true;
+                    }
+                }
+                ++batch;
+            }
             batch_size[static_cast<std::size_t>(r)] = batch;
             auto& be = batch_experts[static_cast<std::size_t>(r)];
             be.clear();
             be.reserve(batch);
             for (std::size_t s = 0; s < batch; ++s) {
-                be.push_back(list[off + s].expert);
+                be.push_back(list[off + s]->expert);
             }
             auto& rank = ranks[static_cast<std::size_t>(r)];
             build_mask(
@@ -1560,7 +1596,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
                     weights_view,
                     0u);
                 for (std::size_t s = 0; s < batch; ++s) {
-                    const GpuItem& item = gpu_items[static_cast<std::size_t>(r)][off + s];
+                    const Resolved& item = *gpu_items[static_cast<std::size_t>(r)][off + s];
                     std::size_t record_offset = 0u;
                     for (std::size_t m = 0; m < 3u; ++m) {
                         const std::size_t slice = fmt.matrix_slice_bytes[m];
@@ -1612,22 +1648,19 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
             telemetry.h2d_fetch_bytes += batch * layer_slice_sum;
             gpu_offset[static_cast<std::size_t>(r)] += batch;
         }
-    }
 
-    // Loaned-slot hits execute on their owning Device with zero H2D fetch bytes.
-    std::vector<std::size_t> loan_offset(static_cast<std::size_t>(world), 0u);
-    for (;;) {
-        bool any = false;
-        for (int r = 0; r < world; ++r) {
-            auto& list = loaned_items[static_cast<std::size_t>(r)];
-            const std::size_t off = loan_offset[static_cast<std::size_t>(r)];
-            if (off >= list.size()) {
+        // Run hits on the physical owner, transferring only the weighted F32
+        // result to the rank that would have staged this expert without loans.
+        for (int dest = 0; dest < world; ++dest) {
+            const auto du = static_cast<std::size_t>(dest);
+            const auto& list = gpu_items[du];
+            if (batch_size[du] != 0 || gpu_offset[du] == list.size()) {
                 continue;
             }
-            any = true;
+            const auto& item = *list[gpu_offset[du]++];
+            const int r = item.rank;
             wait_pending(r);
             auto& rank = ranks[static_cast<std::size_t>(r)];
-            const LoanedItem& item = list[off];
             const std::array<std::int32_t, 1> one{item.expert};
             build_mask(
                 one,
@@ -1648,21 +1681,44 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
                 0u);
             copy_to_device(
                 comp, std::as_bytes(std::span<const float>{rank.weights_host.data(), total_entries}), weights_view, 0u);
-            Tensor w1(item.slot.w1.buffer(), item.slot.w1.byte_offset(), Shape{1u, inter, dim}, item.slot.w1.dtype());
-            Tensor w3(item.slot.w3.buffer(), item.slot.w3.byte_offset(), Shape{1u, inter, dim}, item.slot.w3.dtype());
-            Tensor w2(item.slot.w2.buffer(), item.slot.w2.byte_offset(), Shape{1u, dim, inter}, item.slot.w2.dtype());
+            Tensor w1(
+                item.loaned_slot.w1.buffer(),
+                item.loaned_slot.w1.byte_offset(),
+                Shape{1u, inter, dim},
+                item.loaned_slot.w1.dtype());
+            Tensor w3(
+                item.loaned_slot.w3.buffer(),
+                item.loaned_slot.w3.byte_offset(),
+                Shape{1u, inter, dim},
+                item.loaned_slot.w3.dtype());
+            Tensor w2(
+                item.loaned_slot.w2.buffer(),
+                item.loaned_slot.w2.byte_offset(),
+                Shape{1u, dim, inter},
+                item.loaned_slot.w2.dtype());
             Tensor tmp_view = rank.tmp.view(0u, Shape{R, dim}, DataType::F32);
-            Tensor accum_view = rank.accum.view(0u, Shape{R, dim}, DataType::F32);
             const Tensor& x = x_for_rank(r, args);
             rank.compute_start->record(comp);
             launch_moe(shape, fmt, x, w1, w3, w2, picks_view, weights_view, tmp_view, rank.scratch, 1u, comp);
-            ops::add(accum_view, tmp_view, accum_view, &comp);
-            rank.compute_done->record(comp);
-            pending[static_cast<std::size_t>(r)] = 1u;
-            ++loan_offset[static_cast<std::size_t>(r)];
-        }
-        if (!any) {
-            break;
+            auto& target = ranks[du];
+            Stream& dst = compute_stream_for(dest, args);
+            Tensor result = target.tmp.view(0u, Shape{R, dim}, DataType::F32);
+            if (dest != r) {
+                // Time the owner kernel separately from the destination add.
+                // Retire the owner before it can serve another hit in this wave.
+                rank.compute_done->record(comp);
+                pending[static_cast<std::size_t>(r)] = 1u;
+                copy_peer(tmp_view, result, comp);
+                comp.synchronize();
+                wait_pending(r);
+                // The destination retired its previous add at wave start. Its
+                // own event pair fences the new add before target.tmp reuse.
+                target.compute_start->record(dst);
+            }
+            Tensor accum_view = target.accum.view(0u, Shape{R, dim}, DataType::F32);
+            ops::add(accum_view, result, accum_view, &dst);
+            target.compute_done->record(dst);
+            pending[du] = 1u;
         }
     }
 
@@ -1670,7 +1726,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
     // compute_start/compute_done elapsed time is accumulated while both lanes still overlap.
     for (int r = 0; r < world; ++r) {
         wait_pending(r);
-        if (!gpu_items[static_cast<std::size_t>(r)].empty() || !loaned_items[static_cast<std::size_t>(r)].empty()) {
+        if (!gpu_items[static_cast<std::size_t>(r)].empty()) {
             compute_stream_for(r, args).synchronize();
         }
     }
@@ -1714,7 +1770,6 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
     std::size_t gpu_unique = 0;
     for (int r = 0; r < world; ++r) {
         gpu_unique += gpu_items[static_cast<std::size_t>(r)].size();
-        gpu_unique += loaned_items[static_cast<std::size_t>(r)].size();
     }
     const double gpu_service_per_expert = gpu_unique > 0 ? gpu_service_total_us / static_cast<double>(gpu_unique) : 0.0;
     const double h2d_service_per_expert =

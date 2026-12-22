@@ -114,7 +114,11 @@ bool Device::enable_peer_access(const Device& peer) {
     }
 
     const hipError_t err = hipDeviceEnablePeerAccess(peer.ordinal(), 0);
-    if (err != hipSuccess && err != hipErrorPeerAccessAlreadyEnabled) {
+    if (err == hipErrorPeerAccessAlreadyEnabled) {
+        // Peer access survives Device wrappers. Consume this handled status so the
+        // next kernel launch check cannot misattribute it to the new operation.
+        (void)hipGetLastError();
+    } else if (err != hipSuccess) {
         AMIOM_HIP_CHECK(err);
     }
 

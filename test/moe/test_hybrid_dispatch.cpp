@@ -39,6 +39,7 @@
 #include "amiom/bf16.hpp"
 #include "amiom/cache/expert_cache.hpp"
 #include "amiom/cache/loaned_slot_pool.hpp"
+#include "amiom/cache/vram_loan.hpp"
 #include "amiom/device.hpp"
 #include "amiom/error.hpp"
 #include "amiom/engram/policy.hpp"
@@ -3855,12 +3856,204 @@ void check_finite_logits(const std::vector<float>& values, const char* label) {
     CHECK(!values.empty());
 }
 
+struct OrderedHook final : amiom::model::ColdExpertHook {
+    explicit OrderedHook(amiom::model::ColdExpertHook& inner) : inner_(inner) {}
+    bool writes_per_rank_cold() const noexcept override { return true; }
+    void dispatch(const amiom::model::ColdExpertDispatchArgs& args) override {
+        auto ordered = args;
+        ordered.deterministic_reduce = true;
+        inner_.dispatch(ordered);
+    }
+    amiom::model::ColdExpertHook& inner_;
+};
+
+struct LoanSplit {
+    using Id = std::pair<int, int>;
+    std::set<Id> fixed, cpu, pcie;
+
+    bool decide(int layer, int expert) {
+        const Id id{layer, expert};
+        const bool use_cpu = fixed.contains(id);
+        (use_cpu ? cpu : pcie).insert(id);
+        return use_cpu;
+    }
+};
+
+void check_loan_sequence(
+    std::span<amiom::Device* const> devs,
+    const char* label,
+    amiom::model::GraphRunner& runner,
+    amiom::model::KvCache& kv,
+    amiom::engram::EngramStreamer& engram,
+    amiom::moe::HybridColdExpertHook& hook,
+    amiom::cache::ExpertCache& cache,
+    amiom::placement::Policy& policy,
+    const amiom::model::ExpertSlotTable& slots,
+    size_t vocab,
+    LoanSplit& split) {
+    OrderedHook ordered(hook);
+    auto logits = amiom::create_device_tensor(amiom::Shape{1, vocab}, amiom::DataType::BF16, *devs[0]);
+    const std::vector<std::int32_t> ids{0}, tokens{101};
+    const std::vector<std::int64_t> pos{0};
+    const auto permanent = slots.map;
+    std::uint64_t id = 0;
+    amiom::cache::VramLoanManager manager;
+    auto& lease = runner.prefill_scratch_lease();
+    auto reset = [&] {
+        kv.reset_session(0);
+        engram.reset_session(0);
+        hook.reset_telemetry();
+        split.cpu.clear();
+        split.pcie.clear();
+    };
+    auto verify_map = [&] {
+        REQUIRE(std::equal(permanent.begin(), permanent.end(), slots.map.begin(), slots.map.end(), [](auto a, auto b) {
+            return a.rank == b.rank && a.slot == b.slot;
+        }));
+    };
+    std::set<LoanSplit::Id> survivors;
+    for (std::string_view mode : {"ordered", "all_pcie", "hybrid"}) {
+        bool det = mode == "ordered";
+        hook.set_mode(mode == "all_pcie" ? DispatchMode::all_pcie : DispatchMode::hybrid);
+        // Use the last surviving miss to minimize changes to downstream routes.
+        // The test rejects a CPU ID that disappears or collides with any loan.
+        if (mode == "hybrid" && std::string_view(label) == "MXFP4") {
+            REQUIRE_FALSE(survivors.empty());
+            split.fixed.insert(*survivors.rbegin());
+        }
+        std::vector<std::uint16_t> ref;
+        int greedy = -1;
+        uint64_t hits = 0;
+        for (int phase = 0; phase < 4; ++phase) {
+            bool active = phase == 1;
+            if (active) {
+                REQUIRE(manager.acquire_for_decode(lease, cache, policy));
+                verify_map();
+            }
+            if (phase == 3) {
+                // Exercise the reclaimed tail after the original ten OFF steps.
+                reset();
+                const auto before = runner.stats().prefill_chunks;
+                const std::vector<std::int32_t> prompt(2048, 101);
+                runner.run_prefill(
+                    kv,
+                    engram,
+                    hook,
+                    nullptr,
+                    0,
+                    {.step_id_base = ++id, .token_ids = prompt, .chunk_tokens = 2048},
+                    {.compute_argmax = false},
+                    {.enable_ced = false});
+                hook.end_step();
+                REQUIRE(runner.stats().prefill_chunks == before + 1);
+                verify_map();
+            }
+            for (int step = 0; step < (phase == 3 ? 1 : 10); ++step) {
+                reset();
+                const auto previous = runner.stats();
+                auto start = std::chrono::steady_clock::now();
+                runner.run_step(
+                    kv,
+                    &engram,
+                    det ? static_cast<amiom::model::ColdExpertHook&>(ordered) : hook,
+                    {.step_id = ++id, .bucket_rows = 1, .token_ids = tokens, .session_ids = ids, .positions = pos},
+                    {.logit_row_count = 1, .logits_rank0 = &logits, .compute_argmax = false});
+                hook.end_step();
+                for (auto* dev : devs) {
+                    dev->compute_stream().synchronize();
+                    dev->transfer_stream().synchronize();
+                }
+                auto t = hook.telemetry();
+                auto bits = logits.to_vector<std::uint16_t>();
+                auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                REQUIRE(bits.size() == vocab);
+                float best = -std::numeric_limits<float>::infinity();
+                int token = -1;
+                size_t finite = 0, diff = 0;
+                if (ref.empty()) {
+                    ref = bits;
+                }
+                for (size_t j = 0; j < bits.size(); ++j) {
+                    diff += bits[j] != ref[j];
+                    auto value = amiom::BFloat16{bits[j]}.to_float();
+                    finite += std::isfinite(value);
+                    if (value > best) {
+                        best = value;
+                        token = static_cast<int>(j);
+                    }
+                }
+                if (greedy < 0) {
+                    greedy = token;
+                }
+                const auto& stats = runner.stats();
+                std::cout << "loan " << label << " " << mode << " phase=" << phase << " step=" << step
+                          << " n=" << bits.size() << " finite=" << finite << " mismatch=" << diff << " token=" << token
+                          << " hot=" << t.hot_picks << " hits=" << t.loaned_picks << " cpu=" << t.host_cpu_picks
+                          << " staged=" << t.host_pcie_picks << " ssd=" << t.ssd_expert_bytes
+                          << " fetch=" << t.h2d_fetch_bytes << " promo=" << t.h2d_promo_bytes
+                          << " captures=" << stats.decode_graph_captures << " replays=" << stats.decode_graph_replays
+                          << " ms=" << ms;
+                for (auto [l, e] : split.cpu) {
+                    std::cout << " " << l << "/" << e;
+                }
+                std::cout << std::endl;
+                REQUIRE(finite == vocab);
+                CHECK(diff == 0);
+                CHECK(greedy == token);
+                CHECK(t.hot_picks + t.loaned_picks + t.host_cpu_picks + t.host_pcie_picks == 240);
+                CHECK(t.ssd_expert_bytes == 0);
+                CHECK(split.cpu == split.fixed);
+                if (!split.fixed.empty()) {
+                    CHECK(t.host_pcie_picks + t.loaned_picks > 0);
+                }
+                CHECK(split.cpu.size() == t.host_cpu_picks);
+                CHECK(split.pcie.size() == t.host_pcie_picks);
+                std::uint64_t fetched = 0;
+                for (auto [l, e] : split.pcie) {
+                    for (auto bytes : slots.layer_formats.at(l).matrix_slice_bytes) {
+                        fetched += bytes;
+                    }
+                }
+                CHECK(t.h2d_fetch_bytes == fetched);
+                if (active) {
+                    hits += t.loaned_picks;
+                } else {
+                    CHECK(t.loaned_picks == 0);
+                }
+                if (mode == "all_pcie") {
+                    if (phase == 0 && step == 0) {
+                        survivors = split.pcie;
+                    } else {
+                        std::erase_if(survivors, [&](auto key) { return !split.pcie.contains(key); });
+                    }
+                }
+                verify_map();
+                CHECK(stats.decode_graph_captures == runner.decode_graph_count());
+                // Captures count every cache insertion and graph_count is the number
+                // of live keys. Equality rules out eviction or a duplicate capture.
+                CHECK(stats.decode_graph_replays > previous.decode_graph_replays);
+                if (previous.decode_steps != 0) {
+                    CHECK(
+                        stats.decode_graph_replays - previous.decode_graph_replays >
+                        stats.decode_graph_captures - previous.decode_graph_captures);
+                }
+            }
+            if (active) {
+                manager.yield_before_prefill(lease, cache, policy);
+                REQUIRE(manager.loaned_slots_total() == 0);
+                verify_map();
+            }
+        }
+        CHECK(hits > 0);
+    }
+}
 void run_real_model_case(
     std::span<amiom::Device* const> devs,
     const fs::path& model_path,
     const fs::path& engram_path,
     const char* label,
-    bool check_hybrid_latency) {
+    bool check_hybrid_latency,
+    bool loans) {
     REQUIRE(devs.size() == 4u);
     REQUIRE(amiom::Device::device_count() >= 4);
     INFO("model=" << label << " path=" << model_path.string());
@@ -3935,16 +4128,16 @@ void run_real_model_case(
         amiom::engine::LedgerInputs{
             .cap = kHostCap,
             .cap_source = amiom::engine::CapSource::set,
-            .sessions = 8,
-            .context_length = 64,
-            .chunk_tokens = 64,
+            .sessions = loans ? 1 : 8,
+            .context_length = loans ? 8192u : 64u,
+            .chunk_tokens = loans ? 2048 : 64,
             .promotion_staging_bytes = 16'711'680,
             .layers = static_cast<std::uint16_t>(layers),
             .experts = static_cast<std::uint16_t>(experts),
             .model = amiom::models::deepseek::ledger(),
             .slot_bytes = slot_bytes_per_expert,
-            .host_form_scratch = form->scratch_bytes(64),
-            .sweep_tokens = 64,
+            .host_form_scratch = form->scratch_bytes(loans ? 2048 : 64),
+            .sweep_tokens = loans ? 2048 : 64,
             .sweep_row_scratch = form->sweep_row_scratch(),
             .reserve_floor = 17,
             .copies_feed_promotions = form->copies_feed_promotions(),
@@ -3964,7 +4157,8 @@ void run_real_model_case(
     // resident once after startup Fill and no cold expert needs a steady-state SSD read.
     amiom::placement::Budgets policy_budgets = budgets;
     policy_budgets.host = amiom::placement::HostBudget{};
-    amiom::placement::HysteresisPolicy policy;
+    amiom::placement::HysteresisPolicy policy(
+        {}, {}, {.min_gain = loans ? 1e20f : amiom::placement::HysteresisConfig{}.min_gain});
     const amiom::placement::Placement initial =
         policy.initial(policy_budgets, profile, amiom::placement::WarmStartConfig{});
     REQUIRE(initial.cards.size() == 4u);
@@ -4125,7 +4319,12 @@ void run_real_model_case(
     }
 
     amiom::moe::HybridDispatchConfig hd{};
-    hd.max_rows = 8;
+    hd.max_rows = loans ? 2048 : 8;
+    LoanSplit split;
+    if (loans) {
+        hd.worker_cpus = {0, 3, 6, 9, 1, 4, 7, 10};
+        hd.decode_cpu_override = [&](int layer, int expert) { return split.decide(layer, expert); };
+    }
     hd.decode_staging_slots = 2;
     hd.prefill_stages_per_rank = 2;
     hd.worker_threads = 8;
@@ -4149,7 +4348,7 @@ void run_real_model_case(
         amiom::engram::EngramStreamConfig{
             .row_cache_bytes = 256ULL << 20,
             .num_staging_generations = 2,
-            .max_rows = 64,
+            .max_rows = loans ? 2048u : 64u,
         });
     amiom::model::Backbone backbone(bw, 4096u);
     amiom::model::KvCache kv(
@@ -4157,9 +4356,9 @@ void run_real_model_case(
         std::vector<amiom::Device*>(devs.begin(), devs.end()),
         amiom::model::KvCacheConfig{
             .world_size = 4,
-            .max_sessions = 8,
-            .context_length = 64,
-            .chunk_tokens = 64,
+            .max_sessions = loans ? 1 : 8,
+            .context_length = loans ? 8192u : 64u,
+            .chunk_tokens = loans ? 2048 : 64,
             .mode = amiom::model::KvMode::CompactFp4Fp8,
         });
 
@@ -4168,7 +4367,7 @@ void run_real_model_case(
         kv,
         amiom::model::GraphBucketConfig{
             .decode_buckets = {1, 4, 8},
-            .prefill_buckets = {4},
+            .prefill_buckets = {loans ? 2048 : 4},
             .enable_graphs = true,
             .poison_pad_rows = true,
             .max_decode_logit_rows = 8u,
@@ -4176,6 +4375,10 @@ void run_real_model_case(
             .indexer_tile_rows = 16u,
         });
     const std::size_t V = static_cast<std::size_t>(bw.args.vocab_size);
+    if (loans) {
+        check_loan_sequence(devs, label, runner, kv, engram, hook, expert_cache, policy, bw.expert_slots, V, split);
+        return;
+    }
     amiom::Tensor logits_dev = amiom::create_device_tensor(amiom::Shape{4u, V}, amiom::DataType::BF16, *devs[0]);
     const std::array<std::int32_t, 4> tokens{101, 202, 303, 404};
     std::uint64_t step_id = 1;
@@ -4230,16 +4433,7 @@ void run_real_model_case(
     {
         ReleaseAllPolicy freeze;
         amiom::moe::HybridColdExpertHook parity(devs, form.get(), &host_cache, &expert_cache, &freeze, shape, hd);
-        struct Ordered final : amiom::model::ColdExpertHook {
-            explicit Ordered(amiom::model::ColdExpertHook& inner) : inner_(inner) {}
-            bool writes_per_rank_cold() const noexcept override { return true; }
-            void dispatch(const amiom::model::ColdExpertDispatchArgs& args) override {
-                auto ordered = args;
-                ordered.deterministic_reduce = true;
-                inner_.dispatch(ordered);
-            }
-            amiom::model::ColdExpertHook& inner_;
-        } ordered(parity);
+        OrderedHook ordered(parity);
         using amiom::moe::DispatchMode;
         bool mixed = false;
         for (int n : {1, 4, 8}) {
@@ -4572,36 +4766,47 @@ void run_real_model_case(
         CHECK(pcie_picks[2] == bench_entries * static_cast<std::uint64_t>(kReps));
     }
 }
+void run_both_models(bool loans) {
+    const auto model_opt = model_env_path("AMIOM_MODEL");
+    REQUIRE_MESSAGE(model_opt.has_value(), "AMIOM_MODEL must be set");
+    const fs::path model_path = *model_opt;
+    const fs::path iq3_path = resolve_model_iq3(model_path);
+    REQUIRE_MESSAGE(!iq3_path.empty(), "UD-IQ3_XXS model not found (AMIOM_IQ3_MODEL/AMIOM_DATA_DIR/sibling)");
+    const fs::path engram_path = resolve_model_engram(model_path);
+
+    std::array<std::unique_ptr<amiom::Device>, 4> owned;
+    std::array<amiom::Device*, 4> devs{};
+    for (int r = 0; r < 4; ++r) {
+        owned[static_cast<std::size_t>(r)] = std::make_unique<amiom::Device>(r);
+        devs[static_cast<std::size_t>(r)] = owned[static_cast<std::size_t>(r)].get();
+    }
+
+    run_real_model_case(
+        std::span<amiom::Device* const>{devs.data(), devs.size()},
+        model_path,
+        engram_path,
+        "MXFP4",
+        /*check_hybrid_latency=*/true,
+        loans);
+    run_real_model_case(
+        std::span<amiom::Device* const>{devs.data(), devs.size()},
+        iq3_path,
+        engram_path,
+        "UD-IQ3_XXS",
+        /*check_hybrid_latency=*/false,
+        loans);
+}
 }  // namespace
+
+TEST_SUITE("loan") {
+    TEST_CASE("loan_hybrid_dispatch_4gpu: 40-layer 1214 MXFP4 + UD-IQ3_XXS logits parity, zero steady SSD reads") {
+        run_both_models(true);
+    }
+}
 
 TEST_SUITE("model") {
     TEST_CASE("model_hybrid_dispatch_4gpu: 40-layer 1214 MXFP4 + UD-IQ3_XXS logits parity, zero steady SSD reads") {
-        const auto model_opt = model_env_path("AMIOM_MODEL");
-        REQUIRE_MESSAGE(model_opt.has_value(), "AMIOM_MODEL must be set");
-        const fs::path model_path = *model_opt;
-        const fs::path iq3_path = resolve_model_iq3(model_path);
-        REQUIRE_MESSAGE(!iq3_path.empty(), "UD-IQ3_XXS model not found (AMIOM_IQ3_MODEL/AMIOM_DATA_DIR/sibling)");
-        const fs::path engram_path = resolve_model_engram(model_path);
-
-        std::array<std::unique_ptr<amiom::Device>, 4> owned;
-        std::array<amiom::Device*, 4> devs{};
-        for (int r = 0; r < 4; ++r) {
-            owned[static_cast<std::size_t>(r)] = std::make_unique<amiom::Device>(r);
-            devs[static_cast<std::size_t>(r)] = owned[static_cast<std::size_t>(r)].get();
-        }
-
-        run_real_model_case(
-            std::span<amiom::Device* const>{devs.data(), devs.size()},
-            model_path,
-            engram_path,
-            "MXFP4",
-            /*check_hybrid_latency=*/true);
-        run_real_model_case(
-            std::span<amiom::Device* const>{devs.data(), devs.size()},
-            iq3_path,
-            engram_path,
-            "UD-IQ3_XXS",
-            /*check_hybrid_latency=*/false);
+        run_both_models(false);
     }
 }
 
@@ -4705,5 +4910,27 @@ TEST_SUITE("host") {
             CHECK(n <= 512u * 1024u);
         }
         CHECK_FALSE(writer.second_while_active());
+    }
+}
+
+TEST_SUITE("loan_focus") {
+    TEST_CASE("fast decode keeps each rank's rounded sum when loans move experts to rank zero") {
+        // A previous model can leave peer access enabled in this process.
+        {
+            amiom::Device first(0), second(1);
+            (void)first.enable_peer_access(second);
+            (void)second.enable_peer_access(first);
+        }
+        amiom::Device a(0), b(1);
+        TinyHookFixture fx({&a, &b}, amiom::gguf::Type::MXFP4, amiom::DataType::MXFP4, 256, 256, 4, 4, 1, 1);
+        const std::vector<std::int32_t> ids{1, 2, 3, 0};
+        const std::vector<float> weights{0.132f, 0.241f, 0.337f, 0.29f};
+        auto off = fx.dispatch_per_rank(DispatchMode::all_pcie, ids, weights);
+        fx.attach_loaned_experts(2);
+        auto on = fx.dispatch_per_rank(DispatchMode::all_pcie, ids, weights);
+        REQUIRE(fx.hook->telemetry().loaned_picks == 2);
+        for (size_t i = 0; i < off.size(); ++i) {
+            CHECK(on[i].to_vector<std::uint16_t>() == off[i].to_vector<std::uint16_t>());
+        }
     }
 }

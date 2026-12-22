@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -180,6 +181,8 @@ struct HybridDispatchConfig {
     std::vector<int> worker_cpus{};          // optional explicit CPU order (must be within affinity)
     double h2d_saturation_queue_us = 500.0;  // queue predictor threshold for IQ3 CPU overflow
     CostModelSeeds seeds{};
+    // Diagnostic control over actual Host misses only. Receives layer and expert ID.
+    std::function<bool(int, int)> decode_cpu_override{};
 };
 
 // Online hybrid Cold Expert dispatcher integrated with FORWARD-STACK / GRAPH-RUNNER:

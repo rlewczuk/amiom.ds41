@@ -43,3 +43,13 @@ amiom_add_test(
     LOCKS ram
     NEEDS AMIOM_MODEL
 )
+amiom_add_test(NAME device_loan_focus COMMAND test_hybrid_dispatch --test-suite=loan_focus LABEL device GPUS 2)
+
+amiom_add_test(
+    NAME model_loan_logit_parity_4gpu
+    COMMAND test_hybrid_dispatch --test-suite=loan
+    LABEL model
+    GPUS 4
+    LOCKS ram
+    NEEDS AMIOM_MODEL
+)
