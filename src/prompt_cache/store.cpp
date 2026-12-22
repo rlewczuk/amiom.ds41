@@ -136,7 +136,9 @@ struct State {
         std::optional<Key> parent;
         std::vector<Key> below;
     };
-    std::unordered_map<Key, DagEntry, KeyHash> point_dag_;
+    mutable std::unordered_map<Key, DagEntry, KeyHash> point_dag_;
+    mutable bool point_dag_dirty_ = false;
+    mutable bool point_dag_has_edges_ = false;
     std::array<double, 2> inflation_clock{0.0, 0.0};
     std::uint64_t next_serial = 1;
 
@@ -173,47 +175,78 @@ struct State {
         }
     }
 
-    void rebuild_point_dag() {
+    void mark_point_dag_dirty() { point_dag_dirty_ = true; }
+
+    void ensure_point_dag() const {
+        if (point_dag_dirty_) {
+            rebuild_point_dag();
+        }
+    }
+
+    void rebuild_point_dag() const {
         point_dag_.clear();
+        point_dag_dirty_ = false;
+        point_dag_has_edges_ = false;
         for (const auto& [rk, r] : records) {
             if (rk.kind != ObjectKind::point || r.tiers == 0) {
                 continue;
             }
             point_dag_.emplace(rk.key, DagEntry{.key = rk.key, .position = r.position, .kind = best_point_kind(r)});
         }
-        if (point_dag_.empty()) {
+        if (point_dag_.size() <= 1) {
             return;
         }
         const std::int32_t B = block();
         for (const auto& [id, es] : entries) {
             std::vector<std::pair<std::int32_t, Key>> chain;
+            const auto chain_has = [&](Key k) {
+                return std::any_of(chain.begin(), chain.end(), [&](const auto& p) { return p.second == k; });
+            };
             const auto add_key = [&](Key k) {
-                if (const auto dit = point_dag_.find(k); dit != point_dag_.end()) {
+                if (const auto dit = point_dag_.find(k); dit != point_dag_.end() && !chain_has(k)) {
                     chain.emplace_back(dit->second.position, k);
                 }
             };
             for (const Key& k : es->point_keys) {
                 add_key(k);
             }
-            std::unordered_set<std::string_view> visited;
-            visited.insert(es->id);
-            std::string_view cur_parent = es->parent;
-            while (!cur_parent.empty() && !visited.contains(cur_parent)) {
-                visited.insert(cur_parent);
-                const auto pit = entries.find(cur_parent);
-                if (pit == entries.end()) {
-                    break;
-                }
-                const EntryState& anc = *pit->second;
-                const auto [it_a, it_e] =
-                    std::mismatch(anc.tokens.begin(), anc.tokens.end(), es->tokens.begin(), es->tokens.end());
-                const auto lcp = static_cast<std::size_t>(it_a - anc.tokens.begin());
-                for (std::size_t j = 0; j < anc.points.size(); ++j) {
-                    if (static_cast<std::size_t>(anc.points[j].position) <= lcp) {
-                        add_key(anc.point_keys[j]);
+            if (!es->parent.empty() && es->parent != es->id) {
+                std::unordered_set<std::string_view> visited;
+                std::string_view cur_parent = es->parent;
+                std::size_t hops = 0;
+                while (!cur_parent.empty()) {
+                    if (hops == 1) {
+                        visited.insert(es->id);
+                        visited.insert(es->parent);
                     }
+                    if (hops >= 1 && !visited.insert(cur_parent).second) {
+                        break;
+                    }
+                    const auto pit = entries.find(cur_parent);
+                    if (pit == entries.end()) {
+                        break;
+                    }
+                    const EntryState& anc = *pit->second;
+                    bool need_lcp = false;
+                    for (const Key& ak : anc.point_keys) {
+                        if (point_dag_.contains(ak) && !chain_has(ak)) {
+                            need_lcp = true;
+                            break;
+                        }
+                    }
+                    if (need_lcp) {
+                        const auto [it_a, it_e] =
+                            std::mismatch(anc.tokens.begin(), anc.tokens.end(), es->tokens.begin(), es->tokens.end());
+                        const auto lcp = static_cast<std::size_t>(it_a - anc.tokens.begin());
+                        for (std::size_t j = 0; j < anc.points.size(); ++j) {
+                            if (static_cast<std::size_t>(anc.points[j].position) <= lcp) {
+                                add_key(anc.point_keys[j]);
+                            }
+                        }
+                    }
+                    cur_parent = anc.parent;
+                    ++hops;
                 }
-                cur_parent = anc.parent;
             }
             const auto n_toks = static_cast<std::int32_t>(es->tokens.size());
             const std::size_t max_k = es->block_keys.size();
@@ -223,7 +256,7 @@ struct State {
                 auto [lo, hi] = bounds.equal_range(boundary);
                 for (auto b = lo; b != hi; ++b) {
                     const Key pk = b->second;
-                    if (!point_dag_.contains(pk)) {
+                    if (!point_dag_.contains(pk) || chain_has(pk)) {
                         continue;
                     }
                     const Record& pr = records.at({ObjectKind::point, pk});
@@ -242,7 +275,6 @@ struct State {
                 }
             }
             std::sort(chain.begin(), chain.end());
-            chain.erase(std::unique(chain.begin(), chain.end()), chain.end());
             for (std::size_t i = 1; i < chain.size(); ++i) {
                 const Key child = chain[i].second;
                 const Key cand = chain[i - 1].second;
@@ -274,14 +306,19 @@ struct State {
         for (auto& [k, node] : point_dag_) {
             if (node.parent) {
                 point_dag_.at(*node.parent).below.push_back(k);
+                point_dag_has_edges_ = true;
             }
         }
-        for (auto& [k, node] : point_dag_) {
-            std::sort(node.below.begin(), node.below.end(), [&](const Key& a, const Key& b) {
-                const DagEntry& na = point_dag_.at(a);
-                const DagEntry& nb = point_dag_.at(b);
-                return na.position != nb.position ? na.position < nb.position : a < b;
-            });
+        if (point_dag_has_edges_) {
+            for (auto& [k, node] : point_dag_) {
+                if (node.below.size() > 1) {
+                    std::sort(node.below.begin(), node.below.end(), [&](const Key& a, const Key& b) {
+                        const DagEntry& na = point_dag_.at(a);
+                        const DagEntry& nb = point_dag_.at(b);
+                        return na.position != nb.position ? na.position < nb.position : a < b;
+                    });
+                }
+            }
         }
     }
 
@@ -299,6 +336,10 @@ struct State {
     }
 
     std::uint32_t live_descendant_count(Key k, double t) const {
+        ensure_point_dag();
+        if (!point_dag_has_edges_) {
+            return 0;
+        }
         const auto it = point_dag_.find(k);
         if (it == point_dag_.end()) {
             return 0;
@@ -315,6 +356,13 @@ struct State {
 
     bool is_dag_protected_at(const Record& r, double t, std::uint32_t* out_below = nullptr) const {
         if (r.kind != ObjectKind::point) {
+            if (out_below) {
+                *out_below = 0;
+            }
+            return false;
+        }
+        ensure_point_dag();
+        if (!point_dag_has_edges_) {
             if (out_below) {
                 *out_below = 0;
             }
@@ -370,25 +418,45 @@ struct State {
     }
 
     std::vector<PointDagLink> live_below_links(const EntryState& es) const {
+        if (es.point_keys.empty()) {
+            return es.below_links;
+        }
+        ensure_point_dag();
         bool any_loaded = false;
-        std::unordered_set<Key, KeyHash> entry_points;
-        entry_points.reserve(es.point_keys.size());
         for (const Key& k : es.point_keys) {
-            entry_points.insert(k);
             if (point_dag_.contains(k)) {
                 any_loaded = true;
+                break;
             }
         }
         if (!any_loaded && !es.below_links.empty()) {
             return es.below_links;
         }
+        if (!point_dag_has_edges_) {
+            return {};
+        }
+        const auto has_entry_point = [&](Key k) {
+            return std::find(es.point_keys.begin(), es.point_keys.end(), k) != es.point_keys.end();
+        };
         std::vector<PointDagLink> links;
-        for (const auto& [pk, node] : point_dag_) {
-            const bool parent_in = entry_points.contains(pk);
-            for (const Key& child_key : node.below) {
-                if (!parent_in && !entry_points.contains(child_key)) {
-                    continue;
+        for (std::size_t i = 0; i < es.point_keys.size(); ++i) {
+            const Key pk = es.point_keys[i];
+            bool dup = false;
+            for (std::size_t j = 0; j < i; ++j) {
+                if (es.point_keys[j] == pk) {
+                    dup = true;
+                    break;
                 }
+            }
+            if (dup) {
+                continue;
+            }
+            const auto it = point_dag_.find(pk);
+            if (it == point_dag_.end()) {
+                continue;
+            }
+            const DagEntry& node = it->second;
+            for (const Key& child_key : node.below) {
                 const auto cit = point_dag_.find(child_key);
                 if (cit == point_dag_.end()) {
                     continue;
@@ -402,6 +470,19 @@ struct State {
                         .parent_kind = node.kind,
                     });
             }
+            if (node.parent && !has_entry_point(*node.parent)) {
+                const auto pit = point_dag_.find(*node.parent);
+                if (pit != point_dag_.end()) {
+                    links.push_back(
+                        PointDagLink{
+                            .parent = *node.parent,
+                            .child = pk,
+                            .parent_position = pit->second.position,
+                            .child_position = node.position,
+                            .parent_kind = pit->second.kind,
+                        });
+                }
+            }
         }
         std::sort(links.begin(), links.end(), [](const PointDagLink& a, const PointDagLink& b) {
             return std::tie(a.parent_position, a.child_position, a.parent, a.child) <
@@ -413,24 +494,41 @@ struct State {
     std::vector<ObjectReuse> live_object_reuse(const EntryState& es) const {
         bool any_loaded = false;
         std::vector<ObjectReuse> out;
-        for (const RecKey& rk : named_by(es)) {
-            const auto it = records.find(rk);
+        const auto visit = [&](ObjectKind kind, Key key) {
+            const auto it = records.find({kind, key});
             if (it == records.end()) {
-                continue;
+                return;
             }
             any_loaded = true;
             if (it->second.use_count > 1 || it->second.restored_count > 0) {
                 out.push_back(
                     ObjectReuse{
-                        .kind = rk.kind,
-                        .key = rk.key,
+                        .kind = kind,
+                        .key = key,
                         .use_count = it->second.use_count,
                         .restored_count = it->second.restored_count,
                     });
             }
+        };
+        for (const Key& k : es.block_keys) {
+            visit(ObjectKind::block, k);
+        }
+        for (const Key& k : es.point_keys) {
+            visit(ObjectKind::point, k);
         }
         if (!any_loaded && !es.object_reuse.empty()) {
             return es.object_reuse;
+        }
+        if (out.size() > 1) {
+            std::sort(out.begin(), out.end(), [](const ObjectReuse& a, const ObjectReuse& b) {
+                return std::tie(a.kind, a.key) < std::tie(b.kind, b.key);
+            });
+            out.erase(
+                std::unique(
+                    out.begin(),
+                    out.end(),
+                    [](const ObjectReuse& a, const ObjectReuse& b) { return a.kind == b.kind && a.key == b.key; }),
+                out.end());
         }
         return out;
     }
@@ -512,7 +610,7 @@ struct State {
     // ---- records ----
 
     // Removes the record from the index (every Tier): a point also leaves its Entries' points.
-    void drop_record(const RecKey& rk, bool rebuild_dag = true) {
+    void drop_record(const RecKey& rk) {
         const auto it = records.find(rk);
         if (it == records.end()) {
             return;
@@ -545,9 +643,7 @@ struct State {
                 }
                 ref_entry(*es);
             }
-            if (rebuild_dag) {
-                rebuild_point_dag();
-            }
+            mark_point_dag_dirty();
             if (hooks) {
                 for (EntryState* es : owners) {
                     sync_entry_metadata(*es);
@@ -736,7 +832,7 @@ struct State {
         return out;
     }
 
-    bool evict_host(Record& r, int rank, double score, double t, bool rebuild_dag = true) {
+    bool evict_host(Record& r, int rank, double score, double t) {
         const ObjectFacts f = facts(r, t);
         advance_inflation_clock(Tier::host, score);
         policy->evicting(f, rank, Tier::host, t);
@@ -754,9 +850,9 @@ struct State {
         }
         const bool point_gone = r.kind == ObjectKind::point && r.tiers == 0;
         if (r.tiers == 0 && !queued) {
-            drop_record({r.kind, r.key}, rebuild_dag);
-        } else if (rebuild_dag && point_gone) {
-            rebuild_point_dag();
+            drop_record({r.kind, r.key});
+        } else if (point_gone) {
+            mark_point_dag_dirty();
         }
         return point_gone;
     }
@@ -771,22 +867,18 @@ struct State {
             return false;  // no eviction makes it fit
         }
         const double t = now();
-        bool dag_dirty = false;
         for (const Candidate& c : ordered(host_bit, true, t)) {
-            dag_dirty |= evict_host(*c.r, c.rank, c.score, t, false);
+            evict_host(*c.r, c.rank, c.score, t);
             if (fits()) {
                 break;
             }
-        }
-        if (dag_dirty) {
-            rebuild_point_dag();
         }
         return fits();
     }
 
     // ---- Entries ----
 
-    void remove_entry(EntryState* es, double t, bool drop_sole, std::uint64_t* freed, bool rebuild_dag = true) {
+    void remove_entry(EntryState* es, double t, bool drop_sole, std::uint64_t* freed) {
         const std::vector<RecKey> named = named_by(*es);
         unref_entry(*es, t);
         if (drop_sole) {
@@ -801,14 +893,12 @@ struct State {
                 if (freed) {
                     *freed += it->second.bytes * static_cast<std::uint64_t>(std::popcount(it->second.tiers));
                 }
-                drop_record(rk, false);
+                drop_record(rk);
             }
         }
         const std::string id = es->id;
         entries.erase(id);
-        if (rebuild_dag) {
-            rebuild_point_dag();
-        }
+        mark_point_dag_dirty();
         if (hooks) {
             hooks->entry_removed(id);
         }
@@ -822,10 +912,8 @@ struct State {
                 expired.push_back(es.get());
             }
         }
-        bool dag_dirty = false;
         for (EntryState* es : expired) {
-            remove_entry(es, es->expires_at, false, nullptr, false);
-            dag_dirty = true;
+            remove_entry(es, es->expires_at, false, nullptr);
         }
         std::vector<RecKey> due;
         for (auto& [rk, r] : records) {
@@ -834,13 +922,7 @@ struct State {
             }
         }
         for (const RecKey& rk : due) {
-            if (rk.kind == ObjectKind::point) {
-                dag_dirty = true;
-            }
-            drop_record(rk, false);
-        }
-        if (dag_dirty) {
-            rebuild_point_dag();
+            drop_record(rk);
         }
     }
 
@@ -914,7 +996,6 @@ struct State {
 
     // Keeps at most group_heads anonymous Entries in the group: the least recently used beyond go.
     void limit_group(const std::string& group, const EntryState* keep) {
-        bool dag_dirty = false;
         for (;;) {
             std::vector<EntryState*> heads;
             for (auto& [id, es] : entries) {
@@ -934,11 +1015,7 @@ struct State {
             if (!lru) {
                 break;
             }
-            remove_entry(lru, now(), false, nullptr, false);
-            dag_dirty = true;
-        }
-        if (dag_dirty) {
-            rebuild_point_dag();
+            remove_entry(lru, now(), false, nullptr);
         }
     }
 
@@ -1126,7 +1203,7 @@ void insert_objects(State& st, const Chain& c, std::vector<NewObject>& objects, 
             fresh.push_back({o.kind, keys.objects[i]});
         }
     }
-    st.rebuild_point_dag();
+    st.mark_point_dag_dirty();
     st.sync_entry_metadata(es);
     if (st.hooks) {
         for (const RecKey& rk : fresh) {
@@ -1467,8 +1544,8 @@ Status Store::fork(std::string_view id, std::string_view from, Ttl ttl) {
     if (id == from) {
         s.ttl = ttl;
         s.expires_at = st.policy->expires_at(s);
-        st.sync_entry_metadata(s);
         if (st.hooks) {
+            st.sync_entry_metadata(s);
             st.hooks->entry_changed(s);
         }
     } else {
@@ -1478,17 +1555,22 @@ Status Store::fork(std::string_view id, std::string_view from, Ttl ttl) {
         copy->created = copy->last_used = t;
         copy->ttl = ttl;
         // The copy's points name the copy's own PointRefs: ref_entry builds them afresh.
+        bool overwrote = false;
         if (const auto old = st.entries.find(id); old != st.entries.end()) {
             st.unref_entry(*old->second, t);
             st.entries.erase(old);
+            overwrote = true;
         }
         EntryState* es = copy.get();
         st.entries.emplace(std::string(id), std::move(copy));
         st.ref_entry(*es);
         es->expires_at = st.policy->expires_at(*es);
-        st.rebuild_point_dag();
-        st.sync_entry_metadata(*es);
+        // A fresh fork copies s's tokens, points, and below_links verbatim and adds no point records or PointKinds.
+        if (overwrote) {
+            st.mark_point_dag_dirty();
+        }
         if (st.hooks) {
+            st.sync_entry_metadata(*es);
             st.hooks->entry_changed(*es);
         }
     }
@@ -1511,8 +1593,8 @@ Status Store::set_ttl(std::string_view id, Ttl ttl) {
     es.ttl = ttl;
     es.last_used = st.now();
     es.expires_at = st.policy->expires_at(es);
-    st.sync_entry_metadata(es);
     if (st.hooks) {
+        st.sync_entry_metadata(es);
         st.hooks->entry_changed(es);
     }
     lock.unlock();
@@ -1574,8 +1656,27 @@ std::optional<EntryInfo> Store::entry(std::string_view id) const {
 std::vector<EntryInfo> Store::entries() const {
     const std::lock_guard lock(state_->mu);
     std::vector<EntryInfo> out;
+    out.reserve(state_->entries.size());
     for (const auto& [id, es] : state_->entries) {
         out.push_back(state_->info(*es, false));
+    }
+    return out;
+}
+
+std::vector<EntrySummary> Store::entry_summaries() const {
+    const std::lock_guard lock(state_->mu);
+    std::vector<EntrySummary> out;
+    out.reserve(state_->entries.size());
+    for (const auto& [id, es] : state_->entries) {
+        out.push_back(
+            EntrySummary{
+                .id = es->id,
+                .group = es->group,
+                .head_tokens = static_cast<std::int32_t>(es->tokens.size()),
+                .created = es->created,
+                .last_used = es->last_used,
+                .expires_at = es->expires_at,
+            });
     }
     return out;
 }
@@ -1650,7 +1751,7 @@ void Store::insert_lower(
             it->second.tiers |= tier_bit(tier);
             st.apply_reuse_from_refs(it->second);
             if (kind == ObjectKind::point && prev == 0) {
-                st.rebuild_point_dag();
+                st.mark_point_dag_dirty();
             }
             return;
         }
@@ -1682,7 +1783,7 @@ void Store::insert_lower(
         }
         st.records.emplace(rk, std::move(r));
         if (kind == ObjectKind::point) {
-            st.rebuild_point_dag();
+            st.mark_point_dag_dirty();
         }
     }
     st.cv.notify_all();
@@ -1720,7 +1821,7 @@ void Store::restore_entry(Entry e) {
         st.ref_entry(*p);
         st.apply_reuse_from_entry(*p);
         p->expires_at = st.policy->expires_at(*p);
-        st.rebuild_point_dag();
+        st.mark_point_dag_dirty();
     }
     st.cv.notify_all();
 }
@@ -1787,7 +1888,7 @@ Status Store::mark(Tier tier, ObjectKind kind, Key key, bool present) {
             }
             it->second.tiers |= tier_bit(tier);
             if (kind == ObjectKind::point && prev == 0) {
-                st.rebuild_point_dag();
+                st.mark_point_dag_dirty();
             }
         } else {
             const bool had_tier = (it->second.tiers & tier_bit(tier)) != 0;
@@ -1834,6 +1935,7 @@ std::vector<ObjectSummary> Store::objects(Tier tier) const {
 std::optional<PointDagNode> Store::point_dag(Key point_key) const {
     const State& st = *state_;
     const std::lock_guard lock(st.mu);
+    st.ensure_point_dag();
     const auto it = st.point_dag_.find(point_key);
     if (it == st.point_dag_.end()) {
         return std::nullopt;
@@ -1968,7 +2070,7 @@ Hold Store::publish_pinned(const Chain& c, std::int32_t position, std::vector<Ne
         }
         changed = !fresh.empty();
         if (point_touched) {
-            st.rebuild_point_dag();
+            st.mark_point_dag_dirty();
         }
         if (st.hooks) {
             for (const RecKey& rk : fresh) {

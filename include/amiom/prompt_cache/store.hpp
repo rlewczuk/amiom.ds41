@@ -200,6 +200,13 @@ struct TierBytes {
     std::int32_t blocks = 0, points = 0;
 };
 
+struct EntrySummary {
+    std::string id;
+    std::string group;
+    std::int32_t head_tokens = 0;
+    double created = 0, last_used = 0, expires_at = 0;
+};
+
 struct EntryInfo {
     Entry entry;
     std::int32_t head_tokens = 0;  // the head's length, also where entries() leaves Entry::tokens empty
@@ -304,7 +311,8 @@ public:
     Status discard(ObjectKind, Key);  // a copy failed its check: drop it everywhere
     std::vector<std::string> referrers(ObjectKind, Key) const;
     std::optional<EntryInfo> entry(std::string_view id) const;
-    std::vector<EntryInfo> entries() const;  // Entry::tokens left empty
+    std::vector<EntryInfo> entries() const;             // Entry::tokens left empty
+    std::vector<EntrySummary> entry_summaries() const;  // lightweight listing for stats
     Stats stats() const;
     void sweep();
     void set_host_capacity(std::uint64_t bytes);

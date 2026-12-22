@@ -1385,4 +1385,178 @@ TEST_CASE("PromptCache Options::smart_points enforces M-align in admit/targets a
     CHECK(t2_after.forks == std::vector<std::int64_t>{1280});
 }
 
+TEST_CASE("Store lazy point_dag preserves exact DAG state across fork, overwrite, remove, and 1,000 forks") {
+    const pc::Key ns = test_ns();
+    constexpr std::int32_t kBlock = 512;
+    pc::Store store(ns, {.host_bytes = 64u * 1024 * 1024, .block_tokens = kBlock, .sweeper = false});
+
+    std::vector<std::int32_t> tok_root(1024);
+    for (std::int32_t i = 0; i < 1024; ++i) {
+        tok_root[static_cast<std::size_t>(i)] = 100 + i;
+    }
+    std::vector<std::int32_t> tok_a = tok_root;
+    tok_a.resize(1536);
+    for (std::int32_t i = 1024; i < 1536; ++i) {
+        tok_a[static_cast<std::size_t>(i)] = 5000 + i;
+    }
+    std::vector<std::int32_t> tok_b = tok_root;
+    tok_b.resize(1600);
+    for (std::int32_t i = 1024; i < 1600; ++i) {
+        tok_b[static_cast<std::size_t>(i)] = 9000 + i;
+    }
+
+    const pc::Chain chain_root(ns, tok_root);
+    const pc::Chain chain_a(ns, tok_a);
+    const pc::Chain chain_b(ns, tok_b);
+    const pc::Key head_key = chain_root.at(1024);
+    const pc::Key desc_a_key = chain_a.at(1536);
+    const pc::Key desc_b_key = chain_b.at(1600);
+
+    {
+        pc::Turn t;
+        t.id = "root";
+        t.chain = &chain_root;
+        t.history_end = 1024;
+        t.prompt_tokens = 1024;
+        t.kv_tokens = 1024;
+        t.points = {{.position = 1024, .kind = pc::PointKind::head}};
+        t.objects.push_back({.kind = pc::ObjectKind::block, .position = 512, .payload = make_buf(store, 4096, 0x01)});
+        t.objects.push_back({.kind = pc::ObjectKind::block, .position = 1024, .payload = make_buf(store, 4096, 0x02)});
+        t.objects.push_back({.kind = pc::ObjectKind::point, .position = 1024, .payload = make_buf(store, 4096, 0x03)});
+        REQUIRE(store.commit(std::move(t)).id == "root");
+    }
+    {
+        pc::Turn t;
+        t.id = "branch-a";
+        t.parent = "root";
+        t.chain = &chain_a;
+        t.history_end = 1536;
+        t.prompt_tokens = 1536;
+        t.kv_tokens = 1536;
+        t.points = {
+            {.position = 1024, .kind = pc::PointKind::head},
+            {.position = 1536, .kind = pc::PointKind::generation_end},
+        };
+        t.objects.push_back({.kind = pc::ObjectKind::block, .position = 1536, .payload = make_buf(store, 4096, 0x04)});
+        t.objects.push_back({.kind = pc::ObjectKind::point, .position = 1536, .payload = make_buf(store, 4096, 0x05)});
+        REQUIRE(store.commit(std::move(t)).id == "branch-a");
+    }
+    {
+        pc::Turn t;
+        t.id = "branch-b";
+        t.parent = "root";
+        t.chain = &chain_b;
+        t.history_end = 1600;
+        t.prompt_tokens = 1600;
+        t.kv_tokens = 1600;
+        t.points = {
+            {.position = 1024, .kind = pc::PointKind::head},
+            {.position = 1600, .kind = pc::PointKind::generation_end},
+        };
+        t.objects.push_back({.kind = pc::ObjectKind::point, .position = 1600, .payload = make_buf(store, 4096, 0x06)});
+        REQUIRE(store.commit(std::move(t)).id == "branch-b");
+    }
+
+    // Initial DAG: head -> {desc_a, desc_b}.
+    {
+        const auto node = store.point_dag(head_key);
+        REQUIRE(node.has_value());
+        CHECK(node->descendant_count == 2);
+        CHECK(node->dag_protected);
+        CHECK(node->below == std::vector<pc::Key>{desc_a_key, desc_b_key});
+        CHECK(store.is_dag_protected(head_key));
+    }
+
+    // Fresh fork preserves DAG state without dirtying it.
+    REQUIRE(store.fork("fork-a", "branch-a", {}) == pc::Status::ok);
+    {
+        const auto node = store.point_dag(head_key);
+        REQUIRE(node.has_value());
+        CHECK(node->descendant_count == 2);
+        CHECK(node->dag_protected);
+        CHECK(node->below == std::vector<pc::Key>{desc_a_key, desc_b_key});
+        const auto info = store.entry("fork-a");
+        REQUIRE(info.has_value());
+        REQUIRE(info->entry.below_links.size() == 2);
+        CHECK(info->entry.below_links[0].parent == head_key);
+        CHECK(info->entry.below_links[0].child == desc_a_key);
+        CHECK(info->entry.below_links[1].parent == head_key);
+        CHECK(info->entry.below_links[1].child == desc_b_key);
+    }
+
+    // Overwriting an existing entry via fork updates DAG live descendants.
+    REQUIRE(store.fork("branch-b", "branch-a", {}) == pc::Status::ok);
+    {
+        const auto node = store.point_dag(head_key);
+        REQUIRE(node.has_value());
+        CHECK(node->descendant_count == 1);
+        CHECK(node->dag_protected);
+        CHECK(node->below == std::vector<pc::Key>{desc_a_key});
+    }
+
+    // Removing all entries referencing desc_a drops desc_a and unprotects head.
+    REQUIRE(store.remove("branch-a") == pc::Status::ok);
+    REQUIRE(store.remove("fork-a") == pc::Status::ok);
+    REQUIRE(store.remove("branch-b") == pc::Status::ok);
+    {
+        const auto node = store.point_dag(head_key);
+        REQUIRE(node.has_value());
+        CHECK(node->descendant_count == 0);
+        CHECK_FALSE(node->dag_protected);
+        CHECK(node->below.empty());
+        CHECK_FALSE(store.is_dag_protected(head_key));
+    }
+
+    // 1,000 forks of an entry with two points: fork, remove, entry_summaries, and DAG queries stay exact.
+    std::vector<std::int32_t> tok_scale(1104);
+    for (std::int32_t i = 0; i < 1104; ++i) {
+        tok_scale[static_cast<std::size_t>(i)] = 20000 + i;
+    }
+    const pc::Chain chain_scale(ns, tok_scale);
+    const pc::Key scale_head = chain_scale.at(1024);
+    const pc::Key scale_end = chain_scale.at(1104);
+    {
+        pc::Turn t;
+        t.id = "scale-base";
+        t.group = "g-scale";
+        t.chain = &chain_scale;
+        t.history_end = 1100;
+        t.prompt_tokens = 1100;
+        t.kv_tokens = 1104;
+        t.points = {
+            {.position = 1024, .kind = pc::PointKind::head},
+            {.position = 1104, .kind = pc::PointKind::generation_end},
+        };
+        t.objects.push_back({.kind = pc::ObjectKind::block, .position = 512, .payload = make_buf(store, 4096, 0x10)});
+        t.objects.push_back({.kind = pc::ObjectKind::block, .position = 1024, .payload = make_buf(store, 4096, 0x11)});
+        t.objects.push_back({.kind = pc::ObjectKind::point, .position = 1024, .payload = make_buf(store, 4096, 0x12)});
+        t.objects.push_back({.kind = pc::ObjectKind::point, .position = 1104, .payload = make_buf(store, 4096, 0x13)});
+        REQUIRE(store.commit(std::move(t)).id == "scale-base");
+    }
+    for (int k = 0; k < 1000; ++k) {
+        REQUIRE(store.fork("sf" + std::to_string(k), "scale-base", {}) == pc::Status::ok);
+    }
+    REQUIRE(store.remove("sf0") == pc::Status::ok);
+    REQUIRE(store.fork("sf1000", "scale-base", {}) == pc::Status::ok);
+
+    const auto scale_node = store.point_dag(scale_head);
+    REQUIRE(scale_node.has_value());
+    CHECK(scale_node->descendant_count == 1);
+    CHECK(scale_node->dag_protected);
+    CHECK(scale_node->below == std::vector<pc::Key>{scale_end});
+
+    const std::vector<pc::EntrySummary> summaries = store.entry_summaries();
+    const std::vector<pc::EntryInfo> infos = store.entries();
+    REQUIRE(summaries.size() == 1002);  // root + scale-base + 1,000 forks
+    REQUIRE(infos.size() == summaries.size());
+    for (std::size_t i = 0; i < summaries.size(); ++i) {
+        CHECK(summaries[i].id == infos[i].entry.id);
+        CHECK(summaries[i].group == infos[i].entry.group);
+        CHECK(summaries[i].head_tokens == infos[i].head_tokens);
+        CHECK(summaries[i].created == infos[i].entry.created);
+        CHECK(summaries[i].last_used == infos[i].entry.last_used);
+        CHECK(summaries[i].expires_at == infos[i].expires_at);
+    }
+}
+
 TEST_SUITE_END();

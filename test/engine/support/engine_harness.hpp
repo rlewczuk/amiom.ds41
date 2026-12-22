@@ -152,40 +152,59 @@ public:
     }
 
 protected:
+    std::streamsize xsputn(const char* s, std::streamsize n) override {
+        std::streamsize written = 0;
+        while (written < n) {
+            const char* p = s + written;
+            const std::size_t rem = static_cast<std::size_t>(n - written);
+            std::chrono::milliseconds delay{0};
+            {
+                const std::lock_guard lock(mutex_);
+                if (slow_ && current_.empty() && lines_.size() == slow_at_) {
+                    delay = *slow_;
+                    slow_.reset();
+                    slow_started_ = true;
+                }
+            }
+            if (delay.count() > 0) {
+                cv_.notify_all();
+                std::this_thread::sleep_for(delay);
+            }
+            const std::string_view sv(p, rem);
+            const std::size_t nl = sv.find('\n');
+            const std::size_t chunk = nl == std::string_view::npos ? rem : nl;
+            bool completed = false;
+            {
+                const std::lock_guard lock(mutex_);
+                if (fail_after_ && lines_.size() >= *fail_after_) {
+                    failed_ = true;
+                    return written;
+                }
+                if (chunk > 0) {
+                    current_.append(p, chunk);
+                }
+                if (nl != std::string_view::npos) {
+                    lines_.push_back(std::move(current_));
+                    arrivals_.push_back(std::chrono::steady_clock::now());
+                    current_.clear();
+                    completed = true;
+                }
+            }
+            if (completed) {
+                cv_.notify_all();
+                written += static_cast<std::streamsize>(chunk + 1);
+            } else {
+                written += static_cast<std::streamsize>(chunk);
+            }
+        }
+        return written;
+    }
     int_type overflow(int_type c) override {
         if (traits_type::eq_int_type(c, traits_type::eof())) {
             return traits_type::not_eof(c);
         }
-        std::chrono::milliseconds delay{0};
-        {
-            const std::lock_guard lock(mutex_);
-            if (slow_ && current_.empty() && lines_.size() == slow_at_) {
-                delay = *slow_;
-                slow_.reset();
-                slow_started_ = true;
-            }
-        }
-        if (delay.count() > 0) {
-            cv_.notify_all();
-            std::this_thread::sleep_for(delay);
-        }
-        {
-            const std::lock_guard lock(mutex_);
-            if (fail_after_ && lines_.size() >= *fail_after_) {
-                failed_ = true;
-                return traits_type::eof();
-            }
-            if (traits_type::to_char_type(c) == '\n') {
-                lines_.push_back(std::move(current_));
-                arrivals_.push_back(std::chrono::steady_clock::now());
-                current_.clear();
-            } else {
-                current_ += traits_type::to_char_type(c);
-                return c;
-            }
-        }
-        cv_.notify_all();
-        return c;
+        const char ch = traits_type::to_char_type(c);
+        return xsputn(&ch, 1) == 1 ? c : traits_type::eof();
     }
     int sync() override {
         const std::lock_guard lock(mutex_);

@@ -23,6 +23,11 @@ nlohmann::json off_stats_result();
 // `device_sessions` KV sets beyond the running sessions; the SSD Tier's capacity and dirs from `ssd` while it is open.
 nlohmann::json stats_result(
     const prompt_cache::Stats&,
+    std::vector<prompt_cache::EntrySummary>,
+    std::int32_t device_sessions,
+    const std::optional<prompt_cache::SsdStats>& ssd = std::nullopt);
+nlohmann::json stats_result(
+    const prompt_cache::Stats&,
     std::vector<prompt_cache::EntryInfo>,
     std::int32_t device_sessions,
     const std::optional<prompt_cache::SsdStats>& ssd = std::nullopt);

@@ -63,22 +63,35 @@ json off_stats_result() {
 
 json stats_result(
     const pc::Stats& s,
-    std::vector<pc::EntryInfo> entries,
+    std::vector<pc::EntrySummary> entries,
     std::int32_t device_sessions,
     const std::optional<pc::SsdStats>& ssd) {
-    std::sort(entries.begin(), entries.end(), [](const pc::EntryInfo& a, const pc::EntryInfo& b) {
-        return a.entry.id < b.entry.id;
-    });
-    json list = json::array();
-    for (const pc::EntryInfo& e : entries) {
-        list.push_back({
-            {"entry", e.entry.id},
-            {"group", name_or_null(e.entry.group)},
-            {"tokens", e.head_tokens},
-            {"created", std::llround(e.entry.created)},
-            {"last_used", std::llround(e.entry.last_used)},
-            {"expires_at", time_or_null(e.expires_at)},
+    if (!std::is_sorted(entries.begin(), entries.end(), [](const pc::EntrySummary& a, const pc::EntrySummary& b) {
+            return a.id < b.id;
+        })) {
+        std::sort(entries.begin(), entries.end(), [](const pc::EntrySummary& a, const pc::EntrySummary& b) {
+            return a.id < b.id;
         });
+    }
+    json list = json::array();
+    list.get_ref<json::array_t&>().reserve(entries.size());
+    for (const pc::EntrySummary& e : entries) {
+        auto& obj = list.emplace_back(json::object());
+        auto& m = obj.get_ref<json::object_t&>();
+        m.emplace_hint(m.end(), "created", std::llround(e.created));
+        m.emplace_hint(m.end(), "entry", e.id);
+        if (std::isfinite(e.expires_at)) {
+            m.emplace_hint(m.end(), "expires_at", std::llround(e.expires_at));
+        } else {
+            m.emplace_hint(m.end(), "expires_at", nullptr);
+        }
+        if (e.group.empty()) {
+            m.emplace_hint(m.end(), "group", nullptr);
+        } else {
+            m.emplace_hint(m.end(), "group", e.group);
+        }
+        m.emplace_hint(m.end(), "last_used", std::llround(e.last_used));
+        m.emplace_hint(m.end(), "tokens", e.head_tokens);
     }
     const auto host = static_cast<std::size_t>(pc::Tier::host), ssd_tier = static_cast<std::size_t>(pc::Tier::ssd);
     std::uint64_t ssd_capacity = 0;
@@ -115,6 +128,27 @@ json stats_result(
           {"evicted_bytes", s.evicted_bytes}}},
         {"entries", std::move(list)},
     };
+}
+
+json stats_result(
+    const pc::Stats& s,
+    std::vector<pc::EntryInfo> entries,
+    std::int32_t device_sessions,
+    const std::optional<pc::SsdStats>& ssd) {
+    std::vector<pc::EntrySummary> summaries;
+    summaries.reserve(entries.size());
+    for (pc::EntryInfo& e : entries) {
+        summaries.push_back(
+            pc::EntrySummary{
+                .id = std::move(e.entry.id),
+                .group = std::move(e.entry.group),
+                .head_tokens = e.head_tokens,
+                .created = e.entry.created,
+                .last_used = e.entry.last_used,
+                .expires_at = e.expires_at,
+            });
+    }
+    return stats_result(s, std::move(summaries), device_sessions, ssd);
 }
 
 json entry_result(const pc::EntryInfo& info, std::optional<std::int32_t> resident, std::int32_t block_tokens) {
@@ -181,7 +215,7 @@ std::variant<json, protocol::FinalError> answer_cache(const protocol::Request& r
         return entry_result(*info, cache.resident(info->entry.tokens, info->entry.kv_tokens), store.block_tokens());
     };
     if (std::holds_alternative<protocol::CacheStats>(request)) {
-        return stats_result(store.stats(), store.entries(), cache.device_sessions(), cache.ssd_stats());
+        return stats_result(store.stats(), store.entry_summaries(), cache.device_sessions(), cache.ssd_stats());
     }
     if (const auto* g = std::get_if<protocol::CacheGet>(&request)) {
         return get(g->entry, "entry");
