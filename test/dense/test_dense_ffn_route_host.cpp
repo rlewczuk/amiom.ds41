@@ -320,7 +320,10 @@ void reference_route_rows(
 }
 
 bool same_bits(std::span<const float> a, std::span<const float> b) {
-    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    if (a.size() != b.size()) {
+        return false;
+    }
+    return a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
 }
 
 // Seeded staging rows of `width` columns, the last n the scores: kind 0 continuous (a softmax's spread), 1 a few
@@ -350,6 +353,18 @@ std::vector<float> seeded_staging(int rows, int width, int n, int kind, std::uin
 }
 
 }  // namespace
+
+TEST_CASE("same_bits handles empty spans without null memcmp and compares float bits") {
+    const std::vector<float> empty_a;
+    const std::vector<float> empty_b;
+    const std::vector<float> pos_zero{0.0f};
+    const std::vector<float> neg_zero{-0.0f};
+    CHECK(same_bits(empty_a, empty_b));
+    CHECK_FALSE(same_bits(empty_a, pos_zero));
+    CHECK_FALSE(same_bits(pos_zero, empty_a));
+    CHECK(same_bits(pos_zero, pos_zero));
+    CHECK_FALSE(same_bits(pos_zero, neg_zero));
+}
 
 TEST_CASE("route_rows equals the partial_sort reference bit for bit at DeepSeek's and synthetic shapes") {
     struct Shape {
