@@ -257,7 +257,7 @@ struct RankStepBuffers {
     Tensor router_picks;    // [max_rows, top_k] I32
     Tensor router_weights;  // [max_rows, top_k] F32
     Tensor local_hot_ids;   // [max_rows, top_k] I32
-    Tensor cold_out_rank0;  // [max_rows, D] BF16 (allocated on rank 0 only)
+    Tensor cold_out_rank0;  // [max_rows, D] BF16 (allocated on every rank; per-rank cold output)
     Tensor shared_gate;     // [max_rows, shared_inter_local] BF16
     Tensor shared_up;       // [max_rows, shared_inter_local] BF16
     Tensor shared_h;        // [max_rows, shared_inter_local] BF16
@@ -325,6 +325,7 @@ struct BackboneStepBuffers::State {
     bool step_started = false;
     bool hot_ids_uploaded = false;
     bool hot_ids_consumed = false;
+    bool cold_per_rank = false;  // current hook writes every rank's cold buffer (selected by segment B key)
 };
 
 }  // namespace amiom::model

@@ -1100,6 +1100,45 @@ void exec_layer_segment_a(
     }
 }
 
+void fill_cold_expert_dispatch_request(
+    ColdExpertDispatchRequest& req,
+    int layer,
+    int active_rows,
+    int bucket_rows,
+    int top_k,
+    std::size_t dim,
+    BackboneStepBuffers::State& st,
+    int world_size,
+    Stream& compute_stream_rank0,
+    std::span<const std::int32_t> picks,
+    std::span<const float> weights,
+    std::span<std::span<std::int32_t>> local_hot) {
+    const auto R = static_cast<std::size_t>(bucket_rows);
+    const auto D = dim;
+    for (int r = 0; r < world_size; ++r) {
+        const std::size_t ru = static_cast<std::size_t>(r);
+        req.ffn_x_views[ru] = st.ranks[ru].ffn_x.view(0u, Shape{R, D}, DataType::BF16);
+        req.cold_out_views[ru] = st.ranks[ru].cold_out_rank0.view(0u, Shape{R, D}, DataType::BF16);
+    }
+    const bool is_prefill = bucket_rows > 32;
+    req.args = ColdExpertDispatchArgs{
+        .layer = layer,
+        .active_rows = active_rows,
+        .bucket_rows = bucket_rows,
+        .top_k = top_k,
+        .picks_host = picks,
+        .weights_host = weights,
+        .ffn_x_device = &req.ffn_x_views[0],
+        .local_hot_ids_host_out = local_hot,
+        .cold_out_rank0 = &req.cold_out_views[0],
+        .compute_stream_rank0 = &compute_stream_rank0,
+        .ffn_x_per_rank = std::span<const Tensor>{req.ffn_x_views.data(), static_cast<std::size_t>(world_size)},
+        .cold_out_per_rank = std::span<Tensor>{req.cold_out_views.data(), static_cast<std::size_t>(world_size)},
+        .phase = is_prefill ? placement::Phase::prefill : placement::Phase::decode,
+        .prompt_tokens = is_prefill ? active_rows : 0,
+    };
+}
+
 void exec_layer_routing_and_cold(
     const BackboneImpl& impl,
     int layer,
@@ -1143,23 +1182,22 @@ void exec_layer_routing_and_cold(
             std::span<std::int32_t>{st.local_hot_ids_host[static_cast<std::size_t>(r)].data(), R * top_k};
     }
 
-    Tensor ffn_x0_v = rb0.ffn_x.view(0u, Shape{R, D}, DataType::BF16);
-    Tensor cold_out0_v = rb0.cold_out_rank0.view(0u, Shape{R, D}, DataType::BF16);
-
-    hook.dispatch(
-        ColdExpertDispatchArgs{
-            .layer = layer,
-            .active_rows = st.host_meta.active_rows,
-            .bucket_rows = st.host_meta.bucket_rows,
-            .top_k = args.n_activated_experts,
-            .picks_host = std::span<const std::int32_t>{st.picks_host.data(), R * top_k},
-            .weights_host = std::span<const float>{st.weights_host.data(), R * top_k},
-            .ffn_x_device = &ffn_x0_v,
-            .local_hot_ids_host_out =
-                std::span<std::span<std::int32_t>>{hot_spans.data(), static_cast<std::size_t>(ws)},
-            .cold_out_rank0 = &cold_out0_v,
-            .compute_stream_rank0 = &comp0,
-        });
+    st.cold_per_rank = hook.writes_per_rank_cold();
+    ColdExpertDispatchRequest cold_req;
+    fill_cold_expert_dispatch_request(
+        cold_req,
+        layer,
+        st.host_meta.active_rows,
+        st.host_meta.bucket_rows,
+        args.n_activated_experts,
+        D,
+        st,
+        ws,
+        comp0,
+        std::span<const std::int32_t>{st.picks_host.data(), R * top_k},
+        std::span<const float>{st.weights_host.data(), R * top_k},
+        std::span<std::span<std::int32_t>>{hot_spans.data(), static_cast<std::size_t>(ws)});
+    hook.dispatch(cold_req.args);
 
     // Async H2D of per-rank local_hot_ids behind Event fences.
     for (int r = 0; r < ws; ++r) {
@@ -1277,12 +1315,12 @@ void exec_layer_segment_b_graph(
             }
         }
 
-        // 3. Add rank-0 Cold Expert contribution
+        // 3. Add Cold Expert contribution: each rank's buffer when the hook writes per rank, else rank 0 only.
+        if (cold_present && (st.cold_per_rank || r == 0)) {
+            Tensor cold_out_v = rb.cold_out_rank0.view(0u, Shape{R, D}, DataType::BF16);
+            ops::add(routed_out_v, cold_out_v, routed_out_v, &comp);
+        }
         if (r == 0) {
-            if (cold_present) {
-                Tensor cold_out0_v = rb.cold_out_rank0.view(0u, Shape{R, D}, DataType::BF16);
-                ops::add(routed_out_v, cold_out0_v, routed_out_v, &comp);
-            }
             fire_debug_tap(debug, layer, "routed.out", routed_out_v);
         }
 

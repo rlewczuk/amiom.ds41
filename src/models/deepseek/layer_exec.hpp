@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <optional>
 
@@ -106,6 +107,36 @@ void exec_layer_segment_a(
     const TapCaptureConfig& taps,
     bool kv_only_for_ced,
     const DebugTapHook* debug);
+
+// Per-rank cold-hook dispatch request: owns the rank ffn_x / cold_out Tensor views and the
+// ColdExpertDispatchArgs that reference them (both Backbone and GraphRunner paths use this).
+// The args spans point into this object's member arrays, so the request is filled in place and
+// must not be copied or moved (returning it by value would dangle without guaranteed elision).
+struct ColdExpertDispatchRequest {
+    std::array<Tensor, 4> ffn_x_views{};
+    std::array<Tensor, 4> cold_out_views{};
+    ColdExpertDispatchArgs args{};
+
+    ColdExpertDispatchRequest() = default;
+    ColdExpertDispatchRequest(const ColdExpertDispatchRequest&) = delete;
+    ColdExpertDispatchRequest& operator=(const ColdExpertDispatchRequest&) = delete;
+    ColdExpertDispatchRequest(ColdExpertDispatchRequest&&) = delete;
+    ColdExpertDispatchRequest& operator=(ColdExpertDispatchRequest&&) = delete;
+};
+
+void fill_cold_expert_dispatch_request(
+    ColdExpertDispatchRequest& req,
+    int layer,
+    int active_rows,
+    int bucket_rows,
+    int top_k,
+    std::size_t dim,
+    BackboneStepBuffers::State& st,
+    int world_size,
+    Stream& compute_stream_rank0,
+    std::span<const std::int32_t> picks,
+    std::span<const float> weights,
+    std::span<std::span<std::int32_t>> local_hot);
 
 void exec_layer_routing_and_cold(
     const BackboneImpl& impl,

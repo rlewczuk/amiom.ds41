@@ -107,6 +107,7 @@ std::size_t SegmentBKeyHash::operator()(const SegmentBKey& k) const noexcept {
     hash_combine(h, static_cast<std::uint64_t>(k.layer));
     hash_combine(h, static_cast<std::uint64_t>(k.bucket_rows));
     hash_combine(h, k.cold_present ? 1ULL : 0ULL);
+    hash_combine(h, k.cold_per_rank ? 1ULL : 0ULL);
     return h;
 }
 
@@ -746,8 +747,7 @@ struct GraphRunner::Impl {
         std::size_t HD,
         std::size_t hc_mult,
         std::size_t top_k,
-        std::size_t engram_in_dim,
-        int rank) {
+        std::size_t engram_in_dim) {
         const std::size_t pad_rows = R - active;
         if (pad_rows == 0u) {
             return;
@@ -785,9 +785,7 @@ struct GraphRunner::Impl {
         poison_bf16(rb.routed_out, D);
         poison_bf16(rb.ffn_partial, D);
         poison_bf16(rb.final_norm, D);
-        if (rank == 0) {
-            poison_bf16(rb.cold_out_rank0, D);
-        }
+        poison_bf16(rb.cold_out_rank0, D);
         if (engram_in_dim > 0u) {
             poison_bf16(rb.engram_rows_pad, engram_in_dim);
         }
@@ -834,23 +832,22 @@ struct GraphRunner::Impl {
                 pinned.local_hot_ids[static_cast<std::size_t>(r)].span(total_entries);
         }
 
-        Tensor ffn_x0_v = rb0.ffn_x.view(0u, Shape{R, D}, DataType::BF16);
-        Tensor cold_out0_v = rb0.cold_out_rank0.view(0u, Shape{R, D}, DataType::BF16);
-
-        hook.dispatch(
-            ColdExpertDispatchArgs{
-                .layer = layer,
-                .active_rows = st.host_meta.active_rows,
-                .bucket_rows = st.host_meta.bucket_rows,
-                .top_k = args.n_activated_experts,
-                .picks_host = pinned.picks.span(total_entries),
-                .weights_host = pinned.weights.span(total_entries),
-                .ffn_x_device = &ffn_x0_v,
-                .local_hot_ids_host_out =
-                    std::span<std::span<std::int32_t>>{hot_spans.data(), static_cast<std::size_t>(ws)},
-                .cold_out_rank0 = &cold_out0_v,
-                .compute_stream_rank0 = &comp0,
-            });
+        st.cold_per_rank = hook.writes_per_rank_cold();
+        detail::ColdExpertDispatchRequest cold_req;
+        detail::fill_cold_expert_dispatch_request(
+            cold_req,
+            layer,
+            st.host_meta.active_rows,
+            st.host_meta.bucket_rows,
+            args.n_activated_experts,
+            D,
+            st,
+            ws,
+            comp0,
+            pinned.picks.span(total_entries),
+            pinned.weights.span(total_entries),
+            std::span<std::span<std::int32_t>>{hot_spans.data(), static_cast<std::size_t>(ws)});
+        hook.dispatch(cold_req.args);
 
         for (int r = 0; r < ws; ++r) {
             hot_const_spans[static_cast<std::size_t>(r)] =
@@ -1120,7 +1117,7 @@ struct GraphRunner::Impl {
             copy_to_device(xfer, pinned.identity_pre_mix.bytes(R * hc_mult), pre_mix_v);
 
             if (poison_plan.active) {
-                poison_pad_rows_on_transfer(rb, xfer, active, R, D, HD, hc_mult, top_k, st.engram_in_dim, r);
+                poison_pad_rows_on_transfer(rb, xfer, active, R, D, HD, hc_mult, top_k, st.engram_in_dim);
             }
 
             rb.meta_ready_event->record(xfer);
@@ -1260,6 +1257,7 @@ struct GraphRunner::Impl {
                     .layer = l,
                     .bucket_rows = bucket_rows,
                     .cold_present = cold_present,
+                    .cold_per_rank = st.cold_per_rank,
                 },
                 [&]() { detail::exec_layer_segment_b_graph(bb_impl, l, st, cold_present, debug); });
 

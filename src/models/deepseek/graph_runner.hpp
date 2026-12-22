@@ -84,6 +84,7 @@ struct SegmentBKey {
     int layer = 0;
     int bucket_rows = 0;
     bool cold_present = false;
+    bool cold_per_rank = false;
     bool operator==(const SegmentBKey&) const noexcept = default;
 };
 

@@ -11,6 +11,7 @@
 #include "amiom/loader/gguf_set.hpp"
 #include "amiom/model/model_args.hpp"
 #include "amiom/model/weights.hpp"
+#include "amiom/placement/policy.hpp"
 #include "amiom/stream.hpp"
 #include "amiom/tensor.hpp"
 
@@ -27,12 +28,20 @@ struct ColdExpertDispatchArgs {
     std::span<std::span<std::int32_t>> local_hot_ids_host_out{};  // per-rank [bucket_rows * top_k] (-1 non-local/cold)
     Tensor* cold_out_rank0 = nullptr;                             // rank-0 BF16 [bucket_rows, dim] (zeroed if no cold)
     Stream* compute_stream_rank0 = nullptr;                       // rank-0 stream (null -> device.compute_stream())
+    // Appended optional per-rank fields (default-initialized; existing designated initializers stay valid).
+    std::span<const Tensor> ffn_x_per_rank{};  // per-rank BF16 [bucket_rows, dim] views
+    std::span<Tensor> cold_out_per_rank{};     // per-rank BF16 [bucket_rows, dim] cold outputs
+    placement::Phase phase = placement::Phase::decode;
+    std::int32_t prompt_tokens = 0;
+    bool deterministic_reduce = false;
 };
 
 class ColdExpertHook {
 public:
     virtual ~ColdExpertHook() = default;
     virtual void dispatch(const ColdExpertDispatchArgs& args) = 0;
+    // True when the hook writes every rank's cold_out_per_rank buffer; false keeps the rank-0-only contract.
+    [[nodiscard]] virtual bool writes_per_rank_cold() const noexcept { return false; }
 };
 
 struct BaselineColdExpertConfig {

@@ -953,9 +953,7 @@ BackboneStepBuffers BackboneStepBuffers::allocate(
         rb.router_picks = create_device_tensor(Shape{R, top_k}, DataType::I32, dev);
         rb.router_weights = create_device_tensor(Shape{R, top_k}, DataType::F32, dev);
         rb.local_hot_ids = create_device_tensor(Shape{R, top_k}, DataType::I32, dev);
-        if (r == 0) {
-            rb.cold_out_rank0 = zeros(Shape{R, D}, DataType::BF16, dev);
-        }
+        rb.cold_out_rank0 = zeros(Shape{R, D}, DataType::BF16, dev);
         rb.shared_gate = create_device_tensor(Shape{R, shared_inter_local}, DataType::BF16, dev);
         rb.shared_up = create_device_tensor(Shape{R, shared_inter_local}, DataType::BF16, dev);
         rb.shared_h = create_device_tensor(Shape{R, shared_inter_local}, DataType::BF16, dev);
