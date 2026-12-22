@@ -268,6 +268,7 @@ struct HybridColdExpertHook::Impl {
         std::vector<float> weights_host;
         std::unique_ptr<Event> dma_start;
         std::unique_ptr<Event> dma_done;
+        std::unique_ptr<Event> compute_start;
         std::unique_ptr<Event> compute_done;
     };
 
@@ -1255,7 +1256,6 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
                 Tensor weights_view = rank_state.router_weights_dev.view(0u, Shape{R, top_k}, DataType::F32);
                 Tensor tmp_view = rank_state.tmp.view(0u, Shape{R, dim}, DataType::F32);
                 const Tensor& x = x_for_rank(rank, args);
-                const auto compute_t0 = std::chrono::steady_clock::now();
                 if (r.loaned) {
                     const cache::LoanedSlot& item = r.loaned_slot;
                     amiom::detail::ScopedDevice guard(dev.ordinal());
@@ -1272,8 +1272,10 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
                     Tensor w1(item.w1.buffer(), item.w1.byte_offset(), Shape{1u, inter, dim}, item.w1.dtype());
                     Tensor w3(item.w3.buffer(), item.w3.byte_offset(), Shape{1u, inter, dim}, item.w3.dtype());
                     Tensor w2(item.w2.buffer(), item.w2.byte_offset(), Shape{1u, dim, inter}, item.w2.dtype());
+                    rank_state.compute_start->record(comp);
                     launch_moe(
                         shape, fmt, x, w1, w3, w2, picks_view, weights_view, tmp_view, rank_state.scratch, 1u, comp);
+                    rank_state.compute_done->record(comp);
                 } else {
                     {
                         ActiveFetchGateScope gate(expert_cache->pacing_gate());
@@ -1319,8 +1321,10 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
                     Tensor w1 = rank_state.weights_slab[0].view(0u, Shape{1u, inter, dim}, fmt.matrix_dtypes[0]);
                     Tensor w3 = rank_state.weights_slab[1].view(0u, Shape{1u, inter, dim}, fmt.matrix_dtypes[1]);
                     Tensor w2 = rank_state.weights_slab[2].view(0u, Shape{1u, dim, inter}, fmt.matrix_dtypes[2]);
+                    rank_state.compute_start->record(comp);
                     launch_moe(
                         shape, fmt, x, w1, w3, w2, picks_view, weights_view, tmp_view, rank_state.scratch, 1u, comp);
+                    rank_state.compute_done->record(comp);
                 }
                 copy_to_host(
                     comp,
@@ -1328,7 +1332,12 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
                     0u,
                     std::as_writable_bytes(std::span<float>{device_out_host.data(), R * dim}),
                     true);
-                gpu_service_total_us += duration_us(compute_t0, std::chrono::steady_clock::now());
+                const double compute_us =
+                    static_cast<double>(Event::elapsed_ms(*rank_state.compute_start, *rank_state.compute_done)) *
+                    1000.0;
+                if (compute_us > 0.0) {
+                    gpu_service_total_us += compute_us;
+                }
                 ++gpu_experts;
                 src_row_base = device_out_host.data();
             }
@@ -1456,17 +1465,23 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
         AMIOM_HIP_CHECK(hipMemsetAsync(accum_view.data(), 0, R * dim * sizeof(float), comp.raw()));
     }
 
+    double gpu_service_total_us = 0.0;
     std::vector<std::uint8_t> pending(static_cast<std::size_t>(world), 0u);
     const auto wait_pending = [&](int r) {
         if (pending[static_cast<std::size_t>(r)] != 0u) {
-            ranks[static_cast<std::size_t>(r)].compute_done->synchronize();
+            auto& rank = ranks[static_cast<std::size_t>(r)];
+            rank.compute_done->synchronize();
+            const double compute_us =
+                static_cast<double>(Event::elapsed_ms(*rank.compute_start, *rank.compute_done)) * 1000.0;
+            if (compute_us > 0.0) {
+                gpu_service_total_us += compute_us;
+            }
             pending[static_cast<std::size_t>(r)] = 0u;
         }
     };
     const std::size_t staging = static_cast<std::size_t>(config.decode_staging_slots);
     const std::size_t layer_slice_sum =
         fmt.matrix_slice_bytes[0] + fmt.matrix_slice_bytes[1] + fmt.matrix_slice_bytes[2];
-    const auto gpu_start = std::chrono::steady_clock::now();
     std::vector<std::vector<std::int32_t>> batch_experts(static_cast<std::size_t>(world));
 
     std::vector<std::size_t> gpu_offset(static_cast<std::size_t>(world), 0u);
@@ -1589,6 +1604,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
             Tensor tmp_view = rank.tmp.view(0u, Shape{R, dim}, DataType::F32);
             Tensor accum_view = rank.accum.view(0u, Shape{R, dim}, DataType::F32);
             const Tensor& x = x_for_rank(r, args);
+            rank.compute_start->record(comp);
             launch_moe(shape, fmt, x, w1, w3, w2, picks_view, weights_view, tmp_view, rank.scratch, batch, comp);
             ops::add(accum_view, tmp_view, accum_view, &comp);
             rank.compute_done->record(comp);
@@ -1638,6 +1654,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
             Tensor tmp_view = rank.tmp.view(0u, Shape{R, dim}, DataType::F32);
             Tensor accum_view = rank.accum.view(0u, Shape{R, dim}, DataType::F32);
             const Tensor& x = x_for_rank(r, args);
+            rank.compute_start->record(comp);
             launch_moe(shape, fmt, x, w1, w3, w2, picks_view, weights_view, tmp_view, rank.scratch, 1u, comp);
             ops::add(accum_view, tmp_view, accum_view, &comp);
             rank.compute_done->record(comp);
@@ -1649,14 +1666,14 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
         }
     }
 
-    // Complete the GPU/loaned compute lanes before waiting on the CPU kernel so the observed GPU service estimate
-    // excludes the CPU wait while both lanes still overlap from the CPU kernel's earlier start.
+    // Complete the GPU/loaned compute lanes before waiting on the CPU kernel so every pending wave's
+    // compute_start/compute_done elapsed time is accumulated while both lanes still overlap.
     for (int r = 0; r < world; ++r) {
+        wait_pending(r);
         if (!gpu_items[static_cast<std::size_t>(r)].empty() || !loaned_items[static_cast<std::size_t>(r)].empty()) {
             compute_stream_for(r, args).synchronize();
         }
     }
-    const auto gpu_end = std::chrono::steady_clock::now();
 
     double cpu_service_per_expert = 0.0;
     double cpu_queue_us = 0.0;
@@ -1699,8 +1716,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
         gpu_unique += gpu_items[static_cast<std::size_t>(r)].size();
         gpu_unique += loaned_items[static_cast<std::size_t>(r)].size();
     }
-    const double gpu_service_per_expert =
-        gpu_unique > 0 ? duration_us(gpu_start, gpu_end) / static_cast<double>(gpu_unique) : 0.0;
+    const double gpu_service_per_expert = gpu_unique > 0 ? gpu_service_total_us / static_cast<double>(gpu_unique) : 0.0;
     const double h2d_service_per_expert =
         h2d_unique_count > 0 ? h2d_service_total_us / static_cast<double>(h2d_unique_count) : 0.0;
     layer_plan->observe(
@@ -1825,7 +1841,8 @@ HybridColdExpertHook::HybridColdExpertHook(
         rank.weights_host.assign(static_cast<std::size_t>(config.max_rows) * top_k, 0.0f);
         rank.dma_start = std::make_unique<Event>(dev, /*enable_timing=*/true);
         rank.dma_done = std::make_unique<Event>(dev, /*enable_timing=*/true);
-        rank.compute_done = std::make_unique<Event>(dev, /*enable_timing=*/false);
+        rank.compute_start = std::make_unique<Event>(dev, /*enable_timing=*/true);
+        rank.compute_done = std::make_unique<Event>(dev, /*enable_timing=*/true);
     }
 
     const std::size_t host_values = static_cast<std::size_t>(config.max_rows) * dim;

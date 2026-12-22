@@ -1349,11 +1349,13 @@ struct TinyHookFixture {
         return dispatch_per_rank(mode, picks, weights, deterministic, phase, prompt_tokens)[0];
     }
 
-    // Queues a long-running device memset on transfer_stream() to create real H2D queue saturation.
-    void preload_transfer_stream(std::size_t bytes = 512ull << 20) {
+    // Queues one or more long-running device memsets on transfer_stream() to create real H2D queue saturation.
+    void preload_transfer_stream(std::size_t bytes = 512ull << 20, int repeats = 1) {
         transfer_preload = amiom::create_device_tensor(amiom::Shape{bytes}, amiom::DataType::U8, dev);
         amiom::detail::ScopedDevice guard(dev.ordinal());
-        AMIOM_HIP_CHECK(hipMemsetAsync(transfer_preload.data(), 0, bytes, dev.transfer_stream().raw()));
+        for (int i = 0; i < repeats; ++i) {
+            AMIOM_HIP_CHECK(hipMemsetAsync(transfer_preload.data(), 0, bytes, dev.transfer_stream().raw()));
+        }
     }
 
     amiom::Tensor reference_output(const std::vector<std::int32_t>& picks, const std::vector<float>& weights) const {
@@ -2769,6 +2771,56 @@ TEST_SUITE("device") {
                 fx.check_parity(mixed, ref, false);
                 fx.hook->end_step();
             }
+        }
+    }
+
+    TEST_CASE("heavy transfer_stream preload does not pollute gpu_service_per_expert into an all-CPU split") {
+        amiom::Device dev(0);
+        CostModelSeeds iq3_seeds = CostModelSeeds::gpu4();
+        iq3_seeds.cpu_iq3_m1_us = 300.0;
+        iq3_seeds.cpu_iq3_row_us = 20.0;
+        for (const bool deterministic : {false, true}) {
+            INFO("deterministic=" << deterministic);
+            TinyHookFixture fx(
+                dev,
+                amiom::gguf::Type::IQ3_XXS,
+                amiom::DataType::IQ3_XXS,
+                256,
+                256,
+                4,
+                2,
+                4,
+                4,
+                0x123456789ABCDEF0ULL,
+                /*has_free_slot=*/false,
+                /*custom_writer=*/nullptr,
+                /*host_slots=*/0,
+                /*prefetch=*/true,
+                /*h2d_saturation_queue_us=*/300.0,
+                /*policy_override=*/nullptr,
+                /*hot_expert_zero=*/false,
+                iq3_seeds);
+            const std::vector<std::int32_t> picks = fx.default_picks();
+            const std::vector<float> weights = fx.default_weights();
+            const amiom::Tensor ref = fx.reference_output(picks, weights);
+            const std::uint64_t live = static_cast<std::uint64_t>(fx.active_rows * fx.top_k);
+
+            // Queue ~8 GiB of device memsets on transfer_stream() (> 10 ms queue wait) so any host wall-clock
+            // timing that includes dma_start->synchronize() would inflate gpu_service_per_expert above
+            // 4 * cpu_expert_us(m=2) and force an all-CPU split on the saturated second dispatch.
+            fx.preload_transfer_stream(1ull << 30, 8);
+            const amiom::Tensor gpu_only = fx.dispatch_mode(DispatchMode::hybrid, picks, weights, deterministic);
+            fx.check_parity(gpu_only, ref, true);
+            CHECK(fx.hook->telemetry().host_cpu_picks == 0u);
+            CHECK(fx.hook->telemetry().host_pcie_picks == live);
+
+            const amiom::Tensor mixed = fx.dispatch_mode(DispatchMode::hybrid, picks, weights, deterministic);
+            const auto& t = fx.hook->telemetry();
+            CHECK(t.host_cpu_picks > 0u);
+            CHECK(t.host_pcie_picks > 0u);
+            CHECK(t.host_cpu_picks + t.host_pcie_picks == live);
+            fx.check_parity(mixed, ref, deterministic);
+            fx.hook->end_step();
         }
     }
 
