@@ -1909,6 +1909,7 @@ TEST_SUITE("host") {
 
         std::mutex io_mu;
         std::condition_variable io_cv;
+        int slow_reads_entered = 0;
         bool h2d_started = false;
         std::atomic<int> in_flight_reads{0};
         std::atomic<int> slow_reads_completed{0};
@@ -1926,7 +1927,9 @@ TEST_SUITE("host") {
             if (p.offset > 0) {
                 {
                     std::unique_lock lock(io_mu);
-                    io_cv.wait_for(lock, std::chrono::milliseconds(500), [&] { return h2d_started; });
+                    ++slow_reads_entered;
+                    io_cv.notify_all();
+                    io_cv.wait_for(lock, std::chrono::seconds(2), [&] { return h2d_started; });
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(30));
                 slow_reads_completed.fetch_add(1, std::memory_order_acq_rel);
@@ -1943,7 +1946,8 @@ TEST_SUITE("host") {
         writer.set_fail_h2d(true);
         writer.set_before_h2d([&](const TransferOp&) {
             {
-                const std::lock_guard lock(io_mu);
+                std::unique_lock lock(io_mu);
+                io_cv.wait_for(lock, std::chrono::seconds(2), [&] { return slow_reads_entered > 0; });
                 h2d_started = true;
             }
             io_cv.notify_all();
