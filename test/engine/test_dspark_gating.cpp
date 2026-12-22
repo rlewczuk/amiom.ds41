@@ -724,6 +724,7 @@ TEST_SUITE("host") {
 #include "amiom/engine/device_prompt_cache.hpp"
 #include "amiom/engine/dspark_runner.hpp"
 #include "amiom/engine/prefill_coalescer.hpp"
+#include "amiom/engram/streamer.hpp"
 #include "amiom/grammar/grammar.hpp"
 #include "amiom/model/backbone.hpp"
 #include "amiom/model/cold_expert_hook.hpp"
@@ -790,7 +791,7 @@ constexpr int kDeviceMaxSessions = 4;
 constexpr int64_t kContext = 256;
 constexpr uint32_t kPrefillChunk = 128;
 
-DsparkConfig make_device_dspark_config() {
+DsparkConfig make_device_dspark_config(int vocab_size = 64) {
     DsparkConfig cfg;
     cfg.num_stages = 3;
     cfg.block_size = 5;
@@ -807,15 +808,15 @@ DsparkConfig make_device_dspark_config() {
     cfg.rope_head_dim = 64;
     cfg.moe_inter_dim = 256;
     cfg.window_size = 128;
-    cfg.vocab_size = 64;
+    cfg.vocab_size = vocab_size;
     cfg.route_scale = 1.5f;
     cfg.rms_norm_eps = 1e-20f;
     cfg.target_layer_ids = {37, 38, 39};
     return cfg;
 }
 
-DsparkWeights make_device_dspark_weights(amiom::Device& dev) {
-    const DsparkConfig cfg = make_device_dspark_config();
+DsparkWeights make_device_dspark_weights(amiom::Device& dev, int vocab_size = 64) {
+    const DsparkConfig cfg = make_device_dspark_config(vocab_size);
     const auto D = static_cast<std::size_t>(cfg.dim);
     const auto Q = static_cast<std::size_t>(cfg.q_lora_rank);
     const auto HD = static_cast<std::size_t>(cfg.head_dim);
@@ -1140,6 +1141,118 @@ void check_same_tokens(const std::vector<std::int32_t>& on, const std::vector<st
     for (std::size_t i = 0; i < on.size(); ++i) {
         INFO("label=", label, " i=", i, " on=", on[i], " off=", off[i]);
         CHECK(on[i] == off[i]);
+    }
+}
+
+struct EngramDeviceRig {
+    amiom::Device& dev;
+    std::vector<std::int32_t> decode_buckets;
+    amiom::test::models::Synthetic40lEngram engram_fx;
+    amiom::engram::EngramStreamer streamer;
+    DsparkConfig dcfg;
+    DsparkWeights dspark;
+    Backbone backbone;
+    BaselineColdExpertHook cold;
+    KvCache kv;
+    GraphRunner graph;
+    MultiSessionScheduler sched;
+    MultiSessionRunner runner;
+    DsparkRingScratch scratch;
+    DsparkRingPool rings;
+    DsparkDrafter drafter;
+    BackboneStepBuffers drafter_bufs;
+
+    explicit EngramDeviceRig(amiom::Device& device, std::vector<std::int32_t> buckets = {4, 8}) :
+        dev(device),
+        decode_buckets(std::move(buckets)),
+        engram_fx(amiom::test::models::make_synthetic_40l_engram(dev)),
+        streamer(
+            *engram_fx.gguf,
+            *engram_fx.policy,
+            {&dev},
+            amiom::engram::EngramStreamConfig{
+                .row_cache_bytes = 1ULL << 20,
+                .use_o_direct = false,
+                .max_rows = 256,
+            }),
+        dcfg(make_device_dspark_config(engram_fx.weights.args.vocab_size)),
+        dspark(make_device_dspark_weights(dev, engram_fx.weights.args.vocab_size)),
+        backbone(engram_fx.weights, 512),
+        cold(
+            nullptr,
+            engram_fx.weights.expert_slots,
+            engram_fx.weights.args,
+            &dev,
+            BaselineColdExpertConfig{.staging_slots = 1, .max_rows = 128}),
+        kv(engram_fx.weights.args,
+           {&dev},
+           KvCacheConfig{
+               .world_size = 1,
+               .max_sessions = kDeviceMaxSessions,
+               .context_length = kContext,
+               .chunk_tokens = static_cast<int>(kPrefillChunk),
+               .mode = KvMode::CompactFp4Fp8,
+           }),
+        graph(
+            backbone,
+            kv,
+            GraphBucketConfig{
+                .decode_buckets = decode_buckets,
+                .prefill_buckets = {64, 128},
+                .enable_graphs = true,
+                .poison_pad_rows = true,
+                .max_decode_logit_rows = static_cast<std::size_t>(decode_buckets.back()),
+                .max_prefill_logit_rows = 1,
+            }),
+        sched(make_device_scheduler_config(decode_buckets)),
+        runner(sched, graph, kv),
+        scratch(DsparkRingScratch::allocate({&dev}, 128u, dcfg, DsparkKvMode::Bf16Debug)),
+        rings(
+            dcfg,
+            {&dev},
+            DsparkRingConfig{
+                .world_size = 1,
+                .max_sessions = kDeviceMaxSessions,
+                .window_size = dcfg.window_size,
+                .block_size = dcfg.block_size,
+                .mode = DsparkKvMode::Bf16Debug,
+            }),
+        drafter(
+            dspark,
+            engram_fx.weights.embed,
+            backbone,
+            {&dev},
+            DsparkDraftConfig{.batch_buckets = {1, 2, 4}, .enable_graphs = false}),
+        drafter_bufs(
+            BackboneStepBuffers::allocate(
+                engram_fx.weights,
+                kv.layer_table(),
+                BackboneStepConfig{20u, 20u, 16u, 65536u, 4ULL << 20, amiom::ops::P2pTransport::Auto})) {}
+};
+
+amiom::engram::SessionHasherState expected_engram_state_from_history(std::span<const std::int32_t> fed_tokens) {
+    amiom::engram::SessionHasherState st{};
+    st.next_pos = static_cast<std::int64_t>(fed_tokens.size());
+    const std::size_t keep =
+        std::min<std::size_t>(fed_tokens.size(), static_cast<std::size_t>(amiom::engram::kHistory));
+    st.tail_len = static_cast<std::uint8_t>(keep);
+    for (std::size_t i = 0; i < keep; ++i) {
+        st.tail[i] = fed_tokens[fed_tokens.size() - keep + i];
+    }
+    return st;
+}
+
+void check_same_engram_state(
+    const amiom::engram::SessionHasherState& actual,
+    const amiom::engram::SessionHasherState& expected,
+    std::string_view label) {
+    INFO("label=", label);
+    CHECK(actual.next_pos == expected.next_pos);
+    CHECK(actual.tail_len == expected.tail_len);
+    const std::size_t n = std::min<std::size_t>(actual.tail_len, expected.tail_len);
+    for (std::size_t i = 0; i < n; ++i) {
+        INFO("label=", label, " tail[", i, "]");
+        CHECK(actual.tail[i] == expected.tail[i]);
     }
 }
 
@@ -1605,6 +1718,206 @@ TEST_SUITE("device") {
             const std::vector<std::int32_t> fresh_off = run_single_session(rig, off_gating, fresh_sc, false);
             CHECK(restored_tokens.size() == 6u);
             check_same_tokens(restored_tokens, fresh_off, "prompt_cache");
+        }
+    }
+
+    TEST_CASE("device_dspark_gating: engram SessionHasherState rollback preserves parity across draft rejections") {
+        using namespace amiom::test::models;
+        amiom::Device dev(0);
+        configure_synthetic_hipblaslt_library_path();
+        EngramDeviceRig rig(dev, {4, 8});
+        const Sampling greedy{.temperature = 0.0f, .top_p = 1.0f, .top_k = 0, .seed = 1, .min_p = 0.0f};
+
+        DsparkGatingConfig on_gating = device_gating_config();
+        on_gating.decode_buckets = rig.decode_buckets;
+        on_gating.fixed_draft_len = 2;
+        DsparkGatingConfig off_gating = on_gating;
+        off_gating.mode = DsparkMode::Off;
+
+        auto run_single_engram = [&](const DsparkGatingConfig& gating,
+                                     const DsparkSessionConfig& scfg,
+                                     bool prime_after_prefill,
+                                     bool check_zero_alloc,
+                                     amiom::engram::SessionHasherState& final_state,
+                                     bool* saw_rejection) {
+            DsparkEngineRunner runner(
+                gating,
+                rig.sched,
+                rig.runner,
+                rig.cold,
+                rig.dspark,
+                rig.rings,
+                rig.scratch,
+                rig.drafter,
+                rig.drafter_bufs,
+                rig.dev,
+                nullptr,
+                &rig.streamer);
+            const auto s_opt = rig.sched.admit(1, static_cast<std::int64_t>(scfg.prompt_tokens.size()), 0);
+            REQUIRE(s_opt.has_value());
+            const std::int32_t s = *s_opt;
+            rig.streamer.reset_session(s);
+            runner.attach_session(s, scfg);
+
+            std::vector<std::int32_t> emitted;
+            bool primed = false;
+            bool stop_seen = false;
+            int decode_steps = 0;
+            std::size_t alloc_after_warmup = 0;
+            while (static_cast<std::int32_t>(emitted.size()) < scfg.max_new_tokens && !stop_seen) {
+                const DsparkRunnerStepResult res = runner.run_next_step();
+                if (!res.step.is_chunk) {
+                    ++decode_steps;
+                    if (check_zero_alloc) {
+                        if (decode_steps == 2) {
+                            alloc_after_warmup = dev.allocated_bytes();
+                        } else if (decode_steps > 2) {
+                            CHECK(dev.allocated_bytes() == alloc_after_warmup);
+                        }
+                    }
+                }
+                for (const DsparkSessionStepOutput& out : res.sessions) {
+                    if (!res.step.is_chunk && saw_rejection != nullptr && out.draft_len > 0 &&
+                        out.accepted_drafts < out.draft_len) {
+                        *saw_rejection = true;
+                    }
+                    emitted.insert(emitted.end(), out.emitted_tokens.begin(), out.emitted_tokens.end());
+                    stop_seen = stop_seen || out.stop_hit;
+                }
+                if (!primed && res.step.is_chunk && res.step.chunk_session == s &&
+                    res.step.chunk_first + res.step.chunk_rows ==
+                        static_cast<std::int64_t>(scfg.prompt_tokens.size())) {
+                    if (prime_after_prefill) {
+                        const amiom::Tensor taps =
+                            make_tail_taps(rig.dev, static_cast<std::size_t>(rig.dcfg.dim), scfg.prompt_tokens);
+                        runner.on_prompt_prefill_complete(s, std::span<const std::int32_t>{scfg.prompt_tokens}, taps);
+                    }
+                    primed = true;
+                }
+            }
+            if (check_zero_alloc) {
+                CHECK(decode_steps > 2);
+            }
+            final_state = rig.streamer.save_session_state(s);
+            runner.release_session(s);
+            return emitted;
+        };
+
+        // 1. Single-session Embedded vs Off parity, exact SessionHasherState, and zero steady-state allocation growth.
+        {
+            DsparkSessionConfig sc;
+            sc.prompt_tokens = make_prompt(16, 3);
+            sc.sampling = greedy;
+            sc.max_new_tokens = 12;
+
+            amiom::engram::SessionHasherState on_state{};
+            amiom::engram::SessionHasherState off_state{};
+            bool saw_rejection = false;
+            const std::vector<std::int32_t> on_tokens =
+                run_single_engram(on_gating, sc, true, true, on_state, &saw_rejection);
+            const std::vector<std::int32_t> off_tokens =
+                run_single_engram(off_gating, sc, false, false, off_state, nullptr);
+
+            CHECK(saw_rejection);
+            CHECK(on_tokens.size() == 12u);
+            check_same_tokens(on_tokens, off_tokens, "engram_single_session");
+            check_same_engram_state(on_state, off_state, "engram_single_session");
+
+            std::vector<std::int32_t> fed = sc.prompt_tokens;
+            fed.insert(fed.end(), on_tokens.begin(), on_tokens.end() - 1);
+            check_same_engram_state(on_state, expected_engram_state_from_history(fed), "engram_single_session_history");
+        }
+
+        // 2. Two-lane concurrent decode: verify per-lane token_offset slicing and zero cross-lane contamination.
+        {
+            DsparkEngineRunner runner(
+                on_gating,
+                rig.sched,
+                rig.runner,
+                rig.cold,
+                rig.dspark,
+                rig.rings,
+                rig.scratch,
+                rig.drafter,
+                rig.drafter_bufs,
+                rig.dev,
+                nullptr,
+                &rig.streamer);
+
+            DsparkSessionConfig sc0;
+            sc0.prompt_tokens = make_prompt(16, 11);
+            sc0.sampling = greedy;
+            sc0.max_new_tokens = 64;
+
+            DsparkSessionConfig sc1;
+            sc1.prompt_tokens = make_prompt(16, 17);
+            sc1.sampling = greedy;
+            sc1.max_new_tokens = 64;
+
+            auto admit_prefill_engram = [&](std::uint64_t req_id,
+                                            const DsparkSessionConfig& scfg,
+                                            std::vector<std::int32_t>& emitted_out) {
+                const auto s_opt = rig.sched.admit(req_id, static_cast<std::int64_t>(scfg.prompt_tokens.size()), 0);
+                REQUIRE(s_opt.has_value());
+                const std::int32_t s = *s_opt;
+                rig.streamer.reset_session(s);
+                runner.attach_session(s, scfg);
+                while (rig.sched.session_bounds(s).kv_len < static_cast<std::int64_t>(scfg.prompt_tokens.size())) {
+                    const DsparkRunnerStepResult res = runner.run_next_step();
+                    for (const DsparkSessionStepOutput& out : res.sessions) {
+                        if (out.session == s) {
+                            emitted_out.insert(emitted_out.end(), out.emitted_tokens.begin(), out.emitted_tokens.end());
+                        }
+                    }
+                }
+                const amiom::Tensor taps =
+                    make_tail_taps(rig.dev, static_cast<std::size_t>(rig.dcfg.dim), scfg.prompt_tokens);
+                runner.on_prompt_prefill_complete(s, std::span<const std::int32_t>{scfg.prompt_tokens}, taps);
+                return s;
+            };
+
+            std::vector<std::int32_t> emitted0;
+            std::vector<std::int32_t> emitted1;
+            const std::int32_t s0 = admit_prefill_engram(10, sc0, emitted0);
+            rig.sched.set_waiting(s0, true);
+            const std::int32_t s1 = admit_prefill_engram(11, sc1, emitted1);
+            rig.sched.set_waiting(s0, false);
+            REQUIRE(rig.sched.active_decoder_count() == 2);
+            REQUIRE(emitted0.size() == 1u);
+            REQUIRE(emitted1.size() == 1u);
+
+            bool saw_two_lane_rejection = false;
+            for (int step_idx = 0; step_idx < 6; ++step_idx) {
+                const DsparkRunnerStepResult res = runner.run_next_step();
+                REQUIRE_FALSE(res.step.is_chunk);
+                REQUIRE(res.step.decode_rows.size() == 2u);
+                for (const DsparkSessionStepOutput& out : res.sessions) {
+                    if (out.draft_len > 0 && out.accepted_drafts < out.draft_len) {
+                        saw_two_lane_rejection = true;
+                    }
+                    if (out.session == s0) {
+                        emitted0.insert(emitted0.end(), out.emitted_tokens.begin(), out.emitted_tokens.end());
+                    } else if (out.session == s1) {
+                        emitted1.insert(emitted1.end(), out.emitted_tokens.begin(), out.emitted_tokens.end());
+                    }
+                }
+
+                std::vector<std::int32_t> fed0 = sc0.prompt_tokens;
+                fed0.insert(fed0.end(), emitted0.begin(), emitted0.end() - 1);
+                std::vector<std::int32_t> fed1 = sc1.prompt_tokens;
+                fed1.insert(fed1.end(), emitted1.begin(), emitted1.end() - 1);
+                check_same_engram_state(
+                    rig.streamer.save_session_state(s0),
+                    expected_engram_state_from_history(fed0),
+                    "engram_two_lane_s0");
+                check_same_engram_state(
+                    rig.streamer.save_session_state(s1),
+                    expected_engram_state_from_history(fed1),
+                    "engram_two_lane_s1");
+            }
+            CHECK(saw_two_lane_rejection);
+            runner.release_session(s0);
+            runner.release_session(s1);
         }
     }
 }

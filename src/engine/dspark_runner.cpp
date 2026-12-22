@@ -15,6 +15,7 @@
 #include "amiom/bf16.hpp"
 #include "amiom/engine/dspark_grammar.hpp"
 #include "amiom/engine/dspark_verify.hpp"
+#include "amiom/engram/streamer.hpp"
 
 namespace amiom::engine {
 
@@ -33,6 +34,22 @@ void append_unique(std::vector<std::int32_t>& dst, std::span<const std::int32_t>
             dst.push_back(id);
         }
     }
+}
+
+engram::SessionHasherState advance_session_hasher_state(
+    engram::SessionHasherState state, std::span<const std::int32_t> tokens) noexcept {
+    for (const std::int32_t tok : tokens) {
+        if (state.tail_len < static_cast<std::uint8_t>(engram::kHistory)) {
+            state.tail[state.tail_len++] = tok;
+        } else {
+            for (std::size_t h = 0; h + 1 < static_cast<std::size_t>(engram::kHistory); ++h) {
+                state.tail[h] = state.tail[h + 1];
+            }
+            state.tail[engram::kHistory - 1] = tok;
+        }
+        ++state.next_pos;
+    }
+    return state;
 }
 
 }  // namespace
@@ -110,6 +127,7 @@ struct DsparkEngineRunner::Impl {
         draft_results.reserve(static_cast<std::size_t>(max_sessions));
         signals.reserve(static_cast<std::size_t>(max_sessions));
         accepted_by_decision.reserve(static_cast<std::size_t>(max_sessions));
+        saved_engram_states.reserve(static_cast<std::size_t>(max_sessions));
         step_tokens.reserve(static_cast<std::size_t>(max_bucket));
         logits_bits.resize(static_cast<std::size_t>(max_bucket) * vocab_size);
         lane_logits.resize(static_cast<std::size_t>(kDsparkMaxDraftLen + 1) * vocab_size);
@@ -305,6 +323,12 @@ struct DsparkEngineRunner::Impl {
                 .tap_dst_row = 0u,
             };
         }
+        if (engram != nullptr) {
+            saved_engram_states.clear();
+            for (const ScheduledDecodeRow& row : step.decode_rows) {
+                saved_engram_states.push_back(engram->save_session_state(row.session));
+            }
+        }
         const StepExecutionResult exec = runner.execute_step(step, step_tokens, cold_hook, opts);
         const std::size_t live_vocab = static_cast<std::size_t>(step.live_rows) * vocab_size;
         if (!exec.logits_rank0.buffer() || exec.logits_rank0.numel() != live_vocab) {
@@ -414,6 +438,20 @@ struct DsparkEngineRunner::Impl {
                 rings.invalidate_on_skip(decision.session);
             }
         }
+        if (engram != nullptr) {
+            std::size_t token_offset = 0;
+            for (std::size_t i = 0; i < lane_count; ++i) {
+                const ScheduledDecodeRow& row = step.decode_rows[i];
+                if (accepted_rows[i] < row.rows) {
+                    const auto accepted_tokens = std::span<const std::int32_t>{
+                        step_tokens.data() + token_offset, static_cast<std::size_t>(accepted_rows[i])};
+                    const engram::SessionHasherState rolled_back =
+                        advance_session_hasher_state(saved_engram_states[i], accepted_tokens);
+                    engram->restore_session_state(row.session, rolled_back);
+                }
+                token_offset += static_cast<std::size_t>(row.rows);
+            }
+        }
         runner.commit_step(step, accepted_rows);
 
         accepted_by_decision.assign(plan.decisions.size(), 0);
@@ -466,6 +504,7 @@ struct DsparkEngineRunner::Impl {
     std::vector<model::DsparkDraftResult> draft_results{};
     std::vector<DsparkDraftSignal> signals{};
     std::vector<std::int32_t> accepted_by_decision{};
+    std::vector<engram::SessionHasherState> saved_engram_states{};
     std::vector<std::int32_t> step_tokens{};
     std::vector<std::uint16_t> logits_bits{};
     std::vector<float> lane_logits{};
