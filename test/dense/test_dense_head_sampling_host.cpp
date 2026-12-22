@@ -74,6 +74,10 @@ std::vector<double> exact_distribution(
         }
     }
     std::sort(ids.begin(), ids.end(), [&](std::size_t a, std::size_t b) { return l[a] != l[b] ? l[a] > l[b] : a < b; });
+    if (s.min_p > 0.0f) {
+        const double threshold = l[ids.front()] + std::log(static_cast<double>(s.min_p));
+        ids.erase(std::remove_if(ids.begin(), ids.end(), [&](std::size_t i) { return l[i] < threshold; }), ids.end());
+    }
     if (s.top_k > 0 && static_cast<std::size_t>(s.top_k) < ids.size()) {
         ids.resize(static_cast<std::size_t>(s.top_k));
     }
@@ -1044,6 +1048,301 @@ TEST_SUITE("head sampling") {
             CAPTURE(row);
             CHECK(want[static_cast<std::size_t>(row)] != argmax(row_of(row)));
         }
+        CHECK(sample_list(logits, list) == want);
+    }
+
+    TEST_CASE("sample_key: domain-separated keys mix splitmix64(domain)") {
+        using amiom::dense::kDraftSamplingDomain;
+        using amiom::dense::kGreedyTemperatureEps;
+        using amiom::dense::kTargetSamplingDomain;
+        CHECK(kTargetSamplingDomain == 0x7f4a7c159e3779b9ULL);
+        CHECK(kDraftSamplingDomain == 0x9e3779b97f4a7c15ULL);
+        CHECK(kGreedyTemperatureEps == 1e-5f);
+        CHECK(kTargetSamplingDomain != kDraftSamplingDomain);
+
+        // Values from Python splitmix64(seed ^ splitmix64(pos) ^ splitmix64(domain)), splitmix64(domain) =
+        // 0x669d2519adab1d2b / 0x6e789e6aa1b965f4.
+        CHECK(sample_key(1, 0, kTargetSamplingDomain) == 0x43052E0D7891D705ULL);
+        CHECK(sample_key(1, 1, kTargetSamplingDomain) == 0xD8B0D5F0EB622048ULL);
+        CHECK(sample_key(42, -1, kTargetSamplingDomain) == 0x35CE3B375184FE43ULL);
+        CHECK(sample_key(0, 0, kTargetSamplingDomain) == 0x142F3005F76BB5C6ULL);
+        CHECK(sample_key(1, 0, kDraftSamplingDomain) == 0xA842CF8549CF4DEDULL);
+        CHECK(sample_key(1, 1, kDraftSamplingDomain) == 0x5E4ABAD6E112B1E4ULL);
+        CHECK(sample_key(42, -1, kDraftSamplingDomain) == 0xD47C6B4CDD701934ULL);
+        CHECK(sample_key(0, 0, kDraftSamplingDomain) == 0xB57A554F8C372F91ULL);
+
+        // domain 0 keeps the 2-arg/legacy formula.
+        for (const auto [seed, pos] :
+             std::vector<std::pair<std::uint64_t, std::int64_t>>{{0, 0}, {1, 0}, {1, 1}, {1, 9999}, {42, -1}}) {
+            CHECK(sample_key(seed, pos, 0) == sample_key(seed, pos));
+        }
+        CHECK(sample_key(1, 0, 0) == 0x08B4FDA8C892B50EULL);
+    }
+
+    TEST_CASE("check_sampling: min_p outside [0, 1] or NaN throws") {
+        CHECK_NOTHROW(amiom::dense::check_sampling(Sampling{.min_p = 0.0f}));
+        CHECK_NOTHROW(amiom::dense::check_sampling(Sampling{.min_p = 1.0f}));
+        CHECK_THROWS_AS(amiom::dense::check_sampling(Sampling{.min_p = -0.01f}), std::invalid_argument);
+        CHECK_THROWS_AS(amiom::dense::check_sampling(Sampling{.min_p = 1.01f}), std::invalid_argument);
+        CHECK_THROWS_AS(
+            amiom::dense::check_sampling(Sampling{.min_p = std::numeric_limits<float>::quiet_NaN()}),
+            std::invalid_argument);
+        const std::vector<float> logits(8, 0.0f);
+        CHECK_THROWS_AS(sample_logits(logits, Sampling{.min_p = -0.5f}, 0), std::invalid_argument);
+        CHECK_THROWS_AS(sample_logits(logits, Sampling{.min_p = 2.0f}, 0), std::invalid_argument);
+        CHECK_THROWS_AS(
+            sample_logits(logits, Sampling{.min_p = std::numeric_limits<float>::quiet_NaN()}, 0),
+            std::invalid_argument);
+    }
+
+    TEST_CASE("sample_logits: min_p zero is the legacy draw") {
+        const std::vector<float> logits = synthetic_logits(41);
+        const std::vector<std::uint64_t> m = mask_of(kVocab, std::vector<std::size_t>{5, 6, 100, 70'000, kVocab - 1});
+        for (const Sampling& base :
+             {Sampling{.temperature = 0.0f},
+              Sampling{.temperature = 1.0f},
+              Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40},
+              Sampling{.temperature = 0.5f, .top_p = 0.8f}}) {
+            CAPTURE(base.temperature);
+            for (const auto mask : {std::span<const std::uint64_t>{}, std::span<const std::uint64_t>(m)}) {
+                for (std::int64_t p = 0; p < 16; ++p) {
+                    Sampling s = base;
+                    s.seed = 3 + static_cast<std::uint64_t>(p);
+                    Sampling explicit_zero = s;
+                    explicit_zero.min_p = 0.0f;
+                    CHECK(sample_logits(logits, s, p, mask) == sample_logits(logits, explicit_zero, p, mask));
+                }
+            }
+        }
+        // min_p 0 keeps low-logit ids that min_p > 0 drops: logits {0, -2} at T 1.
+        const std::vector<float> two{0.0f, -2.0f};
+        const Sampling zero{.temperature = 1.0f, .seed = 5, .min_p = 0.0f};
+        const Sampling positive{.temperature = 1.0f, .seed = 5, .min_p = 0.5f};
+        bool saw_low = false, saw_low_positive = false;
+        for (std::int64_t p = 0; p < 256; ++p) {
+            saw_low = saw_low || sample_logits(two, zero, p) == 1;
+            saw_low_positive = saw_low_positive || sample_logits(two, positive, p) == 1;
+        }
+        CHECK(saw_low);
+        CHECK_FALSE(saw_low_positive);
+    }
+
+    TEST_CASE("sample_logits: min_p filters by max_scaled + ln(min_p) before top_k/top_p") {
+        // 4 ids: 2.0, 1.5, 1.0, 0.5. min_p 0.3 -> threshold 2.0 + ln(0.3) = 0.796 -> ids 0, 1, 2 survive.
+        {
+            const std::vector<float> logits{2.0f, 1.5f, 1.0f, 0.5f};
+            const Sampling s{.temperature = 1.0f, .seed = 11, .min_p = 0.3f};
+            bool seen[4] = {false, false, false, false};
+            for (std::int64_t p = 0; p < 1000; ++p) {
+                const std::int32_t id = sample_logits(logits, s, p);
+                REQUIRE(id >= 0);
+                REQUIRE(id < 4);
+                CHECK(id != 3);
+                seen[id] = true;
+            }
+            CHECK(seen[0]);
+            CHECK(seen[1]);
+            CHECK(seen[2]);
+        }
+        // Masked max is excluded: logits {10, 2, 1.5, 1}, mask {1, 2, 3}, min_p 0.5:
+        // threshold 2 + ln(0.5) = 1.3069 over allowed ids -> only {1, 2}.
+        {
+            const std::vector<float> logits{10.0f, 2.0f, 1.5f, 1.0f};
+            const std::vector<std::uint64_t> m{std::uint64_t{0b1110}};
+            const Sampling s{.temperature = 1.0f, .seed = 12, .min_p = 0.5f};
+            bool seen[4] = {false, false, false, false};
+            for (std::int64_t p = 0; p < 1000; ++p) {
+                const std::int32_t id = sample_logits(logits, s, p, m);
+                REQUIRE(id >= 0);
+                REQUIRE(id < 4);
+                CHECK(id != 0);
+                CHECK(id != 3);
+                seen[id] = true;
+            }
+            CHECK(seen[1]);
+            CHECK(seen[2]);
+        }
+        // Temperature-dependent threshold: v = logit / T; logits {3, 1.5, 0.5, -100}.
+        {
+            const std::vector<float> logits{3.0f, 1.5f, 0.5f, -100.0f};
+            // T = 1, min_p 0.2 -> threshold 3 + ln(0.2) = 1.3906 keeps {0, 1}.
+            const Sampling s1{.temperature = 1.0f, .seed = 13, .min_p = 0.2f};
+            bool seen[4] = {false, false, false, false};
+            for (std::int64_t p = 0; p < 1000; ++p) {
+                const std::int32_t id = sample_logits(logits, s1, p);
+                REQUIRE(id >= 0);
+                REQUIRE(id < 4);
+                CHECK(id <= 1);
+                seen[id] = true;
+            }
+            CHECK(seen[0]);
+            CHECK(seen[1]);
+            // T = 0.5 -> v = {6, 3, 1, -200}; threshold 6 + ln(0.2) = 4.3906 keeps only id 0.
+            const Sampling s_half{.temperature = 0.5f, .seed = 13, .min_p = 0.2f};
+            for (std::int64_t p = 0; p < 128; ++p) {
+                CHECK(sample_logits(logits, s_half, p) == 0);
+            }
+            // T = 2 -> v = {1.5, 0.75, 0.25, -50}; threshold 1.5 + ln(0.2) = -0.109 keeps {0, 1, 2}.
+            const Sampling s2{.temperature = 2.0f, .seed = 13, .min_p = 0.2f};
+            bool seen2 = false;
+            for (std::int64_t p = 0; p < 1000; ++p) {
+                const std::int32_t id = sample_logits(logits, s2, p);
+                REQUIRE(id >= 0);
+                REQUIRE(id < 4);
+                CHECK(id <= 2);
+                seen2 = seen2 || id == 2;
+            }
+            CHECK(seen2);
+        }
+        // min_p before top_p: weights {1, 0.5, 0.05, ~0}. min_p 0.1 keeps {0, 1} (sum 1.5), then top_p 0.655 over the
+        // survivors has target 0.9825 <= w0 = 1, so only id 0 survives. Applied to all ids first, top_p 0.655 * 1.55 =
+        // 1.01525 > 1 would also keep id 1.
+        {
+            const std::vector<float> logits{0.0f, -0.6931472f, -2.9957323f, -100.0f};
+            const Sampling with_min_p{.temperature = 1.0f, .top_p = 0.655f, .seed = 14, .min_p = 0.1f};
+            for (std::int64_t p = 0; p < 256; ++p) {
+                CHECK(sample_logits(logits, with_min_p, p) == 0);
+            }
+            const Sampling without_min_p{.temperature = 1.0f, .top_p = 0.655f, .seed = 14, .min_p = 0.0f};
+            bool saw_one = false;
+            for (std::int64_t p = 0; p < 256; ++p) {
+                const std::int32_t id = sample_logits(logits, without_min_p, p);
+                CHECK(id <= 1);
+                saw_one = saw_one || id == 1;
+            }
+            CHECK(saw_one);
+        }
+        // min_p == 1 keeps tied maxima.
+        {
+            const std::vector<float> logits{2.0f, 2.0f, 1.0f};
+            const Sampling s{.temperature = 1.0f, .seed = 15, .min_p = 1.0f};
+            bool seen[2] = {false, false};
+            for (std::int64_t p = 0; p < 512; ++p) {
+                const std::int32_t id = sample_logits(logits, s, p);
+                REQUIRE(id >= 0);
+                REQUIRE(id < 3);
+                CHECK(id != 2);
+                seen[id] = true;
+            }
+            CHECK(seen[0]);
+            CHECK(seen[1]);
+        }
+    }
+
+    TEST_CASE("sample_logits: temperature < 1e-5 or top_k 1 is the greedy argmax without RNG") {
+        const std::vector<float> tied = tie(64, 7, 20);
+        const std::vector<float> masked_logits = [&] {
+            std::vector<float> v(64, -1.0f);
+            v[3] = 5.0f;   // masked out
+            v[9] = 2.0f;   // allowed, tied
+            v[40] = 2.0f;  // allowed, tied
+            return v;
+        }();
+        const std::vector<std::uint64_t> m = mask_of(64, std::vector<std::size_t>{9, 40, 50});
+        for (const Sampling& s :
+             {Sampling{.temperature = 1e-6f, .seed = 1},
+              Sampling{.temperature = 0.0f, .seed = 1},
+              Sampling{.temperature = 1.0f, .top_k = 1, .seed = 1}}) {
+            CAPTURE(s.temperature);
+            CAPTURE(s.top_k);
+            for (const std::int64_t p : {std::int64_t{0}, std::int64_t{1}, std::int64_t{12345}, std::int64_t{-9}}) {
+                CHECK(sample_logits(tied, s, p) == 7);
+                CHECK(sample_logits(masked_logits, s, p, m) == 9);
+            }
+            for (const std::uint64_t seed : {std::uint64_t{0}, std::uint64_t{99}}) {
+                Sampling sd = s;
+                sd.seed = seed;
+                CHECK(sample_logits(tied, sd, 0) == 7);
+                CHECK(sample_logits(masked_logits, sd, 0, m) == 9);
+            }
+        }
+        // top_k 1 still takes the post-penalty argmax.
+        std::vector<float> penalty_logits(8, 0.0f);
+        penalty_logits[0] = 4.0f;
+        penalty_logits[1] = 3.0f;
+        const std::vector<TokenCount> counts{{0, 2}};
+        const Penalties penal{.frequency = 1.0f, .counts = counts};
+        CHECK(sample_logits(penalty_logits, Sampling{.temperature = 1.0f, .top_k = 1, .seed = 1}, 0, {}, penal) == 1);
+    }
+
+    TEST_CASE("chi-square: min_p on small heavy-tailed logits") {
+        constexpr std::size_t n = 32;
+        std::vector<float> logits(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            logits[i] = 4.0f - 1.3f * std::log(1.0f + static_cast<float>(i));
+        }
+        const std::vector<Sampling> settings{
+            Sampling{.temperature = 0.9f, .seed = 7, .min_p = 0.05f},
+            Sampling{.temperature = 0.8f, .top_p = 0.9f, .top_k = 10, .seed = 8, .min_p = 0.1f},
+        };
+        for (const Sampling& s : settings) {
+            CAPTURE(s.temperature);
+            CAPTURE(s.min_p);
+            CAPTURE(s.top_k);
+            CAPTURE(s.top_p);
+            constexpr std::int64_t draws = 20'000;
+            const std::vector<double> prob = exact_distribution(logits, s);
+            const std::vector<std::int64_t> counts = draw_counts(logits, s, draws);
+            for (std::size_t i = 0; i < prob.size(); ++i) {
+                if (prob[i] == 0) {
+                    REQUIRE_MESSAGE(counts[i] == 0, "id ", i, " drawn outside the filtered support");
+                }
+            }
+            const ChiSquare c = chi_square(counts, prob, draws);
+            std::clog << "sampling min_p chi-square: statistic " << c.statistic << ", df " << c.df << ", p " << c.p
+                      << "\n";
+            CHECK(c.df >= 1);
+            CHECK(c.p >= 0.01);
+        }
+    }
+
+    TEST_CASE("plan_sample_reads: greedy short-circuit entries use argmax; masked or penalized read logits") {
+        const Sampling tiny{.temperature = 1e-6f, .seed = 1};
+        const Sampling k1{.temperature = 1.0f, .top_k = 1, .seed = 1};
+        const std::vector<std::uint64_t> m((kVocab + 63) / 64, ~std::uint64_t{0});
+        const std::vector<TokenCount> counts{{3, 1}};
+        const Penalties p{.frequency = 1.0f, .counts = counts};
+
+        SampleReads r = plan_sample_reads(std::vector<RowSample>{{31, tiny, 7}}, 32, 31, false);
+        CHECK(r.ids_from == SampleReads::From::argmax_out);
+        CHECK(r.rows_argmax == false);
+        CHECK(r.logit_count == 0);
+        CHECK(r.id_count == 1);
+
+        r = plan_sample_reads(std::vector<RowSample>{{3, k1, 7}}, 32, 31, false);
+        CHECK(r.ids_from == SampleReads::From::argmax_rows);
+        CHECK(r.rows_argmax);
+        CHECK(r.logit_count == 0);
+        CHECK(r.id_first == 3);
+        CHECK(r.id_count == 1);
+
+        r = plan_sample_reads(std::vector<RowSample>{{31, k1, 7, m}}, 32, 31, false);
+        CHECK(r.ids_from == SampleReads::From::none);
+        CHECK(r.id_count == 0);
+        CHECK(r.logit_count == 1);
+
+        r = plan_sample_reads(std::vector<RowSample>{{31, tiny, 7, {}, p}}, 32, 31, false);
+        CHECK(r.ids_from == SampleReads::From::none);
+        CHECK(r.id_count == 0);
+        CHECK(r.logit_count == 1);
+
+        // sample_rows agrees with sample_logits for these rows.
+        const std::vector<float> logits = rows_logits();
+        const auto row_of = [&logits](int row) {
+            return std::span<const float>(logits).subspan(static_cast<std::size_t>(row) * kVocab, kVocab);
+        };
+        const std::vector<RowSample> list{
+            RowSample{.row = 31, .sampling = tiny, .position = 7},
+            RowSample{.row = 3, .sampling = k1, .position = 8},
+            RowSample{.row = 5, .sampling = k1, .position = 9, .allowed = m},
+            RowSample{.row = 9, .sampling = tiny, .position = 10, .penalties = p},
+        };
+        const std::vector<std::int32_t> want{
+            sample_logits(row_of(31), tiny, 7),
+            sample_logits(row_of(3), k1, 8),
+            sample_logits(row_of(5), k1, 9, m),
+            sample_logits(row_of(9), tiny, 10, {}, p),
+        };
         CHECK(sample_list(logits, list) == want);
     }
 }

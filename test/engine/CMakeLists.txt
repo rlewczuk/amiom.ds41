@@ -180,3 +180,16 @@ target_link_libraries(test_memory_ledger_amd
 )
 target_compile_definitions(test_memory_ledger_amd PRIVATE AMIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 amiom_add_test(NAME host_memory_ledger_amd COMMAND test_memory_ledger_amd --test-suite=memory_amd LABEL host)
+
+# Pure-host exact sample-and-match verifier (links only amiom_test_main + amiom_engine; HIP-free).
+add_executable(test_dspark_verify_host test_dspark_verify_host.cpp)
+target_include_directories(test_dspark_verify_host
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(test_dspark_verify_host
+    PRIVATE
+        amiom_test_main
+        amiom_engine
+)
+amiom_add_test(NAME host_dspark_verify COMMAND test_dspark_verify_host LABEL host)

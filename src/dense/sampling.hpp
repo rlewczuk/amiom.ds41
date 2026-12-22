@@ -12,10 +12,11 @@
 // position).
 namespace amiom::dense {
 
-// splitmix64(seed ^ splitmix64(position)), splitmix64(x) the first output of the standard generator seeded with x.
-std::uint64_t sample_key(std::uint64_t seed, std::int64_t position);
+// splitmix64(seed ^ splitmix64(position)) for domain 0; otherwise splitmix64(seed ^ splitmix64(position) ^
+// splitmix64(domain)). splitmix64(x) is the first output of the standard generator seeded with x.
+std::uint64_t sample_key(std::uint64_t seed, std::int64_t position, std::uint64_t domain = 0);
 
-// std::invalid_argument for temperature < 0, top_k < 0 or top_p outside (0, 1] (NaN included).
+// std::invalid_argument for temperature < 0, top_k < 0, top_p outside (0, 1] or min_p outside [0, 1] (NaN included).
 void check_sampling(const Sampling&);
 
 // presence != 0 || frequency != 0.
@@ -25,22 +26,27 @@ bool has_penalty(const Penalties&);
 // with an id outside [0, n) or a count < 1.
 void check_penalties(const Penalties&, std::size_t n);
 
-// One id from `logits`: temperature 0 the argmax; otherwise l = logit / T, the top_k ids by (l desc, id asc), their
-// softmax (max subtracted, summed in id order), the shortest (p desc, id asc) prefix reaching top_p, and the first id
-// in that order whose cumulative p exceeds u · Σp, u = (splitmix64(sample_key(seed, position)) >> 11) · 2^-53.
+// One id from `logits`. The pipeline, in double for scaling, min_p, softmax and the sum, is: the `allowed` mask,
+// the `penalties` fp32 adjustment, greedy short-circuit (temperature < kGreedyTemperatureEps || top_k == 1: the
+// lowest-ID argmax among allowed, post-penalty ids without drawing), l = logit / T, min_p (when min_p > 0, keep
+// ids with l >= max(l) + ln(min_p) over the allowed ids), the top_k ids by (l desc, id asc), their softmax (max
+// subtracted, summed in id order), the shortest (p desc, id asc) prefix reaching top_p, and the first id in that
+// order whose cumulative p exceeds u · Σp, u = (splitmix64(sample_key(seed, position, domain)) >> 11) · 2^-53.
 // Ties go to the lower id. check_sampling's errors; std::runtime_error for a non-finite logit or no logits.
 // `allowed` (empty: every id) masks the draw: ⌈logits.size() / 64⌉ words, id i allowed iff bit i % 64 of word i / 64
-// is set; masked ids count as l = −∞ before temperature, top_k and top_p, bits past the logits are ignored, and the
-// draw's u is unchanged, so an all-ones mask gives the unmasked id. std::invalid_argument for another word count or
-// no allowed id; the non-finite check covers every logit.
+// is set; masked ids count as l = −∞ before temperature, min_p, top_k and top_p, bits past the logits are ignored,
+// and the draw's u is unchanged, so an all-ones mask gives the unmasked id. std::invalid_argument for another word
+// count or no allowed id; the non-finite check covers every logit.
 // `penalties` (has_penalty) lower each listed id j's logit to logit_j − (frequency · c_j + presence) in fp32 before
 // everything above (a masked id stays masked); the non-finite check is on the raw logits. check_penalties' errors.
+// `domain` separates independent counter-RNG streams (kTargetSamplingDomain, kDraftSamplingDomain); 0 is legacy.
 std::int32_t sample_logits(
     std::span<const float> logits,
     const Sampling&,
     std::int64_t position,
     std::span<const std::uint64_t> allowed = {},
-    const Penalties& penalties = {});
+    const Penalties& penalties = {},
+    std::uint64_t domain = 0);
 
 // What LayerStack::sample(span) reads back for a list of rows (docs/architecture.md § 3.6): at most one span of ids and
 // one span of logits rows, each [min, max] of its entries' rows. Rows are the step's; the head's device row of

@@ -7,12 +7,18 @@
 
 namespace amiom::dense {
 
-struct Sampling {  // temperature 0: greedy; top_k 0: off
+struct Sampling {  // temperature < 1e-5 or top_k 1: greedy; top_k 0: off; min_p 0: off
     float temperature = 1.0f;
     float top_p = 1.0f;
     int top_k = 0;
     uint64_t seed = 0;
+    float min_p = 0.0f;
 };
+
+inline constexpr float kGreedyTemperatureEps = 1e-5f;
+// Counter-RNG domain constants: target and draft draws never share a key at the same (seed, position).
+inline constexpr std::uint64_t kTargetSamplingDomain = 0x7f4a7c159e3779b9ULL;
+inline constexpr std::uint64_t kDraftSamplingDomain = 0x9e3779b97f4a7c15ULL;
 
 struct TokenCount {  // a generated id and how often it was sampled, count >= 1
     int32_t id, count;

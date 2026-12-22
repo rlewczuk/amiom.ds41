@@ -31,9 +31,10 @@ struct Scratch {
     std::vector<float> penalized;    // a penalized row's copy
 };
 
-// "Unconstrained greedy": the entry's id comes from the device argmax.
+// "Unconstrained greedy": the entry's id comes from the device argmax (same greedy predicate as sample_logits).
 bool device_argmax(const RowSample& e) {
-    return e.sampling.temperature == 0 && e.allowed.empty() && !has_penalty(e.penalties);
+    const Sampling& s = e.sampling;
+    return (s.temperature < kGreedyTemperatureEps || s.top_k == 1) && e.allowed.empty() && !has_penalty(e.penalties);
 }
 
 // The allowed ids of a mask over n ids, ascending, into `ids`.
@@ -53,8 +54,9 @@ void allowed_ids(std::span<const std::uint64_t> allowed, std::size_t n, std::vec
 
 }  // namespace
 
-std::uint64_t sample_key(std::uint64_t seed, std::int64_t position) {
-    return splitmix64(seed ^ splitmix64(static_cast<std::uint64_t>(position)));
+std::uint64_t sample_key(std::uint64_t seed, std::int64_t position, std::uint64_t domain) {
+    const std::uint64_t base = seed ^ splitmix64(static_cast<std::uint64_t>(position));
+    return splitmix64(domain == 0 ? base : base ^ splitmix64(domain));
 }
 
 void check_sampling(const Sampling& s) {
@@ -66,6 +68,9 @@ void check_sampling(const Sampling& s) {
     }
     if (!(s.top_p > 0 && s.top_p <= 1)) {
         throw std::invalid_argument("sampling: top_p " + std::to_string(s.top_p) + " is outside (0, 1]");
+    }
+    if (!(s.min_p >= 0 && s.min_p <= 1)) {
+        throw std::invalid_argument("sampling: min_p " + std::to_string(s.min_p) + " is outside [0, 1]");
     }
 }
 
@@ -98,7 +103,8 @@ std::int32_t sample_logits(
     const Sampling& s,
     std::int64_t position,
     std::span<const std::uint64_t> allowed,
-    const Penalties& penalties) {
+    const Penalties& penalties,
+    std::uint64_t domain) {
     check_sampling(s);
     check_penalties(penalties, raw.size());
     if (raw.empty()) {
@@ -140,7 +146,7 @@ std::int32_t sample_logits(
             throw std::invalid_argument("sampling: the mask allows no id");
         }
     }
-    if (s.temperature == 0) {
+    if (s.temperature < kGreedyTemperatureEps || s.top_k == 1) {
         if (!masked) {
             return static_cast<std::int32_t>(best);
         }
@@ -165,6 +171,19 @@ std::int32_t sample_logits(
         }
         ids.resize(n);
         std::iota(ids.begin(), ids.end(), 0);
+    }
+    if (s.min_p > 0) {
+        double max_scaled = v[static_cast<std::size_t>(ids.front())];
+        for (const std::int32_t i : ids) {
+            max_scaled = std::max(max_scaled, v[static_cast<std::size_t>(i)]);
+        }
+        const double threshold = max_scaled + std::log(static_cast<double>(s.min_p));
+        ids.erase(
+            std::remove_if(
+                ids.begin(),
+                ids.end(),
+                [&v, threshold](std::int32_t i) { return v[static_cast<std::size_t>(i)] < threshold; }),
+            ids.end());
     }
     // (v desc, id asc): l for the top_k cut, then p for the prefix and the draw.
     const auto first = [&v](std::int32_t a, std::int32_t b) {
@@ -224,7 +243,7 @@ std::int32_t sample_logits(
         }
     }
 
-    const double u = static_cast<double>(splitmix64(sample_key(s.seed, position)) >> 11) * 0x1p-53;
+    const double u = static_cast<double>(splitmix64(sample_key(s.seed, position, domain)) >> 11) * 0x1p-53;
     const double target = u * sum;
     double cum = 0;
     for (std::size_t j = 0; j < keep; ++j) {

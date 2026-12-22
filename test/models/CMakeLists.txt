@@ -96,6 +96,26 @@ target_link_libraries(test_dspark_forward
         amiom_deepseek_model
 )
 
+add_executable(test_dspark_verify_device
+    test_dspark_verify_device.cpp
+)
+
+target_include_directories(test_dspark_verify_device
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+        ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_link_libraries(test_dspark_verify_device
+    PRIVATE
+        amiom_test_main
+        amiom_deepseek_model
+        amiom_engine
+)
+
+amiom_add_test(NAME device_dspark_verify COMMAND test_dspark_verify_device LABEL device GPUS 1)
+
 amiom_add_test(NAME host_dspark_forward COMMAND test_dspark_forward --test-suite=host LABEL host)
 amiom_add_test(NAME device_dspark_forward COMMAND test_dspark_forward --test-suite=device LABEL device GPUS 1)
 # Manual 4-GPU 1214 DSpark golden parity check on gpu4 (embedded + standalone BF16/Q8_0):
