@@ -210,3 +210,34 @@ target_link_libraries(test_dspark_verify_host
         amiom_engine
 )
 amiom_add_test(NAME host_dspark_verify COMMAND test_dspark_verify_host LABEL host)
+
+# Pure-host adaptive ragged-depth / concurrency gate (links only amiom_test_main + amiom_engine; HIP-free).
+add_executable(test_dspark_gating_host test_dspark_gating.cpp)
+target_link_libraries(test_dspark_gating_host
+    PRIVATE
+        amiom_test_main
+        amiom_engine
+)
+amiom_add_test(NAME host_dspark_gating COMMAND test_dspark_gating_host --test-suite=host LABEL host)
+
+# 1-GPU DsparkEngineRunner adaptive-gating integration (links amiom_engine_device + prompt cache/grammar).
+add_executable(test_dspark_gating_device
+    test_dspark_gating.cpp
+)
+target_compile_definitions(test_dspark_gating_device PRIVATE AMIOM_WITH_DEVICE_RUNNER)
+target_include_directories(test_dspark_gating_device
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+        ${PROJECT_SOURCE_DIR}/test/models
+        ${CMAKE_CURRENT_SOURCE_DIR}
+)
+target_link_libraries(test_dspark_gating_device
+    PRIVATE
+        amiom_test_main
+        amiom_engine_device
+        amiom_prompt_cache
+        amiom_chat
+        amiom_grammar
+)
+amiom_add_test(NAME device_dspark_gating COMMAND test_dspark_gating_device --test-suite=device LABEL device GPUS 1)

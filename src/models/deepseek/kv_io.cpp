@@ -220,7 +220,8 @@ std::vector<KvCopy> plan_point_copies(
                 KvCopy{
                     .pool = KvPool::compressor_state,
                     .index = src.layer,
-                    .device_offset = static_cast<std::size_t>(2 * session) * spec.carry_bytes_per_source,
+                    .device_offset = static_cast<std::size_t>(models::deepseek::compressor_carry_slot(session, R - 1)) *
+                                     spec.carry_bytes_per_source,
                     .section = KvSection::carry,
                     .section_offset = at,
                     .bytes = spec.carry_bytes_per_source,
@@ -483,16 +484,20 @@ bool KvIo::restore_point(
     for (int r = 0; r < m.world_size(); ++r) {
         m.transfer_after_compute(r);
         m.write_rank(r, copies, base);
-        if (pos % 2 == 0) {  // no partner waits: the carry goes back to its reset (0, -inf)
+        if (pos % 2 == 0) {  // no partner waits: every carry slot of the session resets to (0, -inf)
             Stream& ts = m.devices[static_cast<std::size_t>(r)]->transfer_stream();
             for (const pc::BlockSourceSpec& src : m.spec.sources) {
                 if (src.ratio == 2) {
                     Tensor st = m.kv.compressor_state(r, src.layer);
-                    copy_to_device(
-                        ts,
-                        m.reset_slot.span(0, m.reset_slot.size()),
-                        st,
-                        static_cast<std::size_t>(2 * session) * m.spec.carry_bytes_per_source);
+                    for (int slot = 0; slot < models::deepseek::kCompressorCarrySlotsPerSession; ++slot) {
+                        copy_to_device(
+                            ts,
+                            m.reset_slot.span(0, m.reset_slot.size()),
+                            st,
+                            static_cast<std::size_t>(
+                                session * models::deepseek::kCompressorCarrySlotsPerSession + slot) *
+                                m.spec.carry_bytes_per_source);
+                    }
                 }
             }
         }

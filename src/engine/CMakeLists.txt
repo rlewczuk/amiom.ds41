@@ -15,6 +15,7 @@ add_library(amiom_engine STATIC
     cache_reads.hpp
     codec.cpp
     config.cpp
+    dspark_gating.cpp
     dspark_grammar.cpp
     dspark_verify.cpp
     engine.cpp
@@ -49,6 +50,7 @@ add_library(amiom_engine STATIC
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/backend.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/codec.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/config.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engine/dspark_gating.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/dspark_grammar.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/dspark_verify.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/engine.hpp
@@ -121,9 +123,11 @@ _amiom_assert_hip_free(amiom_engine)
 # Kept separate from amiom_engine so amiom_engine remains strictly HIP-free.
 add_library(amiom_engine_device STATIC
     device_prompt_cache.cpp
+    dspark_runner.cpp
     multi_session_runner.cpp
     multi_session_runner.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/device_prompt_cache.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engine/dspark_runner.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/multi_session_runner.hpp
 )
 

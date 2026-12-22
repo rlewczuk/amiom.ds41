@@ -173,6 +173,19 @@ bool MultiSessionScheduler::Impl::is_ready_decoder(const SessionSlot& slot) cons
     return slot.active && !slot.waiting && slot.fed >= slot.prompt_tokens && slot.fed < cfg.max_context_per_session;
 }
 
+std::int64_t MultiSessionScheduler::Impl::prefill_end_limit(const SessionSlot& slot) const {
+    std::int64_t end_limit = slot.prompt_tokens;
+    if (slot.cut_boundary && *slot.cut_boundary > slot.fed) {
+        end_limit = std::min(end_limit, *slot.cut_boundary);
+    }
+    if (coalescer != nullptr) {
+        if (const auto target = coalescer->leader_target_boundary(slot.request_id); target && *target > slot.fed) {
+            end_limit = std::min(end_limit, *target);
+        }
+    }
+    return end_limit;
+}
+
 SessionKvBounds MultiSessionScheduler::Impl::bounds_for(std::int32_t session, const SessionSlot& slot) const noexcept {
     return SessionKvBounds{
         .session = session,
@@ -357,6 +370,31 @@ std::int32_t MultiSessionScheduler::active_decoder_count() const {
     return count;
 }
 
+bool MultiSessionScheduler::is_ready_decoder(std::int32_t session) const {
+    if (session < 0 || session >= impl_->cfg.max_sessions) {
+        return false;
+    }
+    return impl_->is_ready_decoder(impl_->slots[static_cast<std::size_t>(session)]);
+}
+
+bool MultiSessionScheduler::next_step_is_chunk() const {
+    bool any_ready = false;
+    bool any_prefilling = false;
+    for (const Impl::SessionSlot& slot : impl_->slots) {
+        if (!slot.active || slot.waiting || slot.fed >= impl_->cfg.max_context_per_session) {
+            continue;
+        }
+        if (slot.fed < slot.prompt_tokens) {
+            if (impl_->prefill_end_limit(slot) > slot.fed) {
+                any_prefilling = true;
+            }
+        } else {
+            any_ready = true;
+        }
+    }
+    return impl_->chooser.will_choose_chunk(any_ready, any_prefilling);
+}
+
 SessionKvBounds MultiSessionScheduler::session_bounds(std::int32_t session) const {
     const Impl::SessionSlot& slot = impl_->active_slot(session, "MultiSessionScheduler::session_bounds");
     return impl_->bounds_for(session, slot);
@@ -380,17 +418,7 @@ ScheduledStep MultiSessionScheduler::next_step() {
         }
         detail::Lane lane{.admission = slot.admission};
         if (slot.fed < slot.prompt_tokens) {
-            std::int64_t end_limit = slot.prompt_tokens;
-            if (slot.cut_boundary && *slot.cut_boundary > slot.fed) {
-                end_limit = std::min(end_limit, *slot.cut_boundary);
-            }
-            if (impl_->coalescer != nullptr) {
-                if (const auto target = impl_->coalescer->leader_target_boundary(slot.request_id);
-                    target && *target > slot.fed) {
-                    end_limit = std::min(end_limit, *target);
-                }
-            }
-            lane.chunk = end_limit - slot.fed;
+            lane.chunk = impl_->prefill_end_limit(slot) - slot.fed;
         } else {
             std::int32_t draft_len = 0;
             if (impl_->draft_hook) {

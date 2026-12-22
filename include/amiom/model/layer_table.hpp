@@ -14,6 +14,17 @@ namespace amiom::models::deepseek {
 inline constexpr int kWindow = 128;
 inline constexpr int kSessionRing = kWindow + 32;  // 160
 inline constexpr int kStrideRows = 64;
+// Ratio-2 compressor carry slots per Session: a decode Verify Window (at most 48 rows per Session in one bucket, no
+// more than 24 even rows) maps each even position to a distinct slot mod this count, so partial acceptance can always
+// resume from the accepted even partner without overwriting another live carry. Prefill chunks only write the
+// trailing even row per Session (in-batch partners clear their write slot), so arbitrarily long chunks stay
+// collision-free.
+inline constexpr int kCompressorCarrySlotsPerSession = 32;
+
+[[nodiscard]] inline std::int64_t compressor_carry_slot(int session, std::int64_t even_position) noexcept {
+    return static_cast<std::int64_t>(session) * kCompressorCarrySlotsPerSession +
+           ((even_position / 2) % kCompressorCarrySlotsPerSession);
+}
 
 enum class Candidates : std::uint8_t { none, computes, applies };
 
@@ -48,7 +59,7 @@ public:
     std::int64_t chunk_ring_offset() const { return sessions_ == 1 ? 0 : std::int64_t{sessions_} * kSessionRing; }
     std::int64_t index_key_rows(int source) const;
     std::int64_t tile_copy_rows(int source) const { return index_key_rows(source) + 32; }
-    int state_slots() const { return 2 * sessions_; }
+    int state_slots() const { return kCompressorCarrySlotsPerSession * sessions_; }
     int num_layers() const { return static_cast<int>(layers_.size()); }
     const ModelArgs& args() const { return args_; }
     std::int64_t context_length() const { return context_length_; }

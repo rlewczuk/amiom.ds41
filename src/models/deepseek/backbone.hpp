@@ -102,19 +102,22 @@ struct HostStepMetadata {
     int bucket_rows = 0;
     int window_size = 0;
     bool use_chunk_ring = false;
-    std::vector<std::int32_t> positions;           // [R], -1 for pad
-    std::vector<std::int32_t> group_pos2;          // [R], p - (p % 2) for live, -1 for pad
-    std::vector<std::int32_t> swa_write_rows;      // [R], -1 for pad
-    std::vector<std::int32_t> comp_write_rows1;    // [R], session*stride1 + p, -1 for pad
-    std::vector<std::int32_t> comp_write_rows2;    // [R], session*stride2 + p/2 on odd p, else -1
-    std::vector<std::int32_t> partner_batch_row;   // [R], even partner row in batch or -1
-    std::vector<std::int32_t> partner_state_slot;  // [R], carry slot 2*s or -1
-    std::vector<std::int32_t> write_state_slot;    // [R], carry slot 2*s for trailing even row or -1
-    std::vector<std::int32_t> window_idxs;         // [R * window_size], -1 for masked/pad
-    std::vector<std::int32_t> k_len1;              // [R], ratio-1 visible compressed count (0 for pad)
-    std::vector<std::int32_t> k_len2;              // [R], ratio-2 visible compressed count (0 for pad)
-    std::vector<std::int32_t> k_start1;            // [R], session * stride1
-    std::vector<std::int32_t> k_start2;            // [R], session * stride2
+    std::vector<std::int32_t> positions;          // [R], -1 for pad
+    std::vector<std::int32_t> group_pos2;         // [R], p - (p % 2) for live, -1 for pad
+    std::vector<std::int32_t> swa_write_rows;     // [R], -1 for pad
+    std::vector<std::int32_t> comp_write_rows1;   // [R], session*stride1 + p, -1 for pad
+    std::vector<std::int32_t> comp_write_rows2;   // [R], session*stride2 + p/2 on odd p, else -1
+    std::vector<std::int32_t> partner_batch_row;  // [R], even partner row in batch or -1
+    // [R], compressor_carry_slot(s, even partner) when an odd row reads a carry slot, else -1.
+    std::vector<std::int32_t> partner_state_slot;
+    // [R], compressor_carry_slot(s, p) for an even row saving carry, else -1. Prefill chunks save only the trailing
+    // even row per Session (in-batch partners clear their slot); decode Verify Windows save every even row.
+    std::vector<std::int32_t> write_state_slot;
+    std::vector<std::int32_t> window_idxs;  // [R * window_size], -1 for masked/pad
+    std::vector<std::int32_t> k_len1;       // [R], ratio-1 visible compressed count (0 for pad)
+    std::vector<std::int32_t> k_len2;       // [R], ratio-2 visible compressed count (0 for pad)
+    std::vector<std::int32_t> k_start1;     // [R], session * stride1
+    std::vector<std::int32_t> k_start2;     // [R], session * stride2
     std::size_t max_compress_cols1 = 0;
     std::size_t max_compress_cols2 = 0;
     std::vector<IndexerTile> indexer_tiles;

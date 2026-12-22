@@ -501,10 +501,10 @@ TEST_SUITE("host") {
         CHECK(compact.kv_source_to_comp_slot[20] == -1);
         for (const auto& s : compact.compressor_state_slices) {
             CHECK(s.byte_offset % 16u == 0u);
-            CHECK(s.rows == 2u);  // 2 * max_sessions
+            CHECK(s.rows == 32u);  // kCompressorCarrySlotsPerSession * max_sessions
             CHECK(s.cols == 1024u);
             CHECK(s.dtype == DataType::F32);
-            CHECK(s.byte_size == 2u * 4096u);
+            CHECK(s.byte_size == 32u * 4096u);
         }
 
         // Bf16Debug ledger (kv_format = 1, 3,200 B/tok).
@@ -559,8 +559,8 @@ TEST_SUITE("host") {
         CHECK(plan_4x1m.index_k_slab_bytes == std::size_t{10'485'760} * 68u);
         // SWA: 40 layers * (4 * 160 + 2176) rows * 528 B = 59,473,920 B
         CHECK(plan_4x1m.swa_slab_bytes == 40u * (4u * 160u + 2176u) * 528u);
-        // Compressor carry: 3 ratio-2 sources * (2 * 4) slots * 4096 B = 98,304 B
-        CHECK(plan_4x1m.compressor_state_slab_bytes == 3u * 8u * 4096u);
+        // Compressor carry: 3 ratio-2 sources * (32 * 4) slots * 4096 B = 1,572,864 B
+        CHECK(plan_4x1m.compressor_state_slab_bytes == 3u * 128u * 4096u);
         const double gib_4x1m = static_cast<double>(plan_4x1m.total_vram_bytes_per_rank()) / kGiB;
         CHECK(gib_4x1m > 3.48);
         CHECK(gib_4x1m < 3.55);
@@ -740,12 +740,12 @@ TEST_SUITE("device") {
             CHECK_THROWS_AS((void)cache.compressor_state(0, 20), std::invalid_argument);
             for (int src : {2, 8, 14}) {
                 const amiom::Tensor st = cache.compressor_state(0, src);
-                CHECK(st.shape() == amiom::Shape{4u, 1024u});
+                CHECK(st.shape() == amiom::Shape{64u, 1024u});
                 CHECK(st.dtype() == DataType::F32);
                 CHECK(reinterpret_cast<std::uintptr_t>(st.data()) % 16u == 0u);
                 const auto host_st = st.to_vector<float>();
-                REQUIRE(host_st.size() == 4u * 1024u);
-                for (std::size_t s = 0; s < 4u; ++s) {
+                REQUIRE(host_st.size() == 64u * 1024u);
+                for (std::size_t s = 0; s < 64u; ++s) {
                     for (std::size_t d = 0; d < 512u; ++d) {
                         CHECK(host_st[s * 1024u + d] == 0.0f);
                         CHECK(std::isinf(host_st[s * 1024u + 512u + d]));
@@ -808,7 +808,7 @@ TEST_SUITE("device") {
             CHECK(cache_bf16.compressed_kv(0, 1).dtype() == DataType::BF16);
             CHECK(cache_bf16.index_k(0, 20).shape() == amiom::Shape{256u, 128u});
             CHECK(cache_bf16.index_k(0, 20).dtype() == DataType::BF16);
-            CHECK(cache_bf16.compressor_state(0, 2).shape() == amiom::Shape{4u, 1024u});
+            CHECK(cache_bf16.compressor_state(0, 2).shape() == amiom::Shape{64u, 1024u});
             CHECK(cache_bf16.compressor_state(0, 2).dtype() == DataType::F32);
         }
     }
@@ -827,8 +827,8 @@ TEST_SUITE("device") {
                 .mode = KvMode::CompactFp4Fp8,
             });
 
-        // Fill all 4 carry slots across all 3 ratio-2 sources with sentinel 42.5f.
-        const std::vector<float> sentinel(std::size_t{4} * 1024u, 42.5f);
+        // Fill all 64 carry slots across all 3 ratio-2 sources with sentinel 42.5f.
+        const std::vector<float> sentinel(std::size_t{64} * 1024u, 42.5f);
         for (int src : {2, 8, 14}) {
             amiom::Tensor st = cache.compressor_state(0, src);
             amiom::copy_to_device(dev.compute_stream(), std::as_bytes(std::span<const float>{sentinel}), st, 0);
@@ -853,12 +853,12 @@ TEST_SUITE("device") {
 
         for (int src : {2, 8, 14}) {
             const auto host_st = cache.compressor_state(0, src).to_vector<float>();
-            for (std::size_t s = 0; s < 2u; ++s) {
+            for (std::size_t s = 0; s < 32u; ++s) {
                 for (std::size_t i = 0; i < 1024u; ++i) {
                     CHECK(host_st[s * 1024u + i] == 42.5f);
                 }
             }
-            for (std::size_t s = 2u; s < 4u; ++s) {
+            for (std::size_t s = 32u; s < 64u; ++s) {
                 for (std::size_t d = 0; d < 512u; ++d) {
                     CHECK(host_st[s * 1024u + d] == 0.0f);
                     CHECK(std::isinf(host_st[s * 1024u + 512u + d]));

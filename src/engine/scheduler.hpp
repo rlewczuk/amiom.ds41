@@ -164,6 +164,7 @@ public:
         ChunkRule rule = {.chunk = no_cut, .shared = no_cut, .always_shared = false},
         std::size_t max_window_rows = step_rows);
     [[nodiscard]] std::size_t max_window_rows() const noexcept { return max_window_rows_; }
+    [[nodiscard]] bool will_choose_chunk(bool any_ready, bool any_prefilling) const noexcept;
     StepChoice next(std::span<const Lane> lanes);
 
 private:

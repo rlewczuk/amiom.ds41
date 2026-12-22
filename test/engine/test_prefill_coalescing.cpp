@@ -1379,6 +1379,7 @@ TEST_SUITE("host") {
 #include "amiom/model/cold_expert_hook.hpp"
 #include "amiom/model/graph_runner.hpp"
 #include "amiom/model/kv_cache.hpp"
+#include "amiom/model/layer_table.hpp"
 #include "support/synthetic_6l_fixture.hpp"
 
 namespace {
@@ -1453,9 +1454,12 @@ void copy_session_kv_prefix(KvCache& kv, int src_s, int dst_s, std::int64_t pref
         if (g.ratio == 2) {
             const amiom::Tensor cst = kv.compressor_state(0, g.source);
             const std::size_t cst_row_bytes = kv.compressor_state_bytes();
-            const auto src_cst_off = static_cast<std::size_t>(2 * src_s) * cst_row_bytes;
-            const auto dst_cst_off = static_cast<std::size_t>(2 * dst_s) * cst_row_bytes;
-            const amiom::Shape cst_shape{2u, cst.shape()[1]};
+            const auto src_cst_off =
+                static_cast<std::size_t>(amiom::models::deepseek::compressor_carry_slot(src_s, 0)) * cst_row_bytes;
+            const auto dst_cst_off =
+                static_cast<std::size_t>(amiom::models::deepseek::compressor_carry_slot(dst_s, 0)) * cst_row_bytes;
+            const amiom::Shape cst_shape{
+                static_cast<std::size_t>(amiom::models::deepseek::kCompressorCarrySlotsPerSession), cst.shape()[1]};
             const amiom::Tensor src_cst = cst.view(src_cst_off, cst_shape, cst.dtype());
             amiom::Tensor dst_cst = cst.view(dst_cst_off, cst_shape, cst.dtype());
             amiom::copy_peer(src_cst, dst_cst, stream);

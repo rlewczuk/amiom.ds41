@@ -43,6 +43,7 @@ struct MultiSessionScheduler::Impl {
     [[nodiscard]] SessionSlot& active_slot(std::int32_t session, const char* caller);
     [[nodiscard]] const SessionSlot& active_slot(std::int32_t session, const char* caller) const;
     [[nodiscard]] bool is_ready_decoder(const SessionSlot& slot) const noexcept;
+    [[nodiscard]] std::int64_t prefill_end_limit(const SessionSlot& slot) const;
     [[nodiscard]] SessionKvBounds bounds_for(std::int32_t session, const SessionSlot& slot) const noexcept;
 };
 

@@ -117,6 +117,8 @@ public:
     void set_ragged_draft_hook(DraftLengthFn fn);  // DSPARK-MTP ragged Draft Length (0..5)
     [[nodiscard]] std::int32_t active_session_count() const;
     [[nodiscard]] std::int32_t active_decoder_count() const;
+    [[nodiscard]] bool is_ready_decoder(std::int32_t session) const;  // false for inactive/out-of-range sessions
+    [[nodiscard]] bool next_step_is_chunk() const;                    // peek the next step kind without stepping
     [[nodiscard]] SessionKvBounds session_bounds(std::int32_t session) const;
     [[nodiscard]] ScheduledStep next_step();
     void complete_step(const ScheduledStep& step, std::span<const std::int32_t> accepted_rows = {});

@@ -379,7 +379,7 @@ TEST_SUITE("host") {
         CHECK(t4.session_ring_slots() == 160);
         CHECK(t4.chunk_ring_offset() == 640);
         CHECK(t4.session_ring_offset(3) == 480);
-        CHECK(t4.state_slots() == 8);
+        CHECK(t4.state_slots() == 32 * 4);
         CHECK(t4.index_key_rows(20) == 4 * 131'072);
         CHECK_THROWS_AS((void)t4.session_ring_offset(4), std::invalid_argument);
         CHECK_THROWS_AS((void)LayerTable::build(args, 131'072, 2048, 0), std::invalid_argument);

@@ -453,6 +453,12 @@ HostStepMetadata build_host_step_metadata(
             "build_host_step_metadata: multi-session chunk step (>32 rows) must belong to a single session");
     }
     m.use_chunk_ring = use_chunk_ring;
+    // Prefill chunks commit every row, so only the trailing even row per Session needs its carry saved; clearing the
+    // write slot of every in-batch partner keeps one writer per carry slot even for chunks far larger than the 32-slot
+    // carry ring. Decode Verify Windows keep every even write for partial-acceptance rollback and enforce distinct
+    // carry slots within the batch.
+    const bool prefill_batch = inputs.prompt_tokens > 0 || use_chunk_ring;
+    std::vector<std::uint32_t> decode_slots(prefill_batch ? 0u : static_cast<std::size_t>(max_sessions), 0u);
 
     std::vector<int> last_even_row(static_cast<std::size_t>(max_sessions), -1);
     std::vector<std::int64_t> last_even_pos(static_cast<std::size_t>(max_sessions), -1);
@@ -509,19 +515,33 @@ HostStepMetadata build_host_step_metadata(
             m.max_compress_cols2 = std::max(m.max_compress_cols2, static_cast<std::size_t>(len2));
 
             if ((p % 2) == 0) {
-                m.write_state_slot[iu] = 2 * s;
+                if (!prefill_batch) {
+                    const auto rel =
+                        static_cast<std::uint32_t>((p / 2) % models::deepseek::kCompressorCarrySlotsPerSession);
+                    const std::uint32_t bit = std::uint32_t{1u} << rel;
+                    if ((decode_slots[su] & bit) != 0u) {
+                        throw std::invalid_argument(
+                            "build_host_step_metadata: session " + std::to_string(s) +
+                            " decode batch collides on ratio-2 carry slot " + std::to_string(rel));
+                    }
+                    decode_slots[su] |= bit;
+                }
+                m.write_state_slot[iu] = static_cast<std::int32_t>(models::deepseek::compressor_carry_slot(s, p));
                 last_even_row[su] = i;
                 last_even_pos[su] = p;
             } else {
                 if (last_even_row[su] >= 0 && last_even_pos[su] == p - 1) {
                     m.partner_batch_row[iu] = last_even_row[su];
                     m.partner_state_slot[iu] = -1;
-                    m.write_state_slot[static_cast<std::size_t>(last_even_row[su])] = -1;
+                    if (prefill_batch) {
+                        m.write_state_slot[static_cast<std::size_t>(last_even_row[su])] = -1;
+                    }
                     last_even_row[su] = -1;
                     last_even_pos[su] = -1;
                 } else {
                     m.partner_batch_row[iu] = -1;
-                    m.partner_state_slot[iu] = 2 * s;
+                    m.partner_state_slot[iu] =
+                        static_cast<std::int32_t>(models::deepseek::compressor_carry_slot(s, p - 1));
                 }
                 m.comp_write_rows2[iu] = static_cast<std::int32_t>(static_cast<std::int64_t>(s) * stride2 + (p / 2));
                 m.group_pos2[iu] = static_cast<std::int32_t>(p - 1);

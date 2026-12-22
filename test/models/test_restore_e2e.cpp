@@ -304,7 +304,7 @@ TEST_SUITE("host") {
         for (const KvCopy& c : point) {
             if (c.section == KvSection::carry) {
                 CHECK(c.pool == KvPool::compressor_state);
-                CHECK(c.device_offset == 2u * s * 4096u);
+                CHECK(c.device_offset == (static_cast<std::size_t>(s) * 32u + ((R - 1) / 2) % 32u) * 4096u);
             }
         }
         // Early R: only [0, R) rows; even R: no carry.

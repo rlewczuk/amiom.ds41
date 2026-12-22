@@ -51,6 +51,8 @@ struct ExecuteStepOptions {
     bool complete_scheduler = true;
     std::span<const std::int32_t> accepted_rows{};
     model::CedConfig ced_cfg = {.enable_ced = false};
+    model::TapCaptureConfig taps{};
+    Tensor* prefill_taps_out = nullptr;  // optional [min(chunk_rows, dspark_tap_rows), 3*dim] tail capture
 };
 
 // Device-aware continuous-batching runner wiring MultiSessionScheduler onto GraphRunner + KvCache.

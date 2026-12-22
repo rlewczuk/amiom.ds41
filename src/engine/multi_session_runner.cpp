@@ -333,7 +333,7 @@ StepExecutionResult MultiSessionRunner::execute_step(
             prefill_in,
             head_out,
             opts.ced_cfg,
-            nullptr,
+            opts.prefill_taps_out,
             &ced_stats);
         const std::uint64_t consumed_chunks =
             std::max<std::uint64_t>(1u, static_cast<std::uint64_t>(ced_stats.chunks_skipped) + ced_stats.chunks_full);
@@ -376,7 +376,7 @@ StepExecutionResult MultiSessionRunner::execute_step(
         .skipped_for_ced = false,
     };
 
-    impl_->graph_runner->run_step(*impl_->kv_cache, opts.engram, cold_hook, step_in, head_out);
+    impl_->graph_runner->run_step(*impl_->kv_cache, opts.engram, cold_hook, step_in, head_out, opts.taps);
     ++impl_->next_step_id;
     ++impl_->executed_steps;
 

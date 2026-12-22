@@ -251,6 +251,10 @@ StepChooser::StepChooser(ChunkRule rule, std::size_t max_window_rows) : rule_(ru
     }
 }
 
+bool StepChooser::will_choose_chunk(bool any_ready, bool any_prefilling) const noexcept {
+    return any_prefilling && (!any_ready || last_ == Ran::window);
+}
+
 StepChoice StepChooser::next(std::span<const Lane> lanes) {
     std::vector<std::size_t> ready, prefilling;
     for (std::size_t i = 0; i < lanes.size(); ++i) {

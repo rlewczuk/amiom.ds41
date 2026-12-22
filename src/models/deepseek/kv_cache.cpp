@@ -412,7 +412,8 @@ KvCache::KvCache(const ModelArgs& args, std::vector<Device*> devices, const KvCa
     kv_source_to_comp_slot_ = std::move(plan.kv_source_to_comp_slot);
 
     const std::size_t head_dim = static_cast<std::size_t>(args.head_dim);
-    reset_pair_host_ = detail::make_compressor_reset_slots(head_dim, 2u);
+    reset_pair_host_ = detail::make_compressor_reset_slots(
+        head_dim, static_cast<std::size_t>(models::deepseek::kCompressorCarrySlotsPerSession));
 
     std::vector<float> init_all_slots;
     if (!compressor_state_slices_.empty()) {
@@ -649,7 +650,8 @@ void KvCache::reset_session(int session, Stream* stream) {
     }
 
     const auto pair_bytes = std::as_bytes(std::span<const float>{reset_pair_host_});
-    const std::size_t dst_byte_offset = static_cast<std::size_t>(2 * session) * compressor_state_bytes_;
+    const std::size_t dst_byte_offset =
+        static_cast<std::size_t>(session * models::deepseek::kCompressorCarrySlotsPerSession) * compressor_state_bytes_;
 
     for (std::size_t r = 0; r < devices_.size(); ++r) {
         Stream& target_stream =

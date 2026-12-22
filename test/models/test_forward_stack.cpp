@@ -456,31 +456,36 @@ TEST_SUITE("host") {
             CHECK(m.k_len2[r] == 0);
         }
 
-        // Ratio-2 pairing: (0,1)->comp 0, (2,3)->comp 1, trailing even 4 -> state slot 0
+        // Ratio-2 pairing: (0,1)->comp 0, (2,3)->comp 1, trailing even 4 -> carry slot 2. Prefill batches only save
+        // the trailing even carry; even rows paired in-batch clear their write slot to avoid duplicate slots.
         CHECK(m.partner_batch_row[0] == -1);
         CHECK(m.write_state_slot[0] == -1);
         CHECK(m.comp_write_rows2[0] == -1);
 
         CHECK(m.partner_batch_row[1] == 0);
         CHECK(m.partner_state_slot[1] == -1);
+        CHECK(m.write_state_slot[1] == -1);
         CHECK(m.comp_write_rows2[1] == 0);
         CHECK(m.group_pos2[1] == 0);
 
+        CHECK(m.write_state_slot[2] == -1);
         CHECK(m.partner_batch_row[3] == 2);
+        CHECK(m.partner_state_slot[3] == -1);
+        CHECK(m.write_state_slot[3] == -1);
         CHECK(m.comp_write_rows2[3] == 1);
         CHECK(m.group_pos2[3] == 2);
 
         CHECK(m.partner_batch_row[4] == -1);
-        CHECK(m.write_state_slot[4] == 0);
+        CHECK(m.write_state_slot[4] == 2);
         CHECK(m.comp_write_rows2[4] == -1);
 
-        // Next decode step at pos = 5 (odd): reads partner from carry state slot 0 -> writes comp row 2
+        // Next decode step at pos = 5 (odd): reads the even partner carry slot 2 -> writes comp row 2
         const std::array<std::int32_t, 1> dec_tok{60};
         const HostStepMetadata dec = build_host_step_metadata(
             table, StepInputs{.step_id = 2, .bucket_rows = 1, .token_ids = dec_tok, .start_pos = 5}, 4);
         CHECK(dec.prompt_tokens == 0);
         CHECK(dec.partner_batch_row[0] == -1);
-        CHECK(dec.partner_state_slot[0] == 0);
+        CHECK(dec.partner_state_slot[0] == 2);
         CHECK(dec.write_state_slot[0] == -1);
         CHECK(dec.comp_write_rows2[0] == 2);
         CHECK(dec.group_pos2[0] == 4);
@@ -574,6 +579,68 @@ TEST_SUITE("host") {
                     .positions = mixed_bad_pos,
                 },
                 16),
+            std::invalid_argument);
+    }
+
+    TEST_CASE("HostStepMetadata saves only trailing carry on long prefill chunks and all evens on decode windows") {
+        using amiom::models::deepseek::compressor_carry_slot;
+        const ModelArgs args = make_ds41_args();
+        const LayerTable table = LayerTable::build(args, 512, 129, 2);
+
+        // 129-row odd prefill chunk: >64 rows previously mapped multiple even positions to the same carry slot.
+        std::vector<std::int32_t> toks(129, 7);
+        std::vector<std::int32_t> sess(129, 1);
+        const HostStepMetadata chunk = build_host_step_metadata(
+            table,
+            StepInputs{
+                .step_id = 1,
+                .bucket_rows = 129,
+                .token_ids = toks,
+                .session_ids = sess,
+                .start_pos = 0,
+                .prompt_tokens = 129,
+            },
+            16);
+        REQUIRE(chunk.use_chunk_ring);
+        for (int i = 0; i < 128; ++i) {
+            CHECK(chunk.write_state_slot[static_cast<std::size_t>(i)] == -1);
+            CHECK(chunk.partner_state_slot[static_cast<std::size_t>(i)] == -1);
+        }
+        CHECK(chunk.write_state_slot[128] == compressor_carry_slot(1, 128));
+        for (int i = 1; i < 128; i += 2) {
+            CHECK(chunk.partner_batch_row[static_cast<std::size_t>(i)] == i - 1);
+        }
+
+        // Decode Verify Window: every even row keeps its carry slot even when its odd partner is in-batch, so a
+        // partial commit can resume from any accepted even partner.
+        std::vector<std::int32_t> dec_toks(4, 3);
+        std::vector<std::int32_t> dec_sess(4, 0);
+        std::vector<std::int64_t> dec_pos{9, 10, 11, 12};
+        const HostStepMetadata dec = build_host_step_metadata(
+            table,
+            StepInputs{
+                .step_id = 2,
+                .bucket_rows = 4,
+                .token_ids = dec_toks,
+                .session_ids = dec_sess,
+                .positions = dec_pos,
+            },
+            16);
+        CHECK(dec.partner_batch_row[0] == -1);
+        CHECK(dec.partner_state_slot[0] == compressor_carry_slot(0, 8));
+        CHECK(dec.write_state_slot[0] == -1);
+        CHECK(dec.write_state_slot[1] == compressor_carry_slot(0, 10));
+        CHECK(dec.partner_batch_row[2] == 1);
+        CHECK(dec.partner_state_slot[2] == -1);
+        CHECK(dec.write_state_slot[2] == -1);
+        CHECK(dec.write_state_slot[3] == compressor_carry_slot(0, 12));
+
+        // A decode batch with colliding even positions (>64-row span in one Session) is rejected rather than raced.
+        const LayerTable single = LayerTable::build(args, 512, 64, 1);
+        std::vector<std::int32_t> wide(65, 1);
+        CHECK_THROWS_AS(
+            (void)build_host_step_metadata(
+                single, StepInputs{.step_id = 3, .bucket_rows = 65, .token_ids = wide, .start_pos = 0}, 4),
             std::invalid_argument);
     }
 
