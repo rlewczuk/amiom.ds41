@@ -393,6 +393,8 @@ void run_ced_prefill(
                 .start_pos = inputs.start_pos + chunk.row_begin,
                 .update_kv_reach = false,
                 .skipped_for_ced = chunk.skip_upper_layers,
+                .prompt_tokens = static_cast<std::int32_t>(
+                    inputs.start_pos + chunk.row_begin + static_cast<std::int64_t>(chunk.row_count)),
             };
 
             backbone.run_embed_and_engram_start(bufs, engram, step_in, inputs.debug);

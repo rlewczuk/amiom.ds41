@@ -206,6 +206,7 @@ target_link_libraries(test_ced_prefill
     PRIVATE
         amiom_test_main
         amiom_deepseek_model
+        amiom_placement
 )
 
 amiom_add_test(NAME host_ced_prefill COMMAND test_ced_prefill --test-suite=host LABEL host)
@@ -228,6 +229,7 @@ target_link_libraries(test_graph_runner
     PRIVATE
         amiom_test_main
         amiom_deepseek_model
+        amiom_placement
 )
 
 amiom_add_test(NAME host_graph_runner COMMAND test_graph_runner --test-suite=host LABEL host)

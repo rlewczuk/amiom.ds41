@@ -839,6 +839,7 @@ struct GraphRunner::Impl {
             layer,
             st.host_meta.active_rows,
             st.host_meta.bucket_rows,
+            st.host_meta.prompt_tokens,
             args.n_activated_experts,
             D,
             st,
@@ -1412,6 +1413,8 @@ void GraphRunner::run_prefill(
             .start_pos = inputs.start_pos + chunk.row_begin,
             .update_kv_reach = false,
             .skipped_for_ced = chunk.skip_upper_layers,
+            .prompt_tokens = static_cast<std::int32_t>(
+                inputs.start_pos + chunk.row_begin + static_cast<std::int64_t>(chunk.row_count)),
         };
         ++chunk_idx;
 

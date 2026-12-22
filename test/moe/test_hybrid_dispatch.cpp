@@ -3195,20 +3195,20 @@ TEST_SUITE("device") {
         amiom::model::BackboneStepBuffers::State st;
         st.world_size = 2;
         st.ranks.resize(2);
-        const amiom::Shape rd{2u, 4u};
+        const amiom::Shape rd{40u, 4u};
         for (int r = 0; r < 2; ++r) {
             st.ranks[static_cast<std::size_t>(r)].ffn_x = amiom::zeros(rd, amiom::DataType::BF16, dev);
             st.ranks[static_cast<std::size_t>(r)].cold_out_rank0 = amiom::zeros(rd, amiom::DataType::BF16, dev);
         }
-        std::vector<std::int32_t> picks(4, 0);
-        std::vector<float> weights(4, 1.0f);
+        std::vector<std::int32_t> picks(80, 0);
+        std::vector<float> weights(80, 1.0f);
         std::array<std::vector<std::int32_t>, 2> hots{
-            std::vector<std::int32_t>(4, 99), std::vector<std::int32_t>(4, 99)};
+            std::vector<std::int32_t>(80, 99), std::vector<std::int32_t>(80, 99)};
         std::array<std::span<std::int32_t>, 2> hot_spans{
             std::span<std::int32_t>{hots[0]}, std::span<std::int32_t>{hots[1]}};
         amiom::model::detail::ColdExpertDispatchRequest req;
         amiom::model::detail::fill_cold_expert_dispatch_request(
-            req, 0, 2, 2, 2, 4, st, 2, dev.compute_stream(), picks, weights, hot_spans);
+            req, 0, 2, 2, /*prompt_tokens=*/0, 2, 4, st, 2, dev.compute_stream(), picks, weights, hot_spans);
         CHECK(req.args.layer == 0);
         CHECK(req.args.active_rows == 2);
         CHECK(req.args.bucket_rows == 2);
@@ -3219,16 +3219,35 @@ TEST_SUITE("device") {
         CHECK(req.args.ffn_x_per_rank.size() == 2u);
         CHECK(req.args.cold_out_per_rank.data() == req.cold_out_views.data());
         CHECK(req.args.cold_out_per_rank.size() == 2u);
+        const amiom::Shape decode_shape{2u, 4u};
         for (int r = 0; r < 2; ++r) {
             const auto ru = static_cast<std::size_t>(r);
             CHECK(req.ffn_x_views[ru].data() == st.ranks[ru].ffn_x.data());
             CHECK(req.cold_out_views[ru].data() == st.ranks[ru].cold_out_rank0.data());
-            CHECK(req.ffn_x_views[ru].shape() == rd);
+            CHECK(req.ffn_x_views[ru].shape() == decode_shape);
             CHECK(req.ffn_x_views[ru].dtype() == amiom::DataType::BF16);
-            CHECK(req.cold_out_views[ru].shape() == rd);
+            CHECK(req.cold_out_views[ru].shape() == decode_shape);
         }
         CHECK(req.args.phase == amiom::placement::Phase::decode);
         CHECK(req.args.prompt_tokens == 0);
+
+        // Small-bucket prefill tail: a non-zero prompt extent marks prefill even when bucket_rows <= 32.
+        amiom::model::detail::fill_cold_expert_dispatch_request(
+            req, 0, 8, 8, /*prompt_tokens=*/72, 2, 4, st, 2, dev.compute_stream(), picks, weights, hot_spans);
+        CHECK(req.args.active_rows == 8);
+        CHECK(req.args.bucket_rows == 8);
+        CHECK(req.args.phase == amiom::placement::Phase::prefill);
+        CHECK(req.args.prompt_tokens == 72);
+        CHECK(req.ffn_x_views[0].shape() == amiom::Shape{8u, 4u});
+
+        // Unset prompt extent with a >32-row bucket keeps the legacy active_rows fallback.
+        amiom::model::detail::fill_cold_expert_dispatch_request(
+            req, 0, 8, 40, /*prompt_tokens=*/0, 2, 4, st, 2, dev.compute_stream(), picks, weights, hot_spans);
+        CHECK(req.args.active_rows == 8);
+        CHECK(req.args.bucket_rows == 40);
+        CHECK(req.args.phase == amiom::placement::Phase::prefill);
+        CHECK(req.args.prompt_tokens == 8);
+        CHECK(req.ffn_x_views[0].shape() == rd);
     }
 
     TEST_CASE("DoubleBufferedPrefillH2d batches accumulate F32 across execute calls and finalize once") {

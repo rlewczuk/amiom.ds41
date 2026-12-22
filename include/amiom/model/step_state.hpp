@@ -46,6 +46,7 @@ struct StepInputs {
     std::int64_t start_pos = 0;                   // used when positions is empty
     bool update_kv_reach = false;                 // if true, calls KvCache::on_step_fed after step
     bool skipped_for_ced = false;                 // forwarded to KvCache::on_step_fed
+    std::int32_t prompt_tokens = 0;               // prefill prompt reach (end position of live rows); 0 = unset/decode
 };
 
 struct HeadOutputs {

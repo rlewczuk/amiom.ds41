@@ -1105,6 +1105,7 @@ void fill_cold_expert_dispatch_request(
     int layer,
     int active_rows,
     int bucket_rows,
+    int prompt_tokens,
     int top_k,
     std::size_t dim,
     BackboneStepBuffers::State& st,
@@ -1120,7 +1121,7 @@ void fill_cold_expert_dispatch_request(
         req.ffn_x_views[ru] = st.ranks[ru].ffn_x.view(0u, Shape{R, D}, DataType::BF16);
         req.cold_out_views[ru] = st.ranks[ru].cold_out_rank0.view(0u, Shape{R, D}, DataType::BF16);
     }
-    const bool is_prefill = bucket_rows > 32;
+    const bool is_prefill = bucket_rows > 32 || prompt_tokens > 0;
     req.args = ColdExpertDispatchArgs{
         .layer = layer,
         .active_rows = active_rows,
@@ -1135,7 +1136,7 @@ void fill_cold_expert_dispatch_request(
         .ffn_x_per_rank = std::span<const Tensor>{req.ffn_x_views.data(), static_cast<std::size_t>(world_size)},
         .cold_out_per_rank = std::span<Tensor>{req.cold_out_views.data(), static_cast<std::size_t>(world_size)},
         .phase = is_prefill ? placement::Phase::prefill : placement::Phase::decode,
-        .prompt_tokens = is_prefill ? active_rows : 0,
+        .prompt_tokens = is_prefill ? (prompt_tokens > 0 ? prompt_tokens : active_rows) : 0,
     };
 }
 
@@ -1189,6 +1190,7 @@ void exec_layer_routing_and_cold(
         layer,
         st.host_meta.active_rows,
         st.host_meta.bucket_rows,
+        st.host_meta.prompt_tokens,
         args.n_activated_experts,
         D,
         st,

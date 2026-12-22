@@ -121,6 +121,7 @@ struct HostStepMetadata {
     std::vector<std::int32_t> session_ids;            // [active_rows] normalized session IDs
     std::vector<SwaRingCopySpan> swa_copy_in_spans;   // session_ring -> chunk_ring before write_swa_kv
     std::vector<SwaRingCopySpan> swa_copy_out_spans;  // chunk_ring -> session_ring after write_swa_kv
+    int prompt_tokens = 0;                            // prefill end position of live rows; 0 = unset/decode
 };
 
 // Pure-host planning & validation seams (tested by host_forward_stack without GPU locks):

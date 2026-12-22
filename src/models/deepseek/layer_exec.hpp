@@ -129,6 +129,7 @@ void fill_cold_expert_dispatch_request(
     int layer,
     int active_rows,
     int bucket_rows,
+    int prompt_tokens,
     int top_k,
     std::size_t dim,
     BackboneStepBuffers::State& st,

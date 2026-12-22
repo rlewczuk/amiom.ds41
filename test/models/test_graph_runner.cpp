@@ -35,6 +35,7 @@
 #include "amiom/model/model_args.hpp"
 #include "amiom/model/step_state.hpp"
 #include "amiom/model/weights.hpp"
+#include "amiom/placement/hysteresis_policy.hpp"
 #include "gguf_writer.hpp"
 #include "models/deepseek/graph_runner.hpp"
 #include "support/ds41_args.hpp"
@@ -411,6 +412,46 @@ public:
 private:
     amiom::model::ColdExpertHook& inner_;
     amiom::Device& dev_;
+};
+
+struct RecordedColdDispatch {
+    int layer = 0;
+    int active_rows = 0;
+    int bucket_rows = 0;
+    amiom::placement::Phase phase = amiom::placement::Phase::decode;
+    std::int32_t prompt_tokens = 0;
+
+    [[nodiscard]] std::uint64_t step_pos() const noexcept {
+        return phase == amiom::placement::Phase::prefill && prompt_tokens > active_rows
+                   ? static_cast<std::uint64_t>(prompt_tokens - active_rows)
+                   : 0u;
+    }
+};
+
+class RecordingColdHook final : public amiom::model::ColdExpertHook {
+public:
+    explicit RecordingColdHook(amiom::model::ColdExpertHook& inner) : inner_(inner) {}
+
+    void dispatch(const amiom::model::ColdExpertDispatchArgs& args) override {
+        if (args.layer == 0) {
+            records.push_back(
+                RecordedColdDispatch{
+                    .layer = args.layer,
+                    .active_rows = args.active_rows,
+                    .bucket_rows = args.bucket_rows,
+                    .phase = args.phase,
+                    .prompt_tokens = args.prompt_tokens,
+                });
+        }
+        inner_.dispatch(args);
+    }
+
+    [[nodiscard]] bool writes_per_rank_cold() const noexcept override { return inner_.writes_per_rank_cold(); }
+
+    std::vector<RecordedColdDispatch> records;
+
+private:
+    amiom::model::ColdExpertHook& inner_;
 };
 
 }  // namespace
@@ -1968,5 +2009,137 @@ TEST_SUITE("device") {
         CHECK(argmax_g == argmax_e);
         CHECK(max_bf16_abs_diff(logits_g.to_vector<std::uint16_t>(), logits_e.to_vector<std::uint16_t>()) <= 1e-4f);
         CHECK(max_bf16_abs_diff(taps_g.to_vector<std::uint16_t>(), taps_e.to_vector<std::uint16_t>()) <= 1e-4f);
+    }
+
+    // Disk writes: 8-64 MiB transient amd_comgr Tensile .co unpack on first M > 8 hipBLASLt BF16/F32 dispatch.
+    TEST_CASE("prefill prompt extent reaches cold hook per chunk and drives threshold isolation") {
+        amiom::Device dev(0);
+        const amiom::model::BackboneWeights bw = make_synthetic_40l_weights(dev);
+        amiom::model::Backbone backbone(bw, 256);
+        amiom::model::KvCache kv(
+            bw.args,
+            {&dev},
+            amiom::model::KvCacheConfig{
+                .world_size = 1,
+                .max_sessions = 1,
+                .context_length = 256,
+                .chunk_tokens = 64,
+                .mode = KvMode::CompactFp4Fp8,
+            });
+        const GraphBucketConfig cfg{
+            .decode_buckets = {1, 8},
+            .prefill_buckets = {8, 64},
+            .enable_graphs = false,
+            .max_prefill_logit_rows = 1,
+        };
+        amiom::model::GraphRunner runner(backbone, kv, cfg);
+        amiom::model::BaselineColdExpertHook baseline(
+            nullptr,
+            bw.expert_slots,
+            bw.args,
+            &dev,
+            amiom::model::BaselineColdExpertConfig{.staging_slots = 2, .max_rows = 64});
+        RecordingColdHook hook(baseline);
+
+        const auto run_prefill = [&](int prompt_len) {
+            dev.compute_stream().synchronize();
+            kv.reset_session(0);
+            dev.compute_stream().synchronize();
+            hook.records.clear();
+            std::vector<std::int32_t> tokens(static_cast<std::size_t>(prompt_len));
+            for (std::size_t i = 0u; i < tokens.size(); ++i) {
+                tokens[i] = static_cast<std::int32_t>((i * 11u + 3u) % static_cast<std::size_t>(bw.args.vocab_size));
+            }
+            runner.run_prefill(
+                kv,
+                nullptr,
+                hook,
+                nullptr,
+                0,
+                amiom::model::PrefillInputs{
+                    .step_id_base = 1,
+                    .token_ids = tokens,
+                    .start_pos = 0,
+                    .chunk_tokens = 64,
+                },
+                amiom::model::HeadOutputs{.logit_row_count = 0u, .compute_argmax = false},
+                amiom::model::CedConfig{.enable_ced = false});
+            dev.compute_stream().synchronize();
+        };
+
+        // 72-token prompt split 64 + 8: per-chunk prompt reach 64 then 72, positions 0 then 64.
+        run_prefill(72);
+        REQUIRE(hook.records.size() == 2u);
+        CHECK(hook.records[0].active_rows == 64);
+        CHECK(hook.records[0].bucket_rows == 64);
+        CHECK(hook.records[0].prompt_tokens == 64);
+        CHECK(hook.records[0].phase == amiom::placement::Phase::prefill);
+        CHECK(hook.records[0].step_pos() == 0u);
+        CHECK(hook.records[1].active_rows == 8);
+        CHECK(hook.records[1].bucket_rows == 8);
+        CHECK(hook.records[1].prompt_tokens == 72);
+        CHECK(hook.records[1].phase == amiom::placement::Phase::prefill);
+        CHECK(hook.records[1].step_pos() == 64u);
+
+        const amiom::placement::HysteresisPolicy default_policy;
+        for (const auto& rec : hook.records) {
+            CHECK(default_policy.isolates_prefill(
+                rec.phase, rec.step_pos(), static_cast<std::uint32_t>(rec.active_rows)));
+        }
+
+        // 47-token prompt reaches 47 (bypass); 48-token prompt reaches 48 (isolates).
+        run_prefill(47);
+        REQUIRE(hook.records.size() == 1u);
+        CHECK(hook.records[0].active_rows == 47);
+        CHECK(hook.records[0].bucket_rows == 64);
+        CHECK(hook.records[0].prompt_tokens == 47);
+        CHECK(hook.records[0].phase == amiom::placement::Phase::prefill);
+        CHECK_FALSE(default_policy.isolates_prefill(
+            hook.records[0].phase,
+            hook.records[0].step_pos(),
+            static_cast<std::uint32_t>(hook.records[0].active_rows)));
+
+        run_prefill(48);
+        REQUIRE(hook.records.size() == 1u);
+        CHECK(hook.records[0].active_rows == 48);
+        CHECK(hook.records[0].bucket_rows == 64);
+        CHECK(hook.records[0].prompt_tokens == 48);
+        CHECK(hook.records[0].phase == amiom::placement::Phase::prefill);
+        CHECK(default_policy.isolates_prefill(
+            hook.records[0].phase,
+            hook.records[0].step_pos(),
+            static_cast<std::uint32_t>(hook.records[0].active_rows)));
+
+        // A configured threshold above the 72-token prompt bypasses both chunks.
+        const amiom::placement::HysteresisPolicy bypass_all(
+            amiom::placement::StrataConfig{},
+            amiom::placement::TieredConfig{},
+            amiom::placement::HysteresisConfig{.short_prompt_bypass_tokens = 100});
+        run_prefill(72);
+        REQUIRE(hook.records.size() == 2u);
+        for (const auto& rec : hook.records) {
+            CHECK_FALSE(
+                bypass_all.isolates_prefill(rec.phase, rec.step_pos(), static_cast<std::uint32_t>(rec.active_rows)));
+        }
+
+        // Decode keeps Phase::decode and an unset prompt extent.
+        dev.compute_stream().synchronize();
+        kv.reset_session(0);
+        dev.compute_stream().synchronize();
+        hook.records.clear();
+        const std::array<std::int32_t, 1> dec_tok{7};
+        runner.run_step(
+            kv,
+            nullptr,
+            hook,
+            StepInputs{.step_id = 10, .bucket_rows = 0, .token_ids = dec_tok, .start_pos = 0},
+            amiom::model::HeadOutputs{.logit_row_count = 0u, .compute_argmax = false});
+        dev.compute_stream().synchronize();
+        REQUIRE(hook.records.size() == 1u);
+        CHECK(hook.records[0].active_rows == 1);
+        CHECK(hook.records[0].bucket_rows == 1);
+        CHECK(hook.records[0].phase == amiom::placement::Phase::decode);
+        CHECK(hook.records[0].prompt_tokens == 0);
+        CHECK(hook.records[0].step_pos() == 0u);
     }
 }

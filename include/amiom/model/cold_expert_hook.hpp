@@ -32,7 +32,7 @@ struct ColdExpertDispatchArgs {
     std::span<const Tensor> ffn_x_per_rank{};  // per-rank BF16 [bucket_rows, dim] views
     std::span<Tensor> cold_out_per_rank{};     // per-rank BF16 [bucket_rows, dim] cold outputs
     placement::Phase phase = placement::Phase::decode;
-    std::int32_t prompt_tokens = 0;
+    std::int32_t prompt_tokens = 0;  // prefill prompt reach (absolute end position of live rows); 0 for decode/unset
     bool deterministic_reduce = false;
 };
 

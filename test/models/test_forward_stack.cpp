@@ -433,10 +433,12 @@ TEST_SUITE("host") {
             .bucket_rows = 8,
             .token_ids = tokens,
             .start_pos = 0,
+            .prompt_tokens = 5,
         };
         const HostStepMetadata m = build_host_step_metadata(table, inputs, 4);
         CHECK(m.active_rows == 5);
         CHECK(m.bucket_rows == 8);
+        CHECK(m.prompt_tokens == 5);
         CHECK(m.max_compress_cols1 == 5u);
         CHECK(m.max_compress_cols2 == 2u);  // (4 + 1) / 2 == 2 completed pairs: (0,1), (2,3)
 
@@ -476,6 +478,7 @@ TEST_SUITE("host") {
         const std::array<std::int32_t, 1> dec_tok{60};
         const HostStepMetadata dec = build_host_step_metadata(
             table, StepInputs{.step_id = 2, .bucket_rows = 1, .token_ids = dec_tok, .start_pos = 5}, 4);
+        CHECK(dec.prompt_tokens == 0);
         CHECK(dec.partner_batch_row[0] == -1);
         CHECK(dec.partner_state_slot[0] == 0);
         CHECK(dec.write_state_slot[0] == -1);

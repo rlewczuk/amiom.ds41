@@ -411,6 +411,7 @@ HostStepMetadata build_host_step_metadata(
     m.active_rows = active_rows;
     m.bucket_rows = bucket_rows;
     m.window_size = window;
+    m.prompt_tokens = inputs.prompt_tokens;
     m.positions.assign(R, -1);
     m.group_pos2.assign(R, -1);
     m.swa_write_rows.assign(R, -1);
