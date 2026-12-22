@@ -1061,6 +1061,209 @@ TEST_SUITE("host") {
         hc.end_stream(cleanup_st, false);
     }
 
+    TEST_CASE("HostCache class_of maps uniform and mixed record classes and rejects out-of-range") {
+        Fixture f({4, 3, 2}, {1, 1, 1});
+        HostCache& hc = f.c();
+        CHECK(hc.class_of(0, 0) == 0);
+        CHECK(hc.class_of(1, 7) == 1);
+        CHECK(hc.class_of(2, 3) == 2);
+        CHECK_THROWS_AS((void)hc.class_of(-1, 0), std::invalid_argument);
+        CHECK_THROWS_AS((void)hc.class_of(3, 0), std::invalid_argument);
+        CHECK_THROWS_AS((void)hc.class_of(0, -1), std::invalid_argument);
+        CHECK_THROWS_AS((void)hc.class_of(0, kExperts), std::invalid_argument);
+
+        placement::HostBudget uniform;
+        uniform.classes = {{4096, 2, 1}};
+        uniform.record_class.assign(kLayers * kExperts, 0);
+        std::vector<FileRange> recs(kLayers * kExperts, {static_cast<std::uint32_t>(reader::Pack::host), 0, 4000});
+        FakeReads reads;
+        HostCacheConfig cfg;
+        cfg.layers = kLayers;
+        cfg.experts = kExperts;
+        cfg.register_with_hip = false;
+        HostCache hc2(uniform, recs, reads, cfg);
+        for (int l = 0; l < kLayers; ++l) {
+            for (int e = 0; e < kExperts; ++e) {
+                CHECK(hc2.class_of(l, e) == 0);
+            }
+        }
+    }
+
+    TEST_CASE("HostCache stream_read submits one wave read into an unmapped stream slot and marks failure") {
+        Fixture f({4, 2, 2}, {1, 1, 1});
+        HostCache& hc = f.c();
+        const HostSlot slot = must(hc.stream_slot(0));
+        CHECK_FALSE(hc.find(0, 3).has_value());
+        CHECK(hc.state(slot) == State::transient);
+        hc.stream_read(slot, 0, 3);
+        {
+            const auto subs = f.reads.submitted();
+            REQUIRE(subs.size() == 1u);
+            const std::size_t rounded = (f.recs[3].size + 4095u) / 4096u * 4096u;
+            CHECK(subs[0].range.file == f.recs[3].file);
+            CHECK(subs[0].range.offset == f.recs[3].offset);
+            CHECK(subs[0].range.size == rounded);
+            CHECK(subs[0].dst.data() == slot.data);
+            CHECK(subs[0].dst.size() == rounded);
+            CHECK(subs[0].priority == reader::Priority::demand);
+            CHECK(subs[0].cls == reader::ByteClass::demand);
+            CHECK_FALSE(hc.landed(slot).load(std::memory_order_acquire));
+            f.reads.complete(subs[0].ticket);
+            CHECK(hc.landed(slot).load(std::memory_order_acquire));
+            CHECK_FALSE(hc.failed(slot));
+            CHECK_FALSE(hc.find(0, 3).has_value());
+            CHECK(hc.state(slot) == State::transient);
+        }
+        const std::array<HostSlot, 1> done{slot};
+        hc.end_stream(done, false);
+
+        // A failed read marks the stream slot failed after landing.
+        const HostSlot bad = must(hc.stream_slot(0));
+        hc.stream_read(bad, 0, 4);
+        f.reads.complete(f.reads.last(), ReadResult::Status::failed);
+        CHECK(hc.landed(bad).load(std::memory_order_acquire));
+        CHECK(hc.failed(bad));
+        const std::array<HostSlot, 1> bad_arr{bad};
+        hc.end_stream(bad_arr, false);
+
+        // Mapped transient, freed (non-stream), wrong-class, and out-of-range calls are rejected.
+        const HostSlot leased = f.leased(0, 0);
+        CHECK_THROWS_AS(hc.stream_read(leased, 0, 0), std::logic_error);
+        CHECK_THROWS_AS(hc.stream_read(slot, 0, 0), std::logic_error);
+        const HostSlot cls1 = must(hc.stream_slot(1));
+        CHECK_THROWS_AS(hc.stream_read(cls1, 0, 0), std::invalid_argument);
+        CHECK_THROWS_AS(hc.stream_read(cls1, 1, kExperts), std::invalid_argument);
+        const std::array<HostSlot, 1> cls1_end{cls1};
+        hc.end_stream(cls1_end, false);
+    }
+
+    TEST_CASE("HostCache stream_read submits stacked slices as one coordinated wave read") {
+        FakeReads reads;
+        placement::HostBudget b;
+        b.classes = {{8192, 2, 1}, {12288, 2, 1}, {16384, 2, 1}};
+        b.record_class = {0, 0, 1, 1, 2, 2};
+        const std::uint32_t shard0 = reader::file_id(reader::Pack::coded, 0);
+        const std::uint32_t shard1 = reader::file_id(reader::Pack::coded, 1);
+        std::vector<std::array<FileRange, 3>> recs = {
+            {{{shard0, 100, 2500}, {shard0, 2600, 2500}, {shard1, 300, 3000}}},
+            {{{shard0, 8200, 2500}, {shard0, 10700, 2500}, {shard1, 3300, 3000}}},
+            {{{shard0, 20000, 4000}, {shard1, 10000, 4000}, {shard1, 14000, 4000}}},
+            {{{shard0, 24000, 4000}, {shard1, 18000, 4000}, {shard1, 22000, 4000}}},
+            {{{shard0, 40000, 5000}, {shard0, 45000, 5000}, {shard1, 30000, 6000}}},
+            {{{shard0, 50000, 5000}, {shard0, 55000, 5000}, {shard1, 36000, 6000}}},
+        };
+        HostCacheConfig cfg;
+        cfg.layers = 3;
+        cfg.experts = 2;
+        cfg.register_with_hip = false;
+        HostCache hc(b, recs, reads, cfg);
+
+        const HostSlot s0 = must(hc.stream_slot(0));
+        CHECK_FALSE(hc.find(0, 0).has_value());
+        hc.stream_read(s0, 0, 0);
+        {
+            const auto subs = reads.submitted();
+            REQUIRE(subs.size() == 3u);
+            CHECK(subs[0].range == recs[0][0]);
+            CHECK(subs[1].range == recs[0][1]);
+            CHECK(subs[2].range == recs[0][2]);
+            CHECK(subs[0].dst.data() == s0.data);
+            CHECK(subs[0].dst.size() == 2500u);
+            CHECK(subs[1].dst.data() == s0.data + 2500);
+            CHECK(subs[1].dst.size() == 2500u);
+            CHECK(subs[2].dst.data() == s0.data + 5000);
+            CHECK(subs[2].dst.size() == 3000u);
+            CHECK_FALSE(hc.landed(s0).load(std::memory_order_acquire));
+            reads.complete(subs[0].ticket);
+            reads.complete(subs[1].ticket, ReadResult::Status::failed);
+            CHECK_FALSE(hc.landed(s0).load(std::memory_order_acquire));
+            reads.complete(subs[2].ticket);
+            CHECK(hc.landed(s0).load(std::memory_order_acquire));
+            CHECK(hc.failed(s0));
+        }
+        const std::array<HostSlot, 1> end0{s0};
+        hc.end_stream(end0, false);
+
+        const HostSlot s1 = must(hc.stream_slot(0));
+        hc.stream_read(s1, 0, 1);
+        {
+            const auto subs = reads.submitted();
+            REQUIRE(subs.size() == 6u);
+            reads.complete(subs[3].ticket);
+            reads.complete(subs[4].ticket);
+            CHECK_FALSE(hc.landed(s1).load(std::memory_order_acquire));
+            reads.complete(subs[5].ticket);
+            CHECK(hc.landed(s1).load(std::memory_order_acquire));
+            CHECK_FALSE(hc.failed(s1));
+        }
+        const std::array<HostSlot, 1> end1{s1};
+        hc.end_stream(end1, false);
+    }
+
+    TEST_CASE("HostCache destructor does not wait on completed stream wave reads") {
+        Fixture f({2, 1, 1}, {1, 1, 1});
+        HostCacheConfig cfg;
+        cfg.layers = kLayers;
+        cfg.experts = kExperts;
+        cfg.register_with_hip = false;
+        {
+            HostCache hc(f.b, f.recs, f.reads, cfg);
+            const HostSlot s = must(hc.stream_slot(0));
+            hc.stream_read(s, 0, 0);
+            f.reads.complete(f.reads.last());
+            CHECK(hc.landed(s).load(std::memory_order_acquire));
+            CHECK_FALSE(hc.failed(s));
+        }
+    }
+
+    TEST_CASE("HostCache destructor waits for an in-flight cancelled stream wave read") {
+        Fixture f({2, 1, 1}, {1, 1, 1});
+        HostCacheConfig cfg;
+        cfg.layers = kLayers;
+        cfg.experts = kExperts;
+        cfg.register_with_hip = false;
+        auto hc = std::make_unique<HostCache>(f.b, f.recs, f.reads, cfg);
+        const HostSlot s = must(hc->stream_slot(0));
+        hc->stream_read(s, 0, 0);
+        const Ticket t = f.reads.last();
+        std::atomic<bool> destroyed{false};
+        std::thread destroy([&] {
+            hc.reset();
+            destroyed.store(true, std::memory_order_release);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (f.reads.cancelled().empty() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(!f.reads.cancelled().empty());
+        const bool returned_early = destroyed.load(std::memory_order_acquire);
+        CHECK_FALSE(returned_early);
+        if (!returned_early) {
+            f.reads.complete(t);  // writes into the slot while the destructor is still waiting
+        }
+        destroy.join();
+        if (!returned_early) {
+            CHECK(destroyed.load(std::memory_order_acquire));
+        }
+    }
+
+    TEST_CASE("HostCache failed stream wave read does not free a later lease of the same expert") {
+        Fixture f({1, 1, 1}, {1, 1, 1});
+        HostCache& hc = f.c();
+        const HostSlot streamed = must(hc.stream_slot(0));
+        hc.stream_read(streamed, 0, 3);
+        f.reads.complete(f.reads.last(), ReadResult::Status::failed);
+        REQUIRE(hc.failed(streamed));
+        const std::array<HostSlot, 1> ended{streamed};
+        hc.end_stream(ended, false);
+
+        const HostSlot leased = f.leased(0, 3);  // reuses the freed stream slot for the same expert
+        CHECK(leased == streamed);
+        (void)hc.commit_loads();
+        CHECK(hc.find(0, 3) == leased);
+        CHECK(hc.state(leased) == State::transient);
+    }
+
     TEST_CASE("HostCache flags, metadata_bytes, and resident_digest basics") {
         Fixture f({4, 2, 2}, {1, 1, 1});
         HostCache& hc = f.c();

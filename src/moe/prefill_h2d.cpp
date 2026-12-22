@@ -58,6 +58,7 @@ struct DoubleBufferedPrefillH2d::Impl {
     int world_size = 0;
     std::array<std::size_t, 3> max_slice{};
     std::vector<Rank> ranks;
+    std::vector<std::uint8_t> accum_used;
     PrefillH2dStats stats{};
 
     Impl(
@@ -152,22 +153,7 @@ struct DoubleBufferedPrefillH2d::Impl {
                 stage.compute_done = std::make_unique<Event>(dev, /*enable_timing=*/false);
             }
         }
-    }
-
-    void zero_outputs(const PrefillH2dArgs& args) {
-        const std::size_t R = static_cast<std::size_t>(args.bucket_rows);
-        const std::size_t dim = static_cast<std::size_t>(shape.dim);
-        const std::size_t bytes = R * dim * sizeof(std::uint16_t);
-        for (int r = 0; r < world_size; ++r) {
-            Device& dev = *devices[static_cast<std::size_t>(r)];
-            Stream& comp =
-                (r == 0 && args.compute_stream_rank0 != nullptr) ? *args.compute_stream_rank0 : dev.compute_stream();
-            Tensor& out = args.cold_out_per_rank[static_cast<std::size_t>(r)];
-            if (bytes > 0u) {
-                amiom::detail::ScopedDevice guard(dev.ordinal());
-                AMIOM_HIP_CHECK(hipMemsetAsync(out.data(), 0, bytes, comp.raw()));
-            }
-        }
+        accum_used.assign(devices.size(), 0u);
     }
 
     void execute(const PrefillH2dArgs& args) {
@@ -235,9 +221,8 @@ struct DoubleBufferedPrefillH2d::Impl {
         const std::uint64_t expert_bytes =
             fmt.matrix_slice_bytes[0] + fmt.matrix_slice_bytes[1] + fmt.matrix_slice_bytes[2];
 
-        if (args.experts.empty()) {
-            zero_outputs(args);
-            return;
+        if (args.reset_accum) {
+            std::fill(accum_used.begin(), accum_used.end(), 0u);
         }
 
         std::uint64_t dma_records = 0;
@@ -250,29 +235,49 @@ struct DoubleBufferedPrefillH2d::Impl {
             }
         };
 
+        // A failed batch must not return while a transfer or compute stream still reads Host Cache slot memory.
+        struct SyncStreamsOnError {
+            Impl& impl;
+            const PrefillH2dArgs& args;
+            bool ok = false;
+            ~SyncStreamsOnError() {
+                if (ok) {
+                    return;
+                }
+                for (int r = 0; r < impl.world_size; ++r) {
+                    Device& dev = *impl.devices[static_cast<std::size_t>(r)];
+                    Stream& xfer = dev.transfer_stream();
+                    Stream* comp = &dev.compute_stream();
+                    if (r == 0 && args.compute_stream_rank0 != nullptr) {
+                        comp = args.compute_stream_rank0;
+                    }
+                    try {
+                        xfer.synchronize();
+                    } catch (...) {
+                    }
+                    try {
+                        comp->synchronize();
+                    } catch (...) {
+                    }
+                }
+            }
+        } sync_on_error{*this, args};
+
         for (int r = 0; r < world_size; ++r) {
             const auto ru = static_cast<std::size_t>(r);
             Rank& rank = ranks[ru];
             Device& dev = *rank.device;
             const Tensor& x = args.ffn_x_per_rank.empty() ? *args.ffn_x_device : args.ffn_x_per_rank[ru];
-            Tensor& out = args.cold_out_per_rank[ru];
             Stream& comp =
                 (r == 0 && args.compute_stream_rank0 != nullptr) ? *args.compute_stream_rank0 : dev.compute_stream();
             Stream& xfer = dev.transfer_stream();
             const auto& list = rank_experts[ru];
-            if (list.empty()) {
-                // Zero output when this rank owns no cold expert.
-                const std::size_t bytes = R * dim * sizeof(std::uint16_t);
-                if (bytes > 0u) {
-                    amiom::detail::ScopedDevice guard(dev.ordinal());
-                    AMIOM_HIP_CHECK(hipMemsetAsync(out.data(), 0, bytes, comp.raw()));
-                }
-                continue;
-            }
-
-            {
+            if (args.reset_accum) {
                 amiom::detail::ScopedDevice guard(dev.ordinal());
                 AMIOM_HIP_CHECK(hipMemsetAsync(rank.accum.data(), 0, R * dim * sizeof(float), comp.raw()));
+            }
+            if (!list.empty()) {
+                accum_used[ru] = 1u;
             }
             std::uint32_t rank_max_active = 0;
             std::array<std::uint8_t, 8> stage_in_flight{};
@@ -359,10 +364,27 @@ struct DoubleBufferedPrefillH2d::Impl {
                 ++compute_records;
             }
             max_concurrent = std::max(max_concurrent, rank_max_active);
-
-            // Cast the per-rank F32 accumulation once into cold_out_per_rank[r].
-            Tensor accum_view = rank.accum.view(0u, Shape{R, dim}, DataType::F32);
-            detail::cast_f32_to_bf16(accum_view, rank.cast_expand, out, R, dim, cast_rows, comp);
+        }
+        if (args.finalize) {
+            for (int r = 0; r < world_size; ++r) {
+                const auto ru = static_cast<std::size_t>(r);
+                Device& dev = *devices[ru];
+                Rank& rank = ranks[ru];
+                Stream& comp = (r == 0 && args.compute_stream_rank0 != nullptr) ? *args.compute_stream_rank0
+                                                                                : dev.compute_stream();
+                Tensor& out = args.cold_out_per_rank[ru];
+                if (accum_used[ru] != 0u) {
+                    // Cast the per-rank F32 accumulation once into cold_out_per_rank[r].
+                    Tensor accum_view = rank.accum.view(0u, Shape{R, dim}, DataType::F32);
+                    detail::cast_f32_to_bf16(accum_view, rank.cast_expand, out, R, dim, cast_rows, comp);
+                } else {
+                    const std::size_t bytes = R * dim * sizeof(std::uint16_t);
+                    if (bytes > 0u) {
+                        amiom::detail::ScopedDevice guard(dev.ordinal());
+                        AMIOM_HIP_CHECK(hipMemsetAsync(out.data(), 0, bytes, comp.raw()));
+                    }
+                }
+            }
         }
         // All ranks have been enqueued concurrently; synchronize once all H2D/compute pipelines finish so the
         // persistent per-stage host metadata buffers are safe to rewrite on the next execute().
@@ -380,6 +402,7 @@ struct DoubleBufferedPrefillH2d::Impl {
                 }
             }
         }
+        sync_on_error.ok = true;
 
         stats.experts += args.experts.size();
         stats.h2d_bytes += expert_bytes * args.experts.size();

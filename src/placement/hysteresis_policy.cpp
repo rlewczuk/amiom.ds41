@@ -1021,6 +1021,10 @@ void HysteresisPolicy::observe(const LayerStep& step) {
     m_->observe(step);
 }
 
+bool HysteresisPolicy::isolates_prefill(Phase phase, std::uint64_t pos, std::uint32_t tokens) const {
+    return phase == Phase::prefill && pos + tokens >= static_cast<std::uint64_t>(m_->cfg.short_prompt_bypass_tokens);
+}
+
 Decisions HysteresisPolicy::tick(const Tick& tick) {
     if (!m_->started) {
         throw std::logic_error("HysteresisPolicy: tick() before initial()");

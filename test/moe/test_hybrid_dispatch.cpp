@@ -632,11 +632,42 @@ std::vector<std::byte> make_quant_payload(
 
 class FakeHostReads final : public amiom::hostcache::HostReads {
 public:
+    struct LoggedRead {
+        amiom::FileRange range{};
+        const std::byte* dst = nullptr;
+        std::size_t bytes = 0;
+        amiom::reader::Priority priority = amiom::reader::Priority::demand;
+        amiom::reader::ByteClass cls = amiom::reader::ByteClass::demand;
+        bool ok = true;
+    };
+
     explicit FakeHostReads(std::vector<std::byte> file, bool fail = false) : file_(std::move(file)), fail_(fail) {}
 
     amiom::reader::Ticket submit(amiom::reader::ReadRequest req) override {
         const amiom::reader::Ticket t = next_.fetch_add(1, std::memory_order_relaxed);
-        if (fail_) {
+        std::function<void(const amiom::reader::ReadRequest&)> callback;
+        bool failed = fail_;
+        bool throw_now = false;
+        {
+            const std::lock_guard lock(mu_);
+            const std::size_t index = submit_count_++;
+            if (fail_after_.has_value() && index >= *fail_after_) {
+                failed = true;
+            }
+            if (throw_after_.has_value() && index >= *throw_after_) {
+                throw_now = true;
+            }
+            log_.push_back(
+                LoggedRead{req.range, req.dst.data(), req.dst.size(), req.priority, req.cls, !failed && !throw_now});
+            callback = on_submit_;
+        }
+        if (throw_now) {
+            throw std::runtime_error("FakeHostReads: injected submit failure");
+        }
+        if (callback) {
+            callback(req);
+        }
+        if (failed) {
             if (req.done) {
                 req.done(amiom::reader::ReadResult{t, amiom::reader::ReadResult::Status::failed, 0, 0.1, 0.2, false});
             }
@@ -715,6 +746,27 @@ public:
     void set_hold_fill(bool v) { hold_fill_ = v; }
     void set_complete_all_on_raise(bool v) { complete_all_on_raise_ = v; }
     void set_raise_delay_us(int us) { raise_delay_us_ = us; }
+    void set_on_submit(std::function<void(const amiom::reader::ReadRequest&)> fn) {
+        const std::lock_guard lock(mu_);
+        on_submit_ = std::move(fn);
+    }
+    void set_fail_after(std::optional<std::size_t> n) {
+        const std::lock_guard lock(mu_);
+        fail_after_ = n;
+    }
+    void set_throw_after(std::optional<std::size_t> n) {
+        const std::lock_guard lock(mu_);
+        throw_after_ = n;
+    }
+    std::vector<LoggedRead> log() const {
+        const std::lock_guard lock(mu_);
+        return log_;
+    }
+    void reset_log() {
+        const std::lock_guard lock(mu_);
+        log_.clear();
+        submit_count_ = 0;
+    }
     std::size_t pending_count() const {
         const std::lock_guard lock(mu_);
         return pending_.size();
@@ -750,6 +802,11 @@ private:
     int raise_delay_us_ = 0;
     std::atomic<int> lanes_{1};
     std::atomic<amiom::reader::Ticket> next_{1};
+    std::vector<LoggedRead> log_;
+    std::function<void(const amiom::reader::ReadRequest&)> on_submit_;
+    std::size_t submit_count_ = 0;
+    std::optional<std::size_t> fail_after_;
+    std::optional<std::size_t> throw_after_;
 };
 
 class DummySlotWriter final : public amiom::cache::SlotWriter {
@@ -910,6 +967,14 @@ public:
         last_tokens = step.tokens;
         inner_.observe(step);
     }
+    bool isolates_prefill(amiom::placement::Phase phase, std::uint64_t pos, std::uint32_t tokens) const override {
+        has_isolate_query = true;
+        last_isolate_phase = phase;
+        last_isolate_pos = pos;
+        last_isolate_tokens = tokens;
+        last_isolates = inner_.isolates_prefill(phase, pos, tokens);
+        return last_isolates;
+    }
     amiom::placement::Decisions tick(const amiom::placement::Tick& tick) override {
         ++tick_count;
         last_tick_phase = tick.phase;
@@ -933,6 +998,11 @@ public:
     amiom::placement::Phase last_tick_phase = amiom::placement::Phase::decode;
     std::uint32_t last_tick_tokens = 0;
     bool last_madvise_cold_prefill = false;
+    mutable bool has_isolate_query = false;
+    mutable amiom::placement::Phase last_isolate_phase = amiom::placement::Phase::decode;
+    mutable std::uint64_t last_isolate_pos = 0;
+    mutable std::uint32_t last_isolate_tokens = 0;
+    mutable bool last_isolates = false;
 
 private:
     amiom::placement::Policy& inner_;
@@ -1011,7 +1081,8 @@ struct TinyHookFixture {
         double h2d_saturation_queue_us = 500.0,
         amiom::placement::Policy* policy_override = nullptr,
         bool hot_expert_zero = false,
-        std::optional<CostModelSeeds> seeds_override = std::nullopt) :
+        std::optional<CostModelSeeds> seeds_override = std::nullopt,
+        std::optional<amiom::placement::HostBudget> host_budget = std::nullopt) :
         TinyHookFixture(
             std::vector<amiom::Device*>{&dev_in},
             gtype,
@@ -1030,7 +1101,8 @@ struct TinyHookFixture {
             h2d_saturation_queue_us,
             policy_override,
             hot_expert_zero,
-            seeds_override) {}
+            seeds_override,
+            host_budget) {}
 
     TinyHookFixture(
         std::vector<amiom::Device*> devs_in,
@@ -1050,7 +1122,8 @@ struct TinyHookFixture {
         double h2d_saturation_queue_us = 500.0,
         amiom::placement::Policy* policy_override = nullptr,
         bool hot_expert_zero = false,
-        std::optional<CostModelSeeds> seeds_override = std::nullopt) :
+        std::optional<CostModelSeeds> seeds_override = std::nullopt,
+        std::optional<amiom::placement::HostBudget> host_budget = std::nullopt) :
         dev(*devs_in.front()),
         dim(dim_in),
         inter(inter_in),
@@ -1087,11 +1160,21 @@ struct TinyHookFixture {
         for (int e = 0; e < experts; ++e) {
             records.push_back(form->locate_slices(0, e));
         }
-        const std::uint32_t slots = static_cast<std::uint32_t>(host_slots > 0 ? host_slots : experts + 1);
-        budget.copies_feed_promotions = true;
-        budget.classes = {amiom::placement::HostClass{slot_bytes, slots, 1u}};
-        budget.bytes = slot_bytes * static_cast<std::uint64_t>(slots);
-        budget.record_class.assign(static_cast<std::size_t>(experts), 0);
+        if (host_budget.has_value()) {
+            budget = *host_budget;
+            budget.copies_feed_promotions = true;
+            REQUIRE(budget.record_class.size() == static_cast<std::size_t>(experts));
+            budget.bytes = 0;
+            for (const amiom::placement::HostClass& cls : budget.classes) {
+                budget.bytes += cls.slot_bytes * static_cast<std::uint64_t>(cls.slots);
+            }
+        } else {
+            const std::uint32_t slots = static_cast<std::uint32_t>(host_slots > 0 ? host_slots : experts + 1);
+            budget.copies_feed_promotions = true;
+            budget.classes = {amiom::placement::HostClass{slot_bytes, slots, 1u}};
+            budget.bytes = slot_bytes * static_cast<std::uint64_t>(slots);
+            budget.record_class.assign(static_cast<std::size_t>(experts), 0);
+        }
 
         reads = std::make_unique<FakeHostReads>(file_bytes);
         amiom::hostcache::HostCacheConfig hcfg{};
@@ -1610,6 +1693,35 @@ struct TinyHookFixture {
     std::shared_ptr<amiom::DeviceBuffer> loan_backing;
 };
 
+struct LivePolicySetup {
+    LivePolicySetup(int experts_in, int top_k_in, int bypass_tokens = 48) {
+        amiom::test::placement::ProfileFile pf;
+        pf.layers = 1;
+        pf.experts = static_cast<std::uint32_t>(experts_in);
+        pf.k = static_cast<std::uint32_t>(top_k_in);
+        pf.counts.assign(static_cast<std::size_t>(experts_in), 1);
+        const std::filesystem::path path = tmp.path("live.usage-profile");
+        amiom::test::placement::write_file(path, pf.bytes());
+        profile.emplace(
+            amiom::placement::UsageProfile::load(
+                {.shipped = path, .learned = path.string() + ".learned", .read_only = true, .shipped_only = true}));
+        amiom::placement::HysteresisConfig hcfg;
+        hcfg.short_prompt_bypass_tokens = bypass_tokens;
+        policy = std::make_unique<amiom::placement::HysteresisPolicy>(
+            amiom::placement::StrataConfig{}, amiom::placement::TieredConfig{}, hcfg);
+        amiom::placement::Budgets budgets{};
+        budgets.layers = 1;
+        budgets.experts = static_cast<std::uint16_t>(experts_in);
+        budgets.picks = static_cast<std::uint16_t>(top_k_in);
+        budgets.cards.push_back({static_cast<std::uint64_t>(experts_in) * 4096u, std::vector<std::uint64_t>{4096u}});
+        (void)policy->initial(budgets, *profile);
+    }
+
+    amiom::test::TempDir tmp;
+    std::optional<amiom::placement::UsageProfile> profile;
+    std::unique_ptr<amiom::placement::HysteresisPolicy> policy;
+};
+
 }  // namespace
 
 TEST_SUITE("device") {
@@ -1859,6 +1971,11 @@ TEST_SUITE("device") {
         CHECK(rec.last_phase == amiom::placement::Phase::prefill);
         CHECK(rec.last_pos == 56u);
         CHECK(rec.last_tokens == 8u);
+        CHECK(rec.has_isolate_query);
+        CHECK(rec.last_isolate_phase == amiom::placement::Phase::prefill);
+        CHECK(rec.last_isolate_pos == 56u);
+        CHECK(rec.last_isolate_tokens == 8u);
+        CHECK(rec.last_isolates);
         fx.hook->end_step();
         CHECK(rec.last_tick_phase == amiom::placement::Phase::prefill);
         CHECK(rec.last_tick_tokens == 64u);
@@ -1866,14 +1983,663 @@ TEST_SUITE("device") {
 
         // Short prompt: prompt_tokens = 8 equals active_rows -> pos = 0, bypass not taken.
         rec.has_step = false;
+        rec.has_isolate_query = false;
+        rec.last_isolates = true;
         rec.last_madvise_cold_prefill = true;
         fx.dispatch_mode(
             DispatchMode::hybrid, no_cold, weights, false, amiom::placement::Phase::prefill, /*prompt_tokens=*/8);
         CHECK(rec.last_pos == 0u);
         CHECK(rec.last_tokens == 8u);
+        CHECK(rec.has_isolate_query);
+        CHECK(rec.last_isolate_pos == 0u);
+        CHECK(rec.last_isolate_tokens == 8u);
+        CHECK_FALSE(rec.last_isolates);
         fx.hook->end_step();
         CHECK(rec.last_tick_tokens == 8u);
         CHECK_FALSE(rec.last_madvise_cold_prefill);
+    }
+
+    TEST_CASE("isolated prefill streams offline misses through one reusable reserve slot") {
+        amiom::Device dev(0);
+        LivePolicySetup live(/*experts=*/2, /*top_k=*/2);
+        RecordingPolicy rec(*live.policy);
+        TinyHookFixture fx(
+            dev,
+            amiom::gguf::Type::MXFP4,
+            amiom::DataType::MXFP4,
+            256,
+            256,
+            /*experts=*/2,
+            /*top_k=*/2,
+            /*active=*/2,
+            /*bucket=*/4,
+            0x123456789ABCDEF0ULL,
+            /*has_free_slot=*/false,
+            /*custom_writer=*/nullptr,
+            /*host_slots=*/1,
+            /*prefetch=*/false,
+            /*h2d_saturation_queue_us=*/500.0,
+            /*policy_override=*/&rec);
+        const std::vector<std::int32_t> picks{0, 1, 0, 1, 0, 0, 0, 0};
+        const std::vector<float> weights{0.25f, 0.75f, 0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f};
+        const std::uint64_t expert_bytes = fx.slice_bytes[0] + fx.slice_bytes[1] + fx.slice_bytes[2];
+
+        bool find_absent_during_read = true;
+        std::size_t stream_submits = 0;
+        fx.reads->set_on_submit([&](const amiom::reader::ReadRequest& req) {
+            if (req.cls != amiom::reader::ByteClass::demand) {
+                return;
+            }
+            ++stream_submits;
+            if (fx.host_cache->find(0, 0).has_value() || fx.host_cache->find(0, 1).has_value()) {
+                find_absent_during_read = false;
+            }
+        });
+
+        const amiom::Tensor out = fx.dispatch_mode(
+            DispatchMode::all_cpu, picks, weights, false, amiom::placement::Phase::prefill, /*prompt_tokens=*/48);
+        const amiom::Tensor ref = fx.reference_output(picks, weights);
+        fx.check_parity(out, ref, true);
+        const auto max_diff = [](const amiom::Tensor& a, const amiom::Tensor& b) {
+            const std::vector<std::uint16_t> av = a.to_vector<std::uint16_t>();
+            const std::vector<std::uint16_t> bv = b.to_vector<std::uint16_t>();
+            REQUIRE(av.size() == bv.size());
+            float m = 0.0f;
+            for (std::size_t i = 0; i < av.size(); ++i) {
+                m = std::max(m, std::fabs(amiom::BFloat16{av[i]}.to_float() - amiom::BFloat16{bv[i]}.to_float()));
+            }
+            return m;
+        };
+        std::vector<float> only0 = weights;
+        std::vector<float> only1 = weights;
+        for (std::size_t i = 0; i < picks.size(); ++i) {
+            if (picks[i] == 1) {
+                only0[i] = 0.0f;
+            } else if (picks[i] == 0) {
+                only1[i] = 0.0f;
+            }
+        }
+        const float diff0 = max_diff(out, fx.reference_output(picks, only0));
+        const float diff1 = max_diff(out, fx.reference_output(picks, only1));
+        CHECK(diff0 > 1e-2f);
+        CHECK(diff1 > 1e-2f);
+
+        const auto& t = fx.hook->telemetry();
+        CHECK(t.stream_experts == 2u);
+        CHECK(t.stream_slots == 2u);
+        CHECK(t.stream_read_bytes == 2u * expert_bytes);
+        CHECK(t.ssd_expert_bytes == 2u * expert_bytes);
+        CHECK(t.h2d_fetch_bytes == 2u * expert_bytes);
+        CHECK(t.host_pcie_picks == 4u);
+        CHECK(t.offline_picks == 4u);
+        CHECK(t.host_cpu_picks == 0u);
+        CHECK(find_absent_during_read);
+        CHECK(stream_submits == 6u);
+        const auto log = fx.reads->log();
+        REQUIRE(log.size() == 6u);
+        for (const auto& entry : log) {
+            CHECK(entry.cls == amiom::reader::ByteClass::demand);
+            CHECK(entry.priority == amiom::reader::Priority::demand);
+            CHECK(entry.ok);
+        }
+        CHECK(log[0].dst == log[3].dst);
+        CHECK(log[0].bytes == fx.slice_bytes[0]);
+        CHECK(log[3].bytes == fx.slice_bytes[0]);
+
+        CHECK_FALSE(fx.host_cache->find(0, 0).has_value());
+        CHECK_FALSE(fx.host_cache->find(0, 1).has_value());
+        {
+            const auto reusable = fx.host_cache->stream_slot(0);
+            REQUIRE(reusable.has_value());
+            const std::array<amiom::hostcache::HostSlot, 1> end_probe{*reusable};
+            fx.host_cache->end_stream(end_probe, false);
+        }
+        fx.hook->end_step();
+        CHECK(rec.has_isolate_query);
+        CHECK(rec.last_isolate_phase == amiom::placement::Phase::prefill);
+        CHECK(rec.last_isolate_pos == 46u);
+        CHECK(rec.last_isolate_tokens == 2u);
+        CHECK(rec.last_isolates);
+        CHECK(rec.last_tick_phase == amiom::placement::Phase::prefill);
+        CHECK(rec.last_tick_tokens == 48u);
+        CHECK(rec.last_madvise_cold_prefill);
+        CHECK_FALSE(fx.host_cache->find(0, 0).has_value());
+        CHECK_FALSE(fx.host_cache->find(0, 1).has_value());
+    }
+
+    TEST_CASE("isolated prefill preserves resident hits and does not admit streamed records") {
+        amiom::Device dev(0);
+        LivePolicySetup live(/*experts=*/2, /*top_k=*/2);
+        RecordingPolicy rec(*live.policy);
+        TinyHookFixture fx(
+            dev,
+            amiom::gguf::Type::MXFP4,
+            amiom::DataType::MXFP4,
+            256,
+            256,
+            /*experts=*/2,
+            /*top_k=*/2,
+            /*active=*/2,
+            /*bucket=*/2,
+            0x123456789ABCDEF0ULL,
+            /*has_free_slot=*/false,
+            /*custom_writer=*/nullptr,
+            /*host_slots=*/2,
+            /*prefetch=*/false,
+            /*h2d_saturation_queue_us=*/500.0,
+            /*policy_override=*/&rec);
+        {
+            amiom::placement::Decisions pre{};
+            pre.prefetch.push_back({amiom::placement::kFirstPrefetchId, 0, 0});
+            fx.host_cache->apply(pre);
+            const auto loaded = fx.host_cache->commit_loads();
+            REQUIRE(loaded.size() == 1u);
+            REQUIRE(loaded[0].status == amiom::placement::Result::Status::done);
+        }
+        const auto resident = fx.host_cache->find(0, 0);
+        REQUIRE(resident.has_value());
+        REQUIRE(fx.host_cache->state(*resident) == amiom::hostcache::HostCache::State::resident);
+        const amiom::hostcache::HostCache::Digest digest_before = fx.host_cache->resident_digest();
+        const std::uint8_t flags_before = fx.host_cache->flags(*resident);
+        const std::uint64_t expert_bytes = fx.slice_bytes[0] + fx.slice_bytes[1] + fx.slice_bytes[2];
+        fx.reads->reset_log();
+
+        bool hit_present_and_miss_absent_during_read = true;
+        std::size_t stream_submits = 0;
+        fx.reads->set_on_submit([&](const amiom::reader::ReadRequest& req) {
+            if (req.cls != amiom::reader::ByteClass::demand) {
+                return;
+            }
+            ++stream_submits;
+            if (!fx.host_cache->find(0, 0).has_value() || fx.host_cache->find(0, 1).has_value()) {
+                hit_present_and_miss_absent_during_read = false;
+            }
+        });
+
+        const std::vector<std::int32_t> picks{0, 1, 1, 0};
+        const std::vector<float> weights{0.3f, 0.7f, 0.4f, 0.6f};
+        const amiom::Tensor out = fx.dispatch_mode(
+            DispatchMode::all_cpu, picks, weights, false, amiom::placement::Phase::prefill, /*prompt_tokens=*/48);
+        const amiom::Tensor ref = fx.reference_output(picks, weights);
+        fx.check_parity(out, ref, true);
+
+        const auto& t = fx.hook->telemetry();
+        CHECK(t.stream_experts == 1u);
+        CHECK(t.stream_slots == 1u);
+        CHECK(t.stream_read_bytes == expert_bytes);
+        CHECK(t.ssd_expert_bytes == expert_bytes);
+        CHECK(t.offline_picks == 2u);
+        CHECK(t.host_pcie_picks == 4u);
+        CHECK(t.h2d_fetch_bytes == 2u * expert_bytes);
+        CHECK(hit_present_and_miss_absent_during_read);
+        CHECK(stream_submits == 3u);
+        const auto after_find = fx.host_cache->find(0, 0);
+        REQUIRE(after_find.has_value());
+        CHECK(*after_find == *resident);
+        CHECK(fx.host_cache->state(*after_find) == amiom::hostcache::HostCache::State::resident);
+        CHECK(fx.host_cache->flags(*after_find) == flags_before);
+        CHECK_FALSE(fx.host_cache->find(0, 1).has_value());
+
+        fx.hook->end_step();
+        const auto after_step = fx.host_cache->find(0, 0);
+        REQUIRE(after_step.has_value());
+        CHECK(*after_step == *resident);
+        CHECK(fx.host_cache->state(*after_step) == amiom::hostcache::HostCache::State::resident);
+        CHECK(fx.host_cache->flags(*after_step) == flags_before);
+        CHECK(fx.host_cache->resident_digest() == digest_before);
+        CHECK_FALSE(fx.host_cache->find(0, 1).has_value());
+        {
+            const auto reusable = fx.host_cache->stream_slot(0);
+            REQUIRE(reusable.has_value());
+            const std::array<amiom::hostcache::HostSlot, 1> end_probe{*reusable};
+            fx.host_cache->end_stream(end_probe, false);
+        }
+    }
+
+    TEST_CASE("isolated prefill releases stream slots and preserves output on read failure") {
+        amiom::Device dev(0);
+        LivePolicySetup live(/*experts=*/2, /*top_k=*/2);
+        RecordingPolicy rec(*live.policy);
+        TinyHookFixture fx(
+            dev,
+            amiom::gguf::Type::MXFP4,
+            amiom::DataType::MXFP4,
+            256,
+            256,
+            /*experts=*/2,
+            /*top_k=*/2,
+            /*active=*/2,
+            /*bucket=*/2,
+            0x123456789ABCDEF0ULL,
+            /*has_free_slot=*/false,
+            /*custom_writer=*/nullptr,
+            /*host_slots=*/1,
+            /*prefetch=*/false,
+            /*h2d_saturation_queue_us=*/500.0,
+            /*policy_override=*/&rec);
+        const std::vector<std::int32_t> picks{0, 1, 1, 0};
+        const std::vector<float> weights{0.3f, 0.7f, 0.4f, 0.6f};
+        const amiom::Shape out_shape{static_cast<std::size_t>(fx.bucket_rows), fx.dim};
+        const auto make_sentinel = [&]() {
+            return amiom::Tensor::from_vector<std::uint16_t>(
+                std::vector<std::uint16_t>(static_cast<std::size_t>(fx.bucket_rows) * fx.dim, 0x3F80u),
+                out_shape,
+                amiom::DataType::BF16,
+                fx.dev);
+        };
+        const auto run_dispatch = [&](amiom::Tensor& out) {
+            std::vector<std::int32_t> local_hot(static_cast<std::size_t>(fx.bucket_rows * fx.top_k), 99);
+            std::array<std::span<std::int32_t>, 1> hot_spans{local_hot};
+            std::array<amiom::Tensor, 1> outputs{out};
+            std::array<amiom::Tensor, 1> xs{fx.x_dev};
+            amiom::model::ColdExpertDispatchArgs args{};
+            args.layer = 0;
+            args.active_rows = fx.active_rows;
+            args.bucket_rows = fx.bucket_rows;
+            args.top_k = fx.top_k;
+            args.picks_host = picks;
+            args.weights_host = weights;
+            args.ffn_x_device = &xs[0];
+            args.local_hot_ids_host_out = hot_spans;
+            args.cold_out_rank0 = &outputs[0];
+            args.compute_stream_rank0 = &fx.dev.compute_stream();
+            args.ffn_x_per_rank = std::span<const amiom::Tensor>{xs.data(), xs.size()};
+            args.cold_out_per_rank = std::span<amiom::Tensor>{outputs.data(), outputs.size()};
+            args.phase = amiom::placement::Phase::prefill;
+            args.prompt_tokens = 48;
+            fx.hook->dispatch(args);
+        };
+
+        fx.reads->set_fail_after(3);  // first expert's three slices land; the second expert fails
+        amiom::Tensor poisoned = make_sentinel();
+        bool threw = false;
+        try {
+            run_dispatch(poisoned);
+        } catch (const std::runtime_error& e) {
+            threw = true;
+            const std::string msg = e.what();
+            CHECK(msg.find("layer 0") != std::string::npos);
+            CHECK(msg.find("expert 1") != std::string::npos);
+        }
+        CHECK(threw);
+        fx.dev.compute_stream().synchronize();
+        for (const std::uint16_t bits : poisoned.to_vector<std::uint16_t>()) {
+            CHECK(bits == 0x3F80u);
+        }
+        CHECK_FALSE(fx.host_cache->find(0, 0).has_value());
+        CHECK_FALSE(fx.host_cache->find(0, 1).has_value());
+        CHECK(fx.host_cache->transients().empty());
+        {
+            const auto reusable = fx.host_cache->stream_slot(0);
+            REQUIRE(reusable.has_value());
+            const std::array<amiom::hostcache::HostSlot, 1> end_probe{*reusable};
+            fx.host_cache->end_stream(end_probe, false);
+        }
+
+        // Recovery: with reads healthy the same dispatch fills the output and leaves slots reusable.
+        fx.reads->set_fail_after(std::nullopt);
+        fx.reads->reset_log();
+        fx.hook->reset_telemetry();
+        amiom::Tensor recovered = amiom::zeros(out_shape, amiom::DataType::BF16, fx.dev);
+        run_dispatch(recovered);
+        const amiom::Tensor ref = fx.reference_output(picks, weights);
+        fx.check_parity(recovered, ref, true);
+        CHECK(fx.hook->telemetry().stream_experts == 2u);
+        CHECK(fx.hook->telemetry().stream_slots == 2u);
+        CHECK_FALSE(fx.host_cache->find(0, 0).has_value());
+        CHECK_FALSE(fx.host_cache->find(0, 1).has_value());
+        fx.hook->end_step();
+
+        // Fail-first: no batch executes, output stays untouched, and the slot is reusable.
+        fx.reads->reset_log();
+        fx.reads->set_fail_after(0);
+        amiom::Tensor poisoned_first = make_sentinel();
+        threw = false;
+        try {
+            run_dispatch(poisoned_first);
+        } catch (const std::runtime_error& e) {
+            threw = true;
+            CHECK(std::string(e.what()).find("expert 0") != std::string::npos);
+        }
+        CHECK(threw);
+        for (const std::uint16_t bits : poisoned_first.to_vector<std::uint16_t>()) {
+            CHECK(bits == 0x3F80u);
+        }
+        CHECK_FALSE(fx.host_cache->find(0, 0).has_value());
+        CHECK_FALSE(fx.host_cache->find(0, 1).has_value());
+        CHECK(fx.host_cache->transients().empty());
+        {
+            const auto reusable = fx.host_cache->stream_slot(0);
+            REQUIRE(reusable.has_value());
+            const std::array<amiom::hostcache::HostSlot, 1> end_probe{*reusable};
+            fx.host_cache->end_stream(end_probe, false);
+        }
+        fx.reads->set_fail_after(std::nullopt);
+    }
+
+    TEST_CASE("isolated prefill ends every batch stream slot when a stream read submit throws") {
+        amiom::Device dev(0);
+        LivePolicySetup live(/*experts=*/2, /*top_k=*/2);
+        RecordingPolicy rec(*live.policy);
+        TinyHookFixture fx(
+            dev,
+            amiom::gguf::Type::MXFP4,
+            amiom::DataType::MXFP4,
+            256,
+            256,
+            /*experts=*/2,
+            /*top_k=*/2,
+            /*active=*/2,
+            /*bucket=*/2,
+            0x123456789ABCDEF0ULL,
+            /*has_free_slot=*/false,
+            /*custom_writer=*/nullptr,
+            /*host_slots=*/2,
+            /*prefetch=*/false,
+            /*h2d_saturation_queue_us=*/500.0,
+            /*policy_override=*/&rec);
+        const std::vector<std::int32_t> picks{0, 1, 1, 0};
+        const std::vector<float> weights{0.3f, 0.7f, 0.4f, 0.6f};
+        const amiom::Shape out_shape{static_cast<std::size_t>(fx.bucket_rows), fx.dim};
+        const auto make_sentinel = [&]() {
+            return amiom::Tensor::from_vector<std::uint16_t>(
+                std::vector<std::uint16_t>(static_cast<std::size_t>(fx.bucket_rows) * fx.dim, 0x3F80u),
+                out_shape,
+                amiom::DataType::BF16,
+                fx.dev);
+        };
+        const auto run_dispatch = [&](amiom::Tensor& out) {
+            std::vector<std::int32_t> local_hot(static_cast<std::size_t>(fx.bucket_rows * fx.top_k), 99);
+            std::array<std::span<std::int32_t>, 1> hot_spans{local_hot};
+            std::array<amiom::Tensor, 1> outputs{out};
+            std::array<amiom::Tensor, 1> xs{fx.x_dev};
+            amiom::model::ColdExpertDispatchArgs args{};
+            args.layer = 0;
+            args.active_rows = fx.active_rows;
+            args.bucket_rows = fx.bucket_rows;
+            args.top_k = fx.top_k;
+            args.picks_host = picks;
+            args.weights_host = weights;
+            args.ffn_x_device = &xs[0];
+            args.local_hot_ids_host_out = hot_spans;
+            args.cold_out_rank0 = &outputs[0];
+            args.compute_stream_rank0 = &fx.dev.compute_stream();
+            args.ffn_x_per_rank = std::span<const amiom::Tensor>{xs.data(), xs.size()};
+            args.cold_out_per_rank = std::span<amiom::Tensor>{outputs.data(), outputs.size()};
+            args.phase = amiom::placement::Phase::prefill;
+            args.prompt_tokens = 48;
+            fx.hook->dispatch(args);
+        };
+
+        // Both batch slots are acquired before submission: throw on the first slice and after one expert lands.
+        for (const std::size_t throw_at : {std::size_t{0}, std::size_t{3}}) {
+            INFO("throw_at=" << throw_at);
+            fx.reads->reset_log();
+            fx.reads->set_throw_after(throw_at);
+            amiom::Tensor poisoned = make_sentinel();
+            bool threw = false;
+            try {
+                run_dispatch(poisoned);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            CHECK(threw);
+            for (const std::uint16_t bits : poisoned.to_vector<std::uint16_t>()) {
+                CHECK(bits == 0x3F80u);
+            }
+            CHECK_FALSE(fx.host_cache->find(0, 0).has_value());
+            CHECK_FALSE(fx.host_cache->find(0, 1).has_value());
+            CHECK(fx.host_cache->transients().empty());
+            {
+                const auto first = fx.host_cache->stream_slot(0);
+                REQUIRE(first.has_value());
+                const auto second = fx.host_cache->stream_slot(0);
+                REQUIRE(second.has_value());
+                const std::array<amiom::hostcache::HostSlot, 2> end_probe{*first, *second};
+                fx.host_cache->end_stream(end_probe, false);
+            }
+        }
+
+        // Recovery: both slots are still in the Reserve and a healthy dispatch completes.
+        fx.reads->set_throw_after(std::nullopt);
+        fx.reads->reset_log();
+        fx.hook->reset_telemetry();
+        amiom::Tensor recovered = amiom::zeros(out_shape, amiom::DataType::BF16, fx.dev);
+        run_dispatch(recovered);
+        const amiom::Tensor ref = fx.reference_output(picks, weights);
+        fx.check_parity(recovered, ref, true);
+        CHECK(fx.hook->telemetry().stream_experts == 2u);
+        CHECK(fx.hook->telemetry().stream_slots == 2u);
+        CHECK_FALSE(fx.host_cache->find(0, 0).has_value());
+        CHECK_FALSE(fx.host_cache->find(0, 1).has_value());
+        fx.hook->end_step();
+    }
+
+    TEST_CASE("isolated prefill streams mixed-class misses with actual MADV_COLD accounting") {
+        amiom::Device dev(0);
+        LivePolicySetup live(/*experts=*/2, /*top_k=*/2);
+        RecordingPolicy rec(*live.policy);
+        const std::uint64_t class0_bytes = 2ull << 20;
+        const std::uint64_t class1_bytes = 4ull << 20;
+        amiom::placement::HostBudget host_budget;
+        host_budget.classes = {
+            amiom::placement::HostClass{class0_bytes, 1u, 1u},
+            amiom::placement::HostClass{class1_bytes, 1u, 1u},
+        };
+        host_budget.record_class = {0, 1};
+        TinyHookFixture fx(
+            dev,
+            amiom::gguf::Type::MXFP4,
+            amiom::DataType::MXFP4,
+            256,
+            256,
+            /*experts=*/2,
+            /*top_k=*/2,
+            /*active=*/2,
+            /*bucket=*/2,
+            0x123456789ABCDEF0ULL,
+            /*has_free_slot=*/false,
+            /*custom_writer=*/nullptr,
+            /*host_slots=*/0,
+            /*prefetch=*/false,
+            /*h2d_saturation_queue_us=*/500.0,
+            /*policy_override=*/&rec,
+            /*hot_expert_zero=*/false,
+            /*seeds_override=*/std::nullopt,
+            /*host_budget=*/host_budget);
+        const std::vector<std::int32_t> picks{0, 1, 1, 0};
+        const std::vector<float> weights{0.3f, 0.7f, 0.4f, 0.6f};
+        const std::uint64_t expert_bytes = fx.slice_bytes[0] + fx.slice_bytes[1] + fx.slice_bytes[2];
+        bool find_absent_during_read = true;
+        fx.reads->set_on_submit([&](const amiom::reader::ReadRequest& req) {
+            if (req.cls != amiom::reader::ByteClass::demand) {
+                return;
+            }
+            if (fx.host_cache->find(0, 0).has_value() || fx.host_cache->find(0, 1).has_value()) {
+                find_absent_during_read = false;
+            }
+        });
+
+        const amiom::Tensor out = fx.dispatch_mode(
+            DispatchMode::all_cpu, picks, weights, false, amiom::placement::Phase::prefill, /*prompt_tokens=*/48);
+        const amiom::Tensor ref = fx.reference_output(picks, weights);
+        fx.check_parity(out, ref, true);
+        const auto& t = fx.hook->telemetry();
+        CHECK(t.stream_experts == 2u);
+        CHECK(t.stream_slots == 2u);
+        CHECK(t.stream_read_bytes == 2u * expert_bytes);
+        CHECK(t.stream_madvise_cold_calls == 2u);
+        CHECK(t.stream_madvise_cold_bytes == class0_bytes + class1_bytes);
+        CHECK(t.ssd_expert_bytes == 2u * expert_bytes);
+        CHECK(t.h2d_fetch_bytes == 2u * expert_bytes);
+        CHECK(t.offline_picks == 4u);
+        CHECK(t.host_pcie_picks == 4u);
+        CHECK(find_absent_during_read);
+        CHECK(fx.host_cache->pool().madvise_cold_calls() == t.stream_madvise_cold_calls);
+        CHECK(fx.host_cache->pool().madvise_cold_bytes() == t.stream_madvise_cold_bytes);
+        CHECK(fx.host_cache->pool().madvise_cold_bytes() == class0_bytes + class1_bytes);
+        const auto log = fx.reads->log();
+        REQUIRE(log.size() == 6u);
+        CHECK(log[0].dst != log[3].dst);
+
+        CHECK_FALSE(fx.host_cache->find(0, 0).has_value());
+        CHECK_FALSE(fx.host_cache->find(0, 1).has_value());
+        fx.hook->end_step();
+        CHECK(fx.host_cache->pool().madvise_cold_calls() == t.stream_madvise_cold_calls);
+        CHECK_FALSE(fx.host_cache->find(0, 0).has_value());
+        CHECK_FALSE(fx.host_cache->find(0, 1).has_value());
+    }
+
+    TEST_CASE("prefill isolation follows 47/48 bounds, short final chunks and disabled thresholds") {
+        amiom::Device dev(0);
+        const std::vector<std::int32_t> picks{0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
+        const std::vector<float> weights(16, 0.5f);
+        const auto run_prefill_arm =
+            [&](int prompt_tokens, bool expect_isolated, std::uint64_t expect_pos, int bypass_tokens) {
+                INFO(
+                    "prompt_tokens=" << prompt_tokens << " expect_isolated=" << expect_isolated
+                                     << " expect_pos=" << expect_pos << " bypass_tokens=" << bypass_tokens);
+                LivePolicySetup live(/*experts=*/2, /*top_k=*/2, bypass_tokens);
+                RecordingPolicy rec(*live.policy);
+                TinyHookFixture fx(
+                    dev,
+                    amiom::gguf::Type::MXFP4,
+                    amiom::DataType::MXFP4,
+                    256,
+                    256,
+                    /*experts=*/2,
+                    /*top_k=*/2,
+                    /*active=*/8,
+                    /*bucket=*/8,
+                    0x123456789ABCDEF0ULL,
+                    /*has_free_slot=*/false,
+                    /*custom_writer=*/nullptr,
+                    /*host_slots=*/3,
+                    /*prefetch=*/false,
+                    /*h2d_saturation_queue_us=*/500.0,
+                    /*policy_override=*/&rec);
+                const std::uint64_t expert_bytes = fx.slice_bytes[0] + fx.slice_bytes[1] + fx.slice_bytes[2];
+                std::size_t demand_submits = 0;
+                std::size_t mapped_during_read = 0;
+                fx.reads->set_on_submit([&](const amiom::reader::ReadRequest& req) {
+                    if (req.cls != amiom::reader::ByteClass::demand) {
+                        return;
+                    }
+                    ++demand_submits;
+                    if (fx.host_cache->find(0, 0).has_value() || fx.host_cache->find(0, 1).has_value()) {
+                        ++mapped_during_read;
+                    }
+                });
+                const amiom::Tensor out = fx.dispatch_mode(
+                    DispatchMode::all_cpu, picks, weights, false, amiom::placement::Phase::prefill, prompt_tokens);
+                const amiom::Tensor ref = fx.reference_output(picks, weights);
+                fx.check_parity(out, ref, true);
+                const auto& t = fx.hook->telemetry();
+                CHECK(t.host_pcie_picks == 16u);
+                CHECK(t.offline_picks == 16u);
+                CHECK(t.h2d_fetch_bytes == 2u * expert_bytes);
+                CHECK(t.ssd_expert_bytes == 2u * expert_bytes);
+                CHECK(demand_submits == 6u);
+                if (expect_isolated) {
+                    CHECK(t.stream_experts == 2u);
+                    CHECK(t.stream_slots == 2u);
+                    CHECK(t.stream_read_bytes == 2u * expert_bytes);
+                    CHECK(mapped_during_read == 0u);
+                } else {
+                    CHECK(t.stream_experts == 0u);
+                    CHECK(t.stream_slots == 0u);
+                    CHECK(t.stream_read_bytes == 0u);
+                    CHECK(t.stream_madvise_cold_calls == 0u);
+                    CHECK(t.stream_madvise_cold_bytes == 0u);
+                    CHECK(mapped_during_read == demand_submits);
+                }
+                CHECK(rec.has_isolate_query);
+                CHECK(rec.last_isolate_phase == amiom::placement::Phase::prefill);
+                CHECK(rec.last_isolate_pos == expect_pos);
+                CHECK(rec.last_isolate_tokens == 8u);
+                CHECK(rec.last_isolates == expect_isolated);
+                CHECK(rec.last_phase == amiom::placement::Phase::prefill);
+                CHECK(rec.last_pos == expect_pos);
+                CHECK(rec.last_tokens == 8u);
+                fx.hook->end_step();
+                CHECK(rec.last_tick_phase == amiom::placement::Phase::prefill);
+                CHECK(rec.last_tick_tokens == static_cast<std::uint32_t>(prompt_tokens));
+                CHECK(rec.last_madvise_cold_prefill == expect_isolated);
+                if (expect_isolated) {
+                    CHECK_FALSE(fx.host_cache->find(0, 0).has_value());
+                    CHECK_FALSE(fx.host_cache->find(0, 1).has_value());
+                } else {
+                    const auto lingering0 = fx.host_cache->find(0, 0);
+                    const auto lingering1 = fx.host_cache->find(0, 1);
+                    REQUIRE(lingering0.has_value());
+                    REQUIRE(lingering1.has_value());
+                    CHECK(fx.host_cache->state(*lingering0) == amiom::hostcache::HostCache::State::free);
+                    CHECK(fx.host_cache->state(*lingering1) == amiom::hostcache::HostCache::State::free);
+                }
+            };
+
+        // 47 tokens (reach 47) leases; 48 tokens (reach 48) isolates; prompt 64 / active 8 reaches 64 (pos 56).
+        run_prefill_arm(/*prompt_tokens=*/47, /*expect_isolated=*/false, /*expect_pos=*/39, /*bypass_tokens=*/48);
+        run_prefill_arm(/*prompt_tokens=*/48, /*expect_isolated=*/true, /*expect_pos=*/40, /*bypass_tokens=*/48);
+        run_prefill_arm(/*prompt_tokens=*/64, /*expect_isolated=*/true, /*expect_pos=*/56, /*bypass_tokens=*/48);
+        // Threshold above the prompt disables isolation: the mapped lease path stays intact.
+        run_prefill_arm(/*prompt_tokens=*/64, /*expect_isolated=*/false, /*expect_pos=*/56, /*bypass_tokens=*/100);
+    }
+
+    TEST_CASE("ordinary decode stays off the stream slot path") {
+        amiom::Device dev(0);
+        LivePolicySetup live(/*experts=*/2, /*top_k=*/2);
+        RecordingPolicy rec(*live.policy);
+        TinyHookFixture fx(
+            dev,
+            amiom::gguf::Type::MXFP4,
+            amiom::DataType::MXFP4,
+            256,
+            256,
+            /*experts=*/2,
+            /*top_k=*/2,
+            /*active=*/8,
+            /*bucket=*/8,
+            0x123456789ABCDEF0ULL,
+            /*has_free_slot=*/false,
+            /*custom_writer=*/nullptr,
+            /*host_slots=*/3,
+            /*prefetch=*/false,
+            /*h2d_saturation_queue_us=*/500.0,
+            /*policy_override=*/&rec);
+        const std::vector<std::int32_t> picks{0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
+        const std::vector<float> weights(16, 0.5f);
+        std::size_t demand_submits = 0;
+        std::size_t mapped_during_read = 0;
+        fx.reads->set_on_submit([&](const amiom::reader::ReadRequest& req) {
+            if (req.cls != amiom::reader::ByteClass::demand) {
+                return;
+            }
+            ++demand_submits;
+            if (fx.host_cache->find(0, 0).has_value() || fx.host_cache->find(0, 1).has_value()) {
+                ++mapped_during_read;
+            }
+        });
+
+        const amiom::Tensor out =
+            fx.dispatch_mode(DispatchMode::all_pcie, picks, weights, false, amiom::placement::Phase::decode);
+        const amiom::Tensor ref = fx.reference_output(picks, weights);
+        fx.check_parity(out, ref, true);
+        const auto& t = fx.hook->telemetry();
+        CHECK(t.stream_experts == 0u);
+        CHECK(t.stream_slots == 0u);
+        CHECK(t.stream_read_bytes == 0u);
+        CHECK(t.stream_madvise_cold_calls == 0u);
+        CHECK(t.stream_madvise_cold_bytes == 0u);
+        CHECK(t.host_pcie_picks == 16u);
+        CHECK(demand_submits == 6u);
+        CHECK(mapped_during_read == demand_submits);
+        CHECK(rec.has_isolate_query);
+        CHECK(rec.last_isolate_phase == amiom::placement::Phase::decode);
+        CHECK(rec.last_isolate_pos == 0u);
+        CHECK(rec.last_isolate_tokens == 8u);
+        CHECK_FALSE(rec.last_isolates);
+        fx.hook->end_step();
     }
 
     TEST_CASE("hybrid mixed CPU+GPU parity across MXFP4 and all 7 UD-IQ3_XXS quants") {
@@ -2463,6 +3229,86 @@ TEST_SUITE("device") {
         }
         CHECK(req.args.phase == amiom::placement::Phase::decode);
         CHECK(req.args.prompt_tokens == 0);
+    }
+
+    TEST_CASE("DoubleBufferedPrefillH2d batches accumulate F32 across execute calls and finalize once") {
+        amiom::Device dev(0);
+        TinyHookFixture fx(dev, amiom::gguf::Type::MXFP4, amiom::DataType::MXFP4, 256, 256, 4, 2, 4, 4);
+        DoubleBufferedPrefillH2d prefill(
+            std::span<amiom::Device* const>{fx.devices.data(), fx.devices.size()},
+            fx.table,
+            fx.shape,
+            fx.bucket_rows,
+            /*stages_per_rank=*/2);
+        const std::vector<std::int32_t> picks = fx.default_picks();
+        const std::vector<float> weights = fx.default_weights();
+        std::vector<amiom::moe::PrefillExpertRecord> records;
+        for (int e = 0; e < fx.experts; ++e) {
+            const auto slot = fx.host_cache->find(0, e);
+            REQUIRE(slot.has_value());
+            records.push_back(amiom::moe::PrefillExpertRecord{e, slot->data});
+        }
+        const amiom::Shape out_shape{static_cast<std::size_t>(fx.bucket_rows), fx.dim};
+        amiom::moe::PrefillH2dArgs args{};
+        args.layer = 0;
+        args.active_rows = fx.active_rows;
+        args.bucket_rows = fx.bucket_rows;
+        args.top_k = fx.top_k;
+        args.picks_host = picks;
+        args.weights_host = weights;
+        args.ffn_x_device = &fx.x_dev;
+        args.compute_stream_rank0 = &dev.compute_stream();
+
+        std::vector<amiom::Tensor> one_shot{amiom::zeros(out_shape, amiom::DataType::BF16, dev)};
+        args.experts = records;
+        args.cold_out_per_rank = one_shot;
+        prefill.execute(args);
+        const amiom::Tensor ref = fx.reference_output(picks, weights);
+        fx.check_parity(one_shot[0], ref, true);
+        const amiom::moe::PrefillH2dStats one_stats = prefill.stats();
+        CHECK(one_stats.experts == 4u);
+        CHECK(one_stats.dma_event_records == 4u);
+        CHECK(one_stats.compute_event_records == 4u);
+
+        prefill.reset_stats();
+        std::vector<amiom::Tensor> batched{amiom::Tensor::from_vector<std::uint16_t>(
+            std::vector<std::uint16_t>(static_cast<std::size_t>(fx.bucket_rows) * fx.dim, 0x3F80u),
+            out_shape,
+            amiom::DataType::BF16,
+            dev)};
+        args.cold_out_per_rank = batched;
+        args.experts = std::span<const amiom::moe::PrefillExpertRecord>{records.data(), 2u};
+        args.reset_accum = true;
+        args.finalize = false;
+        prefill.execute(args);
+        for (const std::uint16_t bits : batched[0].to_vector<std::uint16_t>()) {
+            CHECK(bits == 0x3F80u);
+        }
+        args.experts = std::span<const amiom::moe::PrefillExpertRecord>{records.data() + 2, 2u};
+        args.reset_accum = false;
+        args.finalize = true;
+        prefill.execute(args);
+        CHECK(batched[0].to_vector<std::uint16_t>() == one_shot[0].to_vector<std::uint16_t>());
+        fx.check_parity(batched[0], ref, true);
+        const amiom::moe::PrefillH2dStats batch_stats = prefill.stats();
+        CHECK(batch_stats.experts == 4u);
+        CHECK(batch_stats.dma_event_records == 4u);
+        CHECK(batch_stats.compute_event_records == 4u);
+        CHECK(batch_stats.max_concurrent_stages == one_stats.max_concurrent_stages);
+
+        std::vector<amiom::Tensor> zero_out{amiom::Tensor::from_vector<std::uint16_t>(
+            std::vector<std::uint16_t>(static_cast<std::size_t>(fx.bucket_rows) * fx.dim, 0x3F80u),
+            out_shape,
+            amiom::DataType::BF16,
+            dev)};
+        args.experts = {};
+        args.cold_out_per_rank = zero_out;
+        args.reset_accum = true;
+        args.finalize = true;
+        prefill.execute(args);
+        for (const std::uint16_t bits : zero_out[0].to_vector<std::uint16_t>()) {
+            CHECK(bits == 0u);
+        }
     }
 
     TEST_CASE("prefill double buffering overlaps next-stage DMA with pending stage compute") {

@@ -95,6 +95,7 @@ struct Shared {
     std::condition_variable cv;
     std::vector<Completion> completions;
     std::uint32_t in_flight = 0;
+    std::uint32_t stream_in_flight = 0;  // submitted stream_read wave reads (never in in_flight)
     std::uint32_t fill_finished = 0;
     std::uint32_t fill_done = 0;
     std::uint32_t fill_own = 0;
@@ -103,14 +104,16 @@ struct Shared {
     bool fill_stop = false;
     bool fill_returned = false;
 
-    void complete(SlotIndex s, ExpertIndex e, Kind kind, const reader::ReadResult& r) {
+    void complete(SlotIndex s, ExpertIndex e, Kind kind, const reader::ReadResult& r, bool stream = false) {
         const auto o = r.status == reader::ReadResult::Status::done     ? Outcome::done
                        : r.status == reader::ReadResult::Status::failed ? Outcome::failed
                                                                         : Outcome::cancelled;
         outcome[s].store(o, std::memory_order_relaxed);
         landed[s].store(true, std::memory_order_release);
         const std::lock_guard lock(m);
-        if (kind == Kind::load || is_fill(kind) || o != Outcome::done) {
+        // Stream slots are unmapped; a failed stream read must not queue a stale wave completion that could
+        // later free a reused slot mapped to the same expert.
+        if (kind == Kind::load || is_fill(kind) || (o != Outcome::done && !stream)) {
             completions.push_back({s, e, kind, r});
         }
         if (is_fill(kind)) {
@@ -119,7 +122,10 @@ struct Shared {
             fill_bytes += o == Outcome::done ? r.bytes : 0U;
             fill_own -= kind == Kind::fill ? 1U : 0U;
         }
-        if (kind != Kind::wave) {
+        if (stream) {
+            --stream_in_flight;
+            cv.notify_all();
+        } else if (kind != Kind::wave) {
             --in_flight;
             cv.notify_all();
         }

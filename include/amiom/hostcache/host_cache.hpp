@@ -94,6 +94,7 @@ public:
 
     // Lookup & flags (Step Thread).
     [[nodiscard]] std::optional<HostSlot> find(int layer, int expert) const;
+    [[nodiscard]] std::uint8_t class_of(int layer, int expert) const;
     [[nodiscard]] State state(const HostSlot&) const;
     [[nodiscard]] std::uint8_t flags(const HostSlot&) const;
     [[nodiscard]] bool failed(const HostSlot&) const;
@@ -104,6 +105,11 @@ public:
     [[nodiscard]] std::optional<HostSlot> lease(int layer, int expert);
     [[nodiscard]] std::optional<HostSlot> stream_slot(std::uint8_t cls);
     void stream_head(const HostSlot&);
+    // Submits (layer, expert)'s read into a Stream Slot (from stream_slot) through the cache's own HostReads
+    // at demand priority as a wave read (single or stacked slices; landed sets once all slices land, failed on
+    // failure). std::logic_error for a slot that is not a stream slot; std::invalid_argument for an out-of-range
+    // record or one of another class than the slot's.
+    void stream_read(const HostSlot&, int layer, int expert);
     void end_stream(std::span<const HostSlot> slots, bool madvise_cold_pages = true);
     std::uint32_t madvise_cold_transient(std::span<const HostSlot> slots = {});
     void demand(const HostSlot&);

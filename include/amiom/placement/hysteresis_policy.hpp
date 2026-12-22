@@ -33,6 +33,7 @@ public:
     using Policy::initial;
     Placement initial(const Budgets&, const UsageProfile&) override;
     void observe(const LayerStep&) override;
+    bool isolates_prefill(Phase phase, std::uint64_t pos, std::uint32_t tokens) const override;
     Decisions tick(const Tick&) override;
     std::span<const float> heat() const override;
     void set_loaned_capacity(

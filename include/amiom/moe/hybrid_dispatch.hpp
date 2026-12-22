@@ -55,6 +55,11 @@ struct PlacementTelemetry {
     std::uint64_t h2d_fetch_bytes = 0;
     std::uint64_t h2d_promo_bytes = 0;
     std::uint64_t d2h_demote_bytes = 0;
+    std::uint64_t stream_slots = 0;
+    std::uint64_t stream_experts = 0;
+    std::uint64_t stream_read_bytes = 0;
+    std::uint64_t stream_madvise_cold_calls = 0;
+    std::uint64_t stream_madvise_cold_bytes = 0;
     double stall_ms = 0.0;
 };
 
@@ -135,6 +140,8 @@ struct PrefillH2dArgs {
     std::span<Tensor> cold_out_per_rank;
     Stream* compute_stream_rank0 = nullptr;
     std::vector<PrefillStageEvent>* trace = nullptr;  // optional host-observed stage issue/sync trace
+    bool reset_accum = true;                          // zero the per-rank F32 accumulators before this batch
+    bool finalize = true;  // cast the F32 accumulators into cold_out_per_rank after this batch
 };
 
 // 100% GPU prefill executor: streams every Cold Expert from Host Cache slot memory through two

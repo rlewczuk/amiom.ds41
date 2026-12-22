@@ -33,13 +33,14 @@ using placement::ExpertRef;
 using reader::ReadResult;
 
 struct SliceGroup {
-    SliceGroup(std::shared_ptr<Shared> sh, SlotIndex s, ExpertIndex e, Kind k) :
-        shared(std::move(sh)), slot(s), expert(e), kind(k) {}
+    SliceGroup(std::shared_ptr<Shared> sh, SlotIndex s, ExpertIndex e, Kind k, bool stream_read = false) :
+        shared(std::move(sh)), slot(s), expert(e), kind(k), stream(stream_read) {}
 
     std::shared_ptr<Shared> shared;
     SlotIndex slot;
     ExpertIndex expert;
     Kind kind;
+    bool stream = false;
     std::mutex m;
     std::condition_variable cv;
     int remaining = 3;
@@ -74,7 +75,7 @@ struct SliceGroup {
             }
         }
         if (call_complete) {
-            shared->complete(slot, expert, kind, agg);
+            shared->complete(slot, expert, kind, agg, stream);
         }
     }
 };
@@ -357,15 +358,16 @@ struct HostCache::Impl {
         reader::ByteClass bc,
         Kind kind,
         std::array<TicketT, 3>& out_tickets,
-        std::uint8_t& out_count) {
+        std::uint8_t& out_count,
+        bool stream = false) {
         if (!stacked) {
             reader::ReadRequest q{range(e), dst(s, e), p, bc, {}};
-            q.done = [sh = shared, s, e, kind](const ReadResult& r) { sh->complete(s, e, kind, r); };
+            q.done = [sh = shared, s, e, kind, stream](const ReadResult& r) { sh->complete(s, e, kind, r, stream); };
             out_tickets[0] = reads->submit(std::move(q));
             out_count = 1;
             return;
         }
-        auto group = std::make_shared<SliceGroup>(shared, s, e, kind);
+        auto group = std::make_shared<SliceGroup>(shared, s, e, kind, stream);
         std::array<TicketT, 3> ts{};
         int submitted = 0;
         std::byte* base = handle(s).data;
@@ -775,7 +777,7 @@ HostCache::~HostCache() {
     }
     if (m.shared) {
         std::unique_lock lock(m.shared->m);
-        m.shared->cv.wait(lock, [&m] { return m.shared->in_flight == 0; });
+        m.shared->cv.wait(lock, [&m] { return m.shared->in_flight == 0 && m.shared->stream_in_flight == 0; });
     }
 }
 
@@ -787,6 +789,11 @@ std::optional<HostSlot> HostCache::find(int layer, int expert) const {
         return std::nullopt;
     }
     return impl_->handle(s);
+}
+
+std::uint8_t HostCache::class_of(int layer, int expert) const {
+    Impl& m = *impl_;
+    return m.cls_of[m.expert_index(layer, expert)];
 }
 
 HostCache::State HostCache::state(const HostSlot& slot) const { return impl_->state[impl_->slot_index(slot)]; }
@@ -942,6 +949,37 @@ std::uint32_t HostCache::madvise_cold_transient(std::span<const HostSlot> slots)
         }
     }
     return advised;
+}
+
+void HostCache::stream_read(const HostSlot& slot, int layer, int expert) {
+    Impl& m = *impl_;
+    const SlotIndex s = m.slot_index(slot);
+    if (!m.stream(s)) {
+        throw std::logic_error("host_cache: stream_read of a slot that is not a stream slot");
+    }
+    const ExpertIndex e = m.expert_index(layer, expert);
+    if (m.cls_of[e] != slot.cls) {
+        throw std::invalid_argument("host_cache: stream_read of an expert of another class than the slot's");
+    }
+    m.begin_read(s);
+    m.ticket_count[s] = 0;
+    std::array<TicketT, 3> ts{};
+    std::uint8_t count = 0;
+    {
+        const std::lock_guard lock(m.shared->m);
+        ++m.shared->stream_in_flight;
+    }
+    try {
+        m.submit_requests(s, e, reader::Priority::demand, reader::ByteClass::demand, Kind::wave, ts, count, true);
+    } catch (...) {
+        const std::lock_guard lock(m.shared->m);
+        --m.shared->stream_in_flight;
+        m.shared->cv.notify_all();
+        throw;
+    }
+    m.tickets[s] = ts;
+    m.ticket_count[s] = count;
+    m.sbits[s] |= kSubmitted;
 }
 
 void HostCache::end_stream(std::span<const HostSlot> slots, bool madvise_cold_pages) {

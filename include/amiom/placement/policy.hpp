@@ -181,6 +181,9 @@ public:
         return initial_warm(b, p, w);
     }
     virtual void observe(const LayerStep&) = 0;
+    // True when a prefill step over [pos, pos + tokens) is isolated from decode placement (prefill scan
+    // isolation): its offline misses stream through Host Cache Stream Slots and its transients are released.
+    virtual bool isolates_prefill(Phase, std::uint64_t, std::uint32_t) const { return false; }
     virtual Decisions tick(const Tick&) = 0;
     // Per (layer, expert), layer-major, valid until the next tick() or initial(): the Host Cache's wave reuse order.
     // Empty: the Policy has no heat of its own, and the Host Cache keeps the scaled Usage Profile.

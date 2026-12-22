@@ -25,6 +25,7 @@
 #include "amiom/placement/hysteresis_policy.hpp"
 #include "amiom/placement/massive_experts.hpp"
 #include "amiom/placement/policy.hpp"
+#include "amiom/placement/strata_policy.hpp"
 #include "amiom/placement/usage_profile.hpp"
 #include "amiom/placement/warm_start.hpp"
 
@@ -872,6 +873,35 @@ TEST_SUITE("live_policy") {
             CHECK(d.promote[0].replaces == 1);
             CHECK_FALSE(d.madvise_cold_prefill);
         }
+    }
+
+    TEST_CASE("Policy::isolates_prefill follows the hysteresis threshold and prefill step geometry") {
+        Small s = small("isolates-prefill", {50, 10, 0, 0, 0, 0, 0, 0});
+        for (const char* mode : {"hysteresis", "colibri", "lru"}) {
+            CAPTURE(mode);
+            HysteresisPolicy policy(s.strata, TieredConfig{}, HysteresisConfig{}, mode);
+            CHECK_FALSE(policy.isolates_prefill(Phase::decode, 64, 1));
+            CHECK_FALSE(policy.isolates_prefill(Phase::score, 0, 16));
+            CHECK_FALSE(policy.isolates_prefill(Phase::prefill, 0, 47));
+            CHECK(policy.isolates_prefill(Phase::prefill, 0, 48));
+            // Short final chunk of a long prompt: pos 39 + 8 tokens reaches 47; pos 40 + 8 reaches 48.
+            CHECK_FALSE(policy.isolates_prefill(Phase::prefill, 39, 8));
+            CHECK(policy.isolates_prefill(Phase::prefill, 40, 8));
+            // prompt_tokens = 64, active_rows = 8 -> pos 56, reach 64.
+            CHECK(policy.isolates_prefill(Phase::prefill, 56, 8));
+        }
+        {
+            HysteresisConfig cfg;
+            cfg.short_prompt_bypass_tokens = 100;
+            HysteresisPolicy policy(s.strata, TieredConfig{}, cfg);
+            CHECK_FALSE(policy.isolates_prefill(Phase::prefill, 0, 48));
+            CHECK_FALSE(policy.isolates_prefill(Phase::prefill, 56, 8));
+            CHECK_FALSE(policy.isolates_prefill(Phase::prefill, 0, 99));
+            CHECK(policy.isolates_prefill(Phase::prefill, 0, 100));
+            CHECK(policy.isolates_prefill(Phase::prefill, 92, 8));
+        }
+        StaticPolicy static_policy;
+        CHECK_FALSE(static_policy.isolates_prefill(Phase::prefill, 0, 128));
     }
 
     TEST_CASE("host mirror fills Hot copies, emits tails, and Commit GC reclaims the non-tail duplicate") {

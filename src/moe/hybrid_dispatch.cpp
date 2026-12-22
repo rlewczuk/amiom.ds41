@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -104,6 +105,59 @@ double duration_us(std::chrono::steady_clock::time_point a, std::chrono::steady_
     }
     return std::chrono::duration<double, std::micro>(b - a).count();
 }
+
+void wait_landed_mark(const std::atomic<bool>& mark) {
+    std::size_t spins = 0;
+    while (!mark.load(std::memory_order_acquire)) {
+        if (++spins < 128) {
+            std::this_thread::yield();
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    }
+}
+
+// Owns every Host Cache Stream Slot from the moment stream_slot() returns it: on error waits every submitted
+// read to land before ending all slots with madvise_cold_pages=false; on success reports the pool's actual
+// MADV_COLD deltas over end_stream(..., true).
+struct StreamBatchGuard {
+    hostcache::HostCache* cache = nullptr;
+    PlacementTelemetry* telemetry = nullptr;
+    std::vector<hostcache::HostSlot> slots;    // every acquired slot, ended on release
+    std::vector<hostcache::HostSlot> waiting;  // slots with a submitted read that must land first
+    bool active = false;
+
+    ~StreamBatchGuard() {
+        if (active) {
+            try {
+                release(false);
+            } catch (...) {
+            }
+        }
+    }
+
+    void release(bool madvise_cold) {
+        if (!active) {
+            return;
+        }
+        active = false;
+        for (const hostcache::HostSlot& slot : waiting) {
+            wait_landed_mark(cache->landed(slot));
+        }
+        waiting.clear();
+        if (slots.empty()) {
+            return;
+        }
+        const std::uint64_t calls_before = madvise_cold ? cache->pool().madvise_cold_calls() : 0u;
+        const std::uint64_t bytes_before = madvise_cold ? cache->pool().madvise_cold_bytes() : 0u;
+        cache->end_stream(slots, madvise_cold);
+        if (madvise_cold) {
+            telemetry->stream_madvise_cold_calls += cache->pool().madvise_cold_calls() - calls_before;
+            telemetry->stream_madvise_cold_bytes += cache->pool().madvise_cold_bytes() - bytes_before;
+        }
+        slots.clear();
+    }
+};
 
 }  // namespace
 
@@ -342,14 +396,7 @@ struct HybridColdExpertHook::Impl {
     void wait_landed(const hostcache::HostSlot& slot) {
         const auto& mark = host_cache->landed(slot);
         const auto t0 = std::chrono::steady_clock::now();
-        std::size_t spins = 0;
-        while (!mark.load(std::memory_order_acquire)) {
-            if (++spins < 128) {
-                std::this_thread::yield();
-            } else {
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
-            }
-        }
+        wait_landed_mark(mark);
         telemetry.stall_ms += duration_ms(t0, std::chrono::steady_clock::now());
     }
 
@@ -518,13 +565,17 @@ struct HybridColdExpertHook::Impl {
         }
     }
 
-    void execute_prefill(
-        const model::ColdExpertDispatchArgs& args, std::span<Tensor> outputs, const std::vector<Resolved>& resolved) {
-        std::vector<PrefillExpertRecord> records;
-        records.reserve(resolved.size());
-        for (const Resolved& r : resolved) {
-            records.push_back(PrefillExpertRecord{r.expert, r.record});
-        }
+    struct StreamMiss {
+        std::int32_t expert = 0;
+        std::uint8_t cls = 0;
+    };
+
+    void run_prefill_batch(
+        const model::ColdExpertDispatchArgs& args,
+        std::span<Tensor> outputs,
+        std::span<const PrefillExpertRecord> records,
+        bool reset_accum,
+        bool finalize) {
         PrefillH2dArgs p{};
         p.layer = args.layer;
         p.active_rows = args.active_rows;
@@ -537,16 +588,135 @@ struct HybridColdExpertHook::Impl {
         p.ffn_x_device = args.ffn_x_device;
         p.cold_out_per_rank = outputs;
         p.compute_stream_rank0 = args.compute_stream_rank0;
-
+        p.reset_accum = reset_accum;
+        p.finalize = finalize;
         const PrefillH2dStats before = prefill->stats();
         prefill->execute(p);
         const PrefillH2dStats& after = prefill->stats();
         telemetry.h2d_fetch_bytes += after.h2d_bytes - before.h2d_bytes;
+    }
+
+    void execute_prefill(
+        const model::ColdExpertDispatchArgs& args, std::span<Tensor> outputs, const std::vector<Resolved>& resolved) {
+        std::vector<PrefillExpertRecord> records;
+        records.reserve(resolved.size());
+        for (const Resolved& r : resolved) {
+            records.push_back(PrefillExpertRecord{r.expert, r.record});
+        }
+        run_prefill_batch(args, outputs, records, /*reset_accum=*/true, /*finalize=*/true);
         std::uint64_t picks = 0;
         for (const Resolved& r : resolved) {
             picks += r.entries_count;
         }
         telemetry.host_pcie_picks += picks;
+    }
+
+    // Under prefill scan isolation: hits accumulate first, then offline misses stream through Host Cache Stream
+    // Slots in bounded batches (the available Reserve per class), ending each batch only after the synchronized
+    // prefill execute that consumed its slot memory.
+    void execute_prefill_streamed(
+        const model::ColdExpertDispatchArgs& args,
+        std::span<Tensor> outputs,
+        const std::vector<PrefillExpertRecord>& hit_records,
+        const std::vector<StreamMiss>& misses) {
+        std::map<std::uint8_t, std::vector<StreamMiss>> pending;
+        for (const StreamMiss& miss : misses) {
+            pending[miss.cls].push_back(miss);
+        }
+        std::map<std::uint8_t, std::size_t> cursor;
+        const auto remaining_misses = [&]() {
+            std::size_t n = 0;
+            for (const auto& [cls, list] : pending) {
+                n += list.size() - cursor[cls];
+            }
+            return n;
+        };
+
+        if (!hit_records.empty()) {
+            std::vector<PrefillExpertRecord> batch = hit_records;
+            std::sort(batch.begin(), batch.end(), [](const PrefillExpertRecord& a, const PrefillExpertRecord& b) {
+                return a.expert < b.expert;
+            });
+            run_prefill_batch(args, outputs, batch, /*reset_accum=*/true, /*finalize=*/misses.empty());
+        } else if (misses.empty()) {
+            run_prefill_batch(args, outputs, {}, /*reset_accum=*/true, /*finalize=*/true);
+            return;
+        }
+
+        bool first_stream_batch = hit_records.empty();
+        while (remaining_misses() > 0) {
+            struct Paired {
+                StreamMiss miss;
+                hostcache::HostSlot slot;
+            };
+            const std::size_t remaining = remaining_misses();
+            StreamBatchGuard guard{host_cache, &telemetry};
+            guard.active = true;
+            guard.slots.reserve(remaining);
+            guard.waiting.reserve(remaining);
+            std::vector<Paired> pairs;
+            pairs.reserve(remaining);
+            for (const auto& [cls, list] : pending) {
+                std::size_t& at = cursor[cls];
+                while (at < list.size()) {
+                    const auto slot = host_cache->stream_slot(cls);
+                    if (!slot.has_value()) {
+                        break;
+                    }
+                    guard.slots.push_back(*slot);  // owned before any later allocation or submission can throw
+                    telemetry.stream_slots += 1u;
+                    pairs.push_back(Paired{list[at], *slot});
+                    ++at;
+                }
+            }
+            if (pairs.empty()) {
+                StreamMiss first{};
+                bool found = false;
+                for (const auto& [cls, list] : pending) {
+                    const std::size_t at = cursor[cls];
+                    if (at < list.size()) {
+                        first = list[at];
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) {
+                    throw std::runtime_error(
+                        "HybridColdExpertHook: no reusable Host Cache stream slot for layer " +
+                        std::to_string(args.layer) + " expert " + std::to_string(first.expert));
+                }
+                break;
+            }
+            std::sort(pairs.begin(), pairs.end(), [](const Paired& a, const Paired& b) {
+                return a.miss.expert < b.miss.expert;
+            });
+            const bool finalize = remaining_misses() == 0;
+
+            std::vector<PrefillExpertRecord> records;
+            records.reserve(pairs.size());
+            for (const Paired& p : pairs) {
+                host_cache->stream_read(p.slot, args.layer, p.miss.expert);
+                guard.waiting.push_back(p.slot);
+                const std::uint64_t bytes = host_form_bytes(args.layer, p.miss.expert);
+                telemetry.stream_experts += 1u;
+                telemetry.stream_read_bytes += bytes;
+                telemetry.ssd_expert_bytes += bytes;
+                records.push_back(PrefillExpertRecord{p.miss.expert, p.slot.data});
+            }
+            for (const Paired& p : pairs) {
+                wait_landed(p.slot);
+            }
+            for (const Paired& p : pairs) {
+                if (host_cache->failed(p.slot)) {
+                    throw std::runtime_error(
+                        "HybridColdExpertHook: Host Cache stream read failed for layer " + std::to_string(args.layer) +
+                        " expert " + std::to_string(p.miss.expert));
+                }
+            }
+            run_prefill_batch(args, outputs, records, /*reset_accum=*/first_stream_batch, /*finalize=*/finalize);
+            first_stream_batch = false;
+            guard.release(true);
+        }
     }
 
     void dispatch_impl(const model::ColdExpertDispatchArgs& args);
@@ -819,6 +989,13 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
         }
     }
 
+    // The step's rows sit at pos + i: a prefill chunk of active_rows ending at prompt_tokens starts at
+    // prompt_tokens - active_rows so the policy sees the full prompt extent (short-prompt bypass and isolation).
+    const std::uint64_t step_pos = (args.phase == placement::Phase::prefill && args.prompt_tokens > args.active_rows)
+                                       ? static_cast<std::uint64_t>(args.prompt_tokens - args.active_rows)
+                                       : 0u;
+    const std::uint32_t step_tokens = static_cast<std::uint32_t>(args.active_rows);
+
     const auto observe_policy = [&]() {
         std::vector<placement::Expert> experts(live_entries, static_cast<placement::Expert>(-1));
         std::vector<float> weights(
@@ -844,12 +1021,8 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
         placement::LayerStep step{};
         step.session = 0;
         step.phase = args.phase;
-        // The step's rows sit at pos + i: a prefill chunk of active_rows ending at prompt_tokens starts at
-        // prompt_tokens - active_rows so HysteresisPolicy sees the prompt extent (short-prompt bypass).
-        step.pos = (args.phase == placement::Phase::prefill && args.prompt_tokens > args.active_rows)
-                       ? static_cast<std::uint64_t>(args.prompt_tokens - args.active_rows)
-                       : 0u;
-        step.tokens = static_cast<std::uint32_t>(args.active_rows);
+        step.pos = step_pos;
+        step.tokens = step_tokens;
         step.layer = static_cast<std::uint16_t>(args.layer);
         step.experts = experts;
         step.weights = weights;
@@ -857,6 +1030,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
         policy->observe(step);
     };
 
+    const bool isolate_prefill = policy->isolates_prefill(args.phase, step_pos, step_tokens);
     if (cls.unique_cold.empty()) {
         observe_policy();
         zero_outputs(args, outputs);
@@ -895,6 +1069,54 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
     }
 
     KernelJobGuard kernel_job{kernel.get()};
+
+    if (isolate_prefill) {
+        // Resident/transient/loading hits keep the find/join path; offline misses stay unmapped and stream through
+        // Host Cache Stream Slots. Non-resident found hits are pinned so stream slot reuse cannot take them.
+        std::vector<PrefillExpertRecord> hit_records;
+        std::vector<StreamMiss> misses;
+        hit_records.reserve(resolved.size());
+        misses.reserve(resolved.size());
+        for (std::size_t i = 0; i < resolved.size(); ++i) {
+            Resolved& r = resolved[i];
+            if (r.loaned) {
+                telemetry.loaned_picks += r.entries_count;
+                continue;
+            }
+            const auto found = host_cache->find(args.layer, r.expert);
+            if (!found.has_value()) {
+                telemetry.offline_picks += r.entries_count;
+                misses.push_back(StreamMiss{r.expert, host_cache->class_of(args.layer, r.expert)});
+                continue;
+            }
+            bool did_read = false;
+            const hostcache::HostSlot slot = resolve_host_slot(args.layer, r.expert, did_read);
+            const auto state = host_cache->state(slot);
+            if ((state == hostcache::HostCache::State::transient || state == hostcache::HostCache::State::free) &&
+                (host_cache->flags(slot) & hostcache::HostCache::Flag::pinned) == 0u) {
+                host_cache->pin(slot);
+                pinned_slots.push_back(slot);
+            }
+            if (!start_info[i].online) {
+                telemetry.offline_picks += r.entries_count;
+            }
+            if (did_read || start_info[i].loading) {
+                telemetry.ssd_expert_bytes += host_form_bytes(args.layer, r.expert);
+            }
+            r.record = slot.data;
+            r.landed = &host_cache->landed(slot);
+            hit_records.push_back(PrefillExpertRecord{r.expert, r.record});
+        }
+        observe_policy();
+        execute_prefill_streamed(args, outputs, hit_records, misses);
+        std::uint64_t picks = 0;
+        for (const Resolved& r : resolved) {
+            picks += r.entries_count;
+        }
+        telemetry.host_pcie_picks += picks;
+        layer_plan->observe(args.layer, cls.unique_cold, cls.cold_rows, 0.0, 0.0, 0.0);
+        return;
+    }
 
     for (std::size_t i = 0; i < resolved.size(); ++i) {
         Resolved& r = resolved[i];
