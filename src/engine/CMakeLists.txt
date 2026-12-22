@@ -15,6 +15,7 @@ add_library(amiom_engine STATIC
     cache_reads.hpp
     codec.cpp
     config.cpp
+    dspark_grammar.cpp
     dspark_verify.cpp
     engine.cpp
     events.cpp
@@ -48,6 +49,7 @@ add_library(amiom_engine STATIC
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/backend.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/codec.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/config.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engine/dspark_grammar.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/dspark_verify.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/engine.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/fake_backend.hpp
