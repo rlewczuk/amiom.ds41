@@ -505,24 +505,29 @@ TEST_SUITE("cache_ssd") {
         const fs::path dir = tmp.path / "pc";
         const Ids f = prime(dir);
         const std::int64_t end_point = deepest_point(dir, 1 << 30);
+        // Scale the simulated read/step delays with AMIOM_TEST_TIMEOUT_FACTOR so sanitizer CPU overhead inside
+        // PromptCache::begin (FakeBackend::write_rows for 3,008 tokens) stays well below one read delay while waiting
+        // on even a single un-prefetched read still fails `restore_ms < read_ms`.
+        const int read_ms = 100 * AMIOM_TEST_TIMEOUT_FACTOR;
+        const std::string read_set = "fake.cache_read_ms=" + std::to_string(read_ms);
         {
-            Live e(sets_for(dir, {"fake.cache_read_ms=100"}));
+            Live e(sets_for(dir, {read_set}));
             const json fin = e.run(gen("f", f, 4));
             CHECK(e.close() == 0);
             const json c = cache_of(e.h->out().lines(), "f");
             CHECK(c.at("tier") == "ssd");
             CHECK(fin.at("cached_tokens") == end_point);
-            CHECK(c.at("restore_ms").get<double>() >= 5 * 100);  // its reads waited for
+            CHECK(c.at("restore_ms").get<double>() >= 5 * read_ms);  // its reads waited for
         }
-        Live e(sets_for(dir, {"fake.cache_read_ms=100", "fake.step_ms=100"}));
-        e.h->send(gen("b", prompt_of(64, 9), 20));  // >= 2 s of steps: 21 at 100 ms
+        Live e(sets_for(dir, {read_set, "fake.step_ms=" + std::to_string(read_ms)}));
+        e.h->send(gen("b", prompt_of(64, 9), 20));  // >= 21 * read_ms of steps (12 reads in prefetch)
         REQUIRE(e.h->out().wait_for([](const Lines& out) { return !of(out, "progress", "b").empty(); }));
         const json fin = e.run(gen("f", f, 4));
         CHECK(e.close() == 0);
         const json c = cache_of(e.h->out().lines(), "f");
         CHECK(c.at("tier") == "ssd");
         CHECK(fin.at("cached_tokens") == end_point);
-        CHECK(c.at("restore_ms").get<double>() < 100);
+        CHECK(c.at("restore_ms").get<double>() < read_ms);
         CHECK(warnings(e.h->err().lines(), "prompt_cache_read_failed").empty());
     }
 
