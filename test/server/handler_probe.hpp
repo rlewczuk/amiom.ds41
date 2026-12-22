@@ -47,6 +47,10 @@ struct Probe {
         std::unique_lock<std::mutex> lock(mutex);
         return cv.wait_for(lock, slack(std::chrono::seconds(12)), [&] { return result.has_value(); });
     }
+    bool has_result() {
+        const std::lock_guard<std::mutex> lock(mutex);
+        return result.has_value();
+    }
     void reset() {
         const std::lock_guard<std::mutex> lock(mutex);
         entered = false;

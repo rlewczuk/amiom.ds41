@@ -228,7 +228,7 @@ TEST_SUITE("http") {
             const double waited = seconds_since(t0);
             CHECK(waited >= 0.19);
             CHECK(waited < slack_s(1.0));
-            CHECK_FALSE(probe.result.has_value());
+            CHECK_FALSE(probe.has_result());
             const auto t1 = Clock::now();
             f.server().close_all();
             CHECK(seconds_since(t1) < slack_s(1.0));
