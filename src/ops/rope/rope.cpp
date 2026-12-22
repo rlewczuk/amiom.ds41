@@ -272,6 +272,57 @@ void dispatch_rope(
 
 }  // namespace
 
+void fill_rope_cos_sin_host(
+    std::size_t start_pos, std::size_t end_pos, const RopeTableConfig& cfg, std::span<float> out) {
+    detail::validate_rope_config(cfg);
+    if (end_pos < start_pos) {
+        throw std::invalid_argument(
+            "amiom::ops::fill_rope_cos_sin_host: end_pos (" + std::to_string(end_pos) + ") must be >= start_pos (" +
+            std::to_string(start_pos) + ")");
+    }
+    const std::size_t rows = end_pos - start_pos;
+    if (rows > std::numeric_limits<std::size_t>::max() / cfg.rope_dim) {
+        throw std::invalid_argument("amiom::ops::fill_rope_cos_sin_host: table size overflows size_t");
+    }
+    if (out.size() != rows * cfg.rope_dim) {
+        throw std::invalid_argument(
+            "amiom::ops::fill_rope_cos_sin_host: output size (" + std::to_string(out.size()) +
+            ") != " + std::to_string(rows * cfg.rope_dim));
+    }
+
+    const std::size_t half = cfg.rope_dim / 2u;
+    const double dim_d = static_cast<double>(cfg.rope_dim);
+    double yarn_low = 0.0;
+    double yarn_high = 0.0;
+    if (cfg.original_seq_len > 0u) {
+        constexpr double kTwoPi = 2.0 * std::numbers::pi;
+        const double log_base = std::log(cfg.base);
+        const double orig_d = static_cast<double>(cfg.original_seq_len);
+        const auto corrected_dim = [&](double rot) {
+            return dim_d * std::log(orig_d / (rot * kTwoPi)) / (2.0 * log_base);
+        };
+        yarn_low = std::max(std::floor(corrected_dim(cfg.beta_fast)), 0.0);
+        yarn_high = std::min(std::ceil(corrected_dim(cfg.beta_slow)), static_cast<double>(cfg.rope_dim - 1u));
+    }
+
+    const double yarn_denom = std::max(yarn_high - yarn_low, 1e-3);
+    for (std::size_t i = 0; i < half; ++i) {
+        double freq = 1.0 / std::pow(cfg.base, static_cast<double>(2u * i) / dim_d);
+        if (cfg.original_seq_len > 0u) {
+            const double ramp = std::clamp((static_cast<double>(i) - yarn_low) / yarn_denom, 0.0, 1.0);
+            const double smooth = 1.0 - ramp;
+            freq = (freq / cfg.factor) * (1.0 - smooth) + freq * smooth;
+        }
+        for (std::size_t r = 0; r < rows; ++r) {
+            const double pos = static_cast<double>(start_pos + r);
+            const double angle = pos * freq;
+            float* row_out = out.data() + r * cfg.rope_dim;
+            row_out[i] = static_cast<float>(std::cos(angle));
+            row_out[half + i] = static_cast<float>(std::sin(angle));
+        }
+    }
+}
+
 std::vector<float> build_rope_cos_sin_host(std::size_t start_pos, std::size_t end_pos, const RopeTableConfig& cfg) {
     detail::validate_rope_config(cfg);
     if (end_pos < start_pos) {
@@ -286,41 +337,8 @@ std::vector<float> build_rope_cos_sin_host(std::size_t start_pos, std::size_t en
     if (rows > std::numeric_limits<std::size_t>::max() / cfg.rope_dim) {
         throw std::invalid_argument("amiom::ops::build_rope_cos_sin_host: table size overflows size_t");
     }
-
-    const std::size_t half = cfg.rope_dim / 2u;
-    const double dim_d = static_cast<double>(cfg.rope_dim);
-    std::vector<double> freqs(half);
-    for (std::size_t i = 0; i < half; ++i) {
-        freqs[i] = 1.0 / std::pow(cfg.base, static_cast<double>(2u * i) / dim_d);
-    }
-
-    if (cfg.original_seq_len > 0u) {
-        constexpr double kTwoPi = 2.0 * std::numbers::pi;
-        const double log_base = std::log(cfg.base);
-        const double orig_d = static_cast<double>(cfg.original_seq_len);
-        const auto corrected_dim = [&](double rot) {
-            return dim_d * std::log(orig_d / (rot * kTwoPi)) / (2.0 * log_base);
-        };
-        const double low = std::max(std::floor(corrected_dim(cfg.beta_fast)), 0.0);
-        const double high = std::min(std::ceil(corrected_dim(cfg.beta_slow)), static_cast<double>(cfg.rope_dim - 1u));
-        const double denom = std::max(high - low, 1e-3);
-        for (std::size_t i = 0; i < half; ++i) {
-            const double ramp = std::clamp((static_cast<double>(i) - low) / denom, 0.0, 1.0);
-            const double smooth = 1.0 - ramp;
-            freqs[i] = (freqs[i] / cfg.factor) * (1.0 - smooth) + freqs[i] * smooth;
-        }
-    }
-
     std::vector<float> table(rows * cfg.rope_dim);
-    for (std::size_t r = 0; r < rows; ++r) {
-        const double pos = static_cast<double>(start_pos + r);
-        float* row_out = table.data() + r * cfg.rope_dim;
-        for (std::size_t i = 0; i < half; ++i) {
-            const double angle = pos * freqs[i];
-            row_out[i] = static_cast<float>(std::cos(angle));
-            row_out[half + i] = static_cast<float>(std::sin(angle));
-        }
-    }
+    fill_rope_cos_sin_host(start_pos, end_pos, cfg, std::span<float>{table.data(), table.size()});
     return table;
 }
 

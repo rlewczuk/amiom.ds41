@@ -224,6 +224,47 @@ def _cmd_teacher(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_dspark(args: argparse.Namespace) -> int:
+    from amiom_golden import dspark, weights
+
+    data_dir = Path(args.data_dir)
+    ckpt = Path(args.checkpoint_dir)
+    prompts_map, prompts_sha = dspark.read_prompts(data_dir)
+    names = [s.strip() for s in args.prompts.split(",") if s.strip()]
+    for name in names:
+        if name not in prompts_map:
+            raise ValueError(f"unknown dspark prompt {name!r}; known: {', '.join(sorted(prompts_map))}")
+    selfcheck_summary = None
+    if args.selfcheck_json:
+        selfcheck_summary = json.loads(Path(args.selfcheck_json).read_text(encoding="utf-8"))
+    prov = _provenance(ckpt, device=args.device, fp32_matmul=args.fp32_matmul)
+    source = weights.CheckpointSource(ckpt, cache_dense_cpu=False)
+    try:
+        for name in names:
+            final = dspark.dspark_root(data_dir) / name
+            if final.exists() and not args.force:
+                print(f"[dspark] skipping existing set {name}", flush=True)
+                continue
+            ids = [int(x) for x in prompts_map[name]["ids"]]
+            t0 = time.monotonic()
+            out = dspark.capture_set(
+                source,
+                data_dir,
+                name,
+                ids,
+                device=args.device,
+                fp32_matmul=args.fp32_matmul,
+                force=args.force,
+                provenance=prov,
+                prompts_sha256=prompts_sha,
+                selfcheck_summary=selfcheck_summary,
+            )
+            print(f"[dspark] finished {name} -> {out} in {time.monotonic() - t0:.1f}s", flush=True)
+    finally:
+        source.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="amiom-golden", description="DeepSeek-V4.1-Flash-1214 golden & Teacher tool")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -266,6 +307,16 @@ def main(argv: list[str] | None = None) -> int:
     p_tch.add_argument("--selfcheck-json", default=None)
     p_tch.add_argument("--force", action="store_true")
     p_tch.set_defaults(func=_cmd_teacher)
+
+    p_dsp = sub.add_parser("dspark", help="Capture offline 1214 DSpark draft reference sets (s1,s2,c1)")
+    p_dsp.add_argument("--data-dir", default="/v/data1/amiom")
+    p_dsp.add_argument("--checkpoint-dir", default=str(upstream.DEFAULT_CHECKPOINT_DIR))
+    p_dsp.add_argument("--prompts", default="s1,s2,c1")
+    p_dsp.add_argument("--device", default="cuda")
+    p_dsp.add_argument("--fp32-matmul", action="store_true")
+    p_dsp.add_argument("--selfcheck-json", default=None)
+    p_dsp.add_argument("--force", action="store_true")
+    p_dsp.set_defaults(func=_cmd_dspark)
 
     ns = parser.parse_args(argv)
     return int(ns.func(ns))

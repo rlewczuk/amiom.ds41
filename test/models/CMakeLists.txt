@@ -79,6 +79,39 @@ amiom_add_test(
     NEEDS AMIOM_MODEL
 )
 
+add_executable(test_dspark_forward
+    test_dspark_forward.cpp
+)
+
+target_include_directories(test_dspark_forward
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+        ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_link_libraries(test_dspark_forward
+    PRIVATE
+        amiom_test_main
+        amiom_deepseek_model
+)
+
+amiom_add_test(NAME host_dspark_forward COMMAND test_dspark_forward --test-suite=host LABEL host)
+amiom_add_test(NAME device_dspark_forward COMMAND test_dspark_forward --test-suite=device LABEL device GPUS 1)
+# Manual 4-GPU 1214 DSpark golden parity check on gpu4 (embedded + standalone BF16/Q8_0):
+#   scripts/device-run --all-gpus --ram --timeout 3600 -- env \
+#     AMIOM_MODEL=/v/data1/amiom/models/deepseek-v4.1-flash-1214-mxfp4/deepseek-v4.1-flash-1214-mxfp4-00001-of-00003.gguf \
+#     AMIOM_DATA_DIR=/v/data1/amiom \
+#     build/test/models/test_dspark_forward --test-suite=model
+amiom_add_test(
+    NAME model_dspark_golden_1214
+    COMMAND test_dspark_forward --test-suite=model
+    LABEL model
+    GPUS 4
+    LOCKS ram
+    NEEDS AMIOM_MODEL AMIOM_DATA_DIR
+)
+
 add_executable(test_kv_cache
     test_kv_cache.cpp
 )

@@ -22,6 +22,20 @@ EXPECTED_MODEL_SETS: dict[str, tuple[int, int]] = {
 EXPECTED_MODEL_LAYERS = list(range(40))
 EXPECTED_TEACHER_SEGMENTS = ("code", "docs", "english", "multilingual", "agent")
 TEACHER_FIELDS = 72
+EXPECTED_DSPARK_SETS = ("s1", "s2", "c1")
+DSPARK_TENSOR_KEYS = {
+    "taps",
+    "main_x",
+    "stage.0.out",
+    "stage.1.out",
+    "stage.2.out",
+    "h_pre_norm",
+    "base_logits",
+    "markov_logits",
+    "draft_tokens",
+    "top2_margins",
+    "conf_logits",
+}
 
 
 class VerifyError(RuntimeError):
@@ -134,6 +148,52 @@ def _check_tsv(path: Path, expected_min_rows: int, exact: bool, problems: list[s
     elif not exact and count < expected_min_rows:
         problems.append(f"{path}: expected >= {expected_min_rows} rows, got {count}")
     return count
+
+
+def verify_dspark_tree(root: Path | str, *, expected_sets: tuple[str, ...] = EXPECTED_DSPARK_SETS) -> int:
+    """Verify `<root>/SHA256SUMS`, read-only set dirs, manifests, and dspark.safetensors headers."""
+    p = Path(root)
+    if not p.is_dir():
+        raise VerifyError(f"{p}: missing directory")
+    problems: list[str] = []
+    _verify_sums_and_perms(p, root_must_be_ro=False, problems=problems)
+    checked = 0
+    for name in expected_sets:
+        sdir = p / name
+        weights_path = sdir / "dspark.safetensors"
+        man_path = sdir / "manifest.json"
+        if not sdir.is_dir():
+            problems.append(f"{sdir}: missing set directory")
+            continue
+        if not weights_path.is_file():
+            problems.append(f"{weights_path}: missing")
+            continue
+        if not man_path.is_file():
+            problems.append(f"{man_path}: missing")
+            continue
+        try:
+            manifest = json.loads(man_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            problems.append(f"{man_path}: invalid JSON ({exc})")
+            continue
+        prompt = manifest.get("prompt", {})
+        for field in ("name", "n_tokens", "context_rows", "anchor_token", "anchor_pos"):
+            if field not in prompt:
+                problems.append(f"{man_path}: missing prompt.{field}")
+        if manifest.get("deterministic_repeat") is not True and name == "s1":
+            problems.append(f"{man_path}: s1 deterministic_repeat is not true")
+        header = _read_safetensors_header(weights_path)
+        keys = {k for k in header if k != "__metadata__"}
+        missing = DSPARK_TENSOR_KEYS - keys
+        extra = keys - DSPARK_TENSOR_KEYS
+        if missing:
+            problems.append(f"{weights_path}: missing tensors {sorted(missing)}")
+        if extra:
+            problems.append(f"{weights_path}: unexpected tensors {sorted(extra)}")
+        checked += 1
+    if problems:
+        raise VerifyError(f"{p}:\n  " + "\n  ".join(problems))
+    return checked
 
 
 def verify_all(data_dir: Path | str) -> dict:
@@ -276,6 +336,14 @@ def verify_all(data_dir: Path | str) -> dict:
         if shared_256k != 0:
             problems.append(f"{c256_ids_path}: {shared_256k} shared 13-grams with calibration/ids.u32")
 
+    dspark_sets = 0
+    dspark_dir = root / "refdata" / "dspark-1214"
+    if dspark_dir.is_dir():
+        try:
+            dspark_sets = verify_dspark_tree(dspark_dir)
+        except VerifyError as exc:
+            problems.append(str(exc))
+
     if problems:
         raise VerifyError(f"{root}:\n  " + "\n  ".join(problems))
 
@@ -287,4 +355,5 @@ def verify_all(data_dir: Path | str) -> dict:
         "teacher_256k_rows": rows_256k,
         "shared_13grams_5k": shared_5k,
         "shared_13grams_256k": shared_256k,
+        "dspark_1214_sets_verified": dspark_sets,
     }

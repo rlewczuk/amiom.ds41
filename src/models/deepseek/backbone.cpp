@@ -1618,6 +1618,7 @@ void Backbone::forward_step(
 
 void Backbone::lm_head_forward(
     std::span<const Tensor> normed_hidden_per_rank, const HeadOutputs& out, BackboneStepBuffers& bufs) const {
+    impl_->lm_head_forward_calls.fetch_add(1u, std::memory_order_relaxed);
     if (!bufs.state) {
         throw std::invalid_argument("Backbone::lm_head_forward: bufs is uninitialized");
     }

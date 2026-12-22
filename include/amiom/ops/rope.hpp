@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <span>
 #include <vector>
 
 #include "amiom/device.hpp"
@@ -46,6 +47,10 @@ struct RopeTableConfig {
 
 [[nodiscard]] std::vector<float> build_rope_cos_sin_host(
     std::size_t start_pos, std::size_t end_pos, const RopeTableConfig& cfg);
+
+// Fill a caller-owned [end_pos - start_pos, cfg.rope_dim] row-major table without heap allocation.
+void fill_rope_cos_sin_host(
+    std::size_t start_pos, std::size_t end_pos, const RopeTableConfig& cfg, std::span<float> out);
 
 [[nodiscard]] Tensor build_rope_cos_sin(
     std::size_t max_pos, const RopeTableConfig& cfg, Device& device, Stream* stream = nullptr);

@@ -290,20 +290,34 @@ void run_dense_linear_op(
     const Tensor& a_bf16,
     const DenseMatrixWeight& w,
     Tensor& out,
-    RankStepBuffers& rb,
+    Tensor& act_fp8_codes,
+    Tensor& act_fp8_scales,
+    Tensor& moe_ws,
+    Tensor& linear_ws,
     Stream& stream) {
     if (w.kind == DenseMatrixWeight::Kind::Fp8) {
         const std::size_t rows = a_unrounded.shape()[0];
         const std::size_t k = a_unrounded.shape()[1];
-        Tensor codes = rb.act_fp8_codes.view(0u, Shape{rows, k}, DataType::F8_E4M3);
-        Tensor scales = rb.act_fp8_scales.view(0u, Shape{rows, k / 32u}, DataType::U8);
+        Tensor codes = act_fp8_codes.view(0u, Shape{rows, k}, DataType::F8_E4M3);
+        Tensor scales = act_fp8_scales.view(0u, Shape{rows, k / 32u}, DataType::U8);
         ops::quantize_activations(a_unrounded, ops::RoundingMode::Fp8E8m0, 32u, codes, scales, &stream);
         ops::linear_fp8(codes, scales, w.fp8.codes, w.fp8.scales, out, &stream);
     } else if (w.kind == DenseMatrixWeight::Kind::GgmlQuant) {
-        ops::quant_gemm(a_unrounded, w.raw, out, &rb.moe_ws, &stream);
+        ops::quant_gemm(a_unrounded, w.raw, out, &moe_ws, &stream);
     } else {
-        ops::linear(a_bf16, w.raw, out, &stream, &rb.linear_ws);
+        ops::linear(a_bf16, w.raw, out, &stream, &linear_ws);
     }
+}
+
+void run_dense_linear_op(
+    const Tensor& a_unrounded,
+    const Tensor& a_bf16,
+    const DenseMatrixWeight& w,
+    Tensor& out,
+    RankStepBuffers& rb,
+    Stream& stream) {
+    run_dense_linear_op(
+        a_unrounded, a_bf16, w, out, rb.act_fp8_codes, rb.act_fp8_scales, rb.moe_ws, rb.linear_ws, stream);
 }
 
 void run_p2p_ar_all_ranks(

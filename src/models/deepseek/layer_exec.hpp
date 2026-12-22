@@ -22,6 +22,17 @@ void run_dense_linear_op(
     RankStepBuffers& rb,
     Stream& stream);
 
+void run_dense_linear_op(
+    const Tensor& a_unrounded,
+    const Tensor& a_bf16,
+    const DenseMatrixWeight& w,
+    Tensor& out,
+    Tensor& act_fp8_codes,
+    Tensor& act_fp8_scales,
+    Tensor& moe_ws,
+    Tensor& linear_ws,
+    Stream& stream);
+
 void run_p2p_ar_all_ranks(
     BackboneStepBuffers::State& st,
     int world_size,

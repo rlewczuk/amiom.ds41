@@ -231,8 +231,10 @@ class NgramHash:
 # --- Model math primitives
 
 
-def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    dtype = x.dtype
+def rms_norm(
+    x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype | None = None
+) -> torch.Tensor:
+    dtype = x.dtype if out_dtype is None else out_dtype
     xf = x.float()
     var = xf.square().mean(-1, keepdim=True)
     xf = xf * torch.rsqrt(var + eps)
@@ -353,9 +355,15 @@ def hc_pre(x: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
     return y.to(x.dtype)
 
 
-def hc_post(x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
+def hc_post(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
     y = post.unsqueeze(-1) * x.unsqueeze(-2) + torch.sum(comb.unsqueeze(-1) * residual.unsqueeze(-2), dim=2)
-    return y.type_as(x)
+    return y.type_as(x) if out_dtype is None else y.to(out_dtype)
 
 
 def _apply_swiglu(

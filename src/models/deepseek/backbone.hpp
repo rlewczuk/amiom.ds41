@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -347,6 +348,7 @@ struct BackboneImpl {
         std::vector<Tensor> comp_wgate_f32;
     };
     std::vector<RankRuntime> ranks;
+    mutable std::atomic<std::uint64_t> lm_head_forward_calls{0};
 };
 
 struct BackboneAccess {
