@@ -190,11 +190,14 @@ void bf16_row_to_f32(std::span<const std::uint16_t> src, std::span<float> dst) {
     }
 }
 
-std::vector<std::int32_t> decode_buckets_for(std::int32_t max_sessions) {
+std::vector<std::int32_t> decode_buckets_for(std::int32_t max_sessions, std::int32_t min_decode_bucket = 0) {
     std::vector<std::int32_t> buckets{1, 2, 4, 8, 16, 24, 32, 48};
     const std::int32_t min_top = std::max<std::int32_t>(16, max_sessions);
     while (buckets.size() > 1 && buckets.back() > std::max<std::int32_t>(48, min_top)) {
         buckets.pop_back();
+    }
+    if (min_decode_bucket > 0) {
+        std::erase_if(buckets, [min_decode_bucket](std::int32_t b) { return b < min_decode_bucket; });
     }
     return buckets;
 }
@@ -247,7 +250,8 @@ struct DeviceBackend::Impl {
     };
 
     Notices& notices;
-    bool reproducible = false;
+    bool deterministic_exec = false;
+    std::int32_t min_decode_bucket = 0;
     bool prefill_layer_skip = false;
     std::uint32_t prefill_keep_tokens = 2560;
     bool moe_host_fill = true;
@@ -326,7 +330,8 @@ struct DeviceBackend::Impl {
     bool initial_loaded = false;
 
     Impl(const Config& cfg, Notices& n) : notices(n) {
-        reproducible = cfg.get_bool("reproducible");
+        deterministic_exec = cfg.get_bool("reproducible") || cfg.get_bool("deterministic_exec");
+        min_decode_bucket = static_cast<std::int32_t>(cfg.get_int("graph.min_decode_bucket"));
         prefill_layer_skip = cfg.get_bool("prefill.layer_skip");
         prefill_keep_tokens = static_cast<std::uint32_t>(cfg.get_int("prefill.keep_tokens"));
         moe_host_fill = cfg.get_bool("moe.host_fill");
@@ -421,7 +426,7 @@ struct DeviceBackend::Impl {
             popts.experts = static_cast<std::uint16_t>(args.n_routed_experts);
             popts.k = static_cast<std::uint32_t>(args.n_activated_experts);
             popts.read_only = cfg.placement().profile.read_only;
-            popts.shipped_only = cfg.placement().profile.shipped_only || reproducible;
+            popts.shipped_only = cfg.placement().profile.shipped_only || deterministic_exec;
             if (is_full_1214) {
                 if (!cfg.placement().profile.shipped.empty()) {
                     popts.shipped = cfg.placement().profile.shipped;
@@ -452,7 +457,7 @@ struct DeviceBackend::Impl {
             dspark_cfg.modeled_base_ms = static_cast<float>(cfg.get_number("dspark.modeled_base_ms"));
             dspark_cfg.modeled_row_ms = static_cast<float>(cfg.get_number("dspark.modeled_row_ms"));
             dspark_cfg.sampled_accept_scale = static_cast<float>(cfg.get_number("dspark.sampled_accept_scale"));
-            dspark_cfg.decode_buckets = decode_buckets_for(running_sessions);
+            dspark_cfg.decode_buckets = decode_buckets_for(running_sessions, min_decode_bucket);
         } catch (const std::exception& e) {
             throw DeviceError(std::string("dspark: ") + e.what());
         }
@@ -562,7 +567,7 @@ struct DeviceBackend::Impl {
                 lin,
                 [this](int rows) { return host_form->scratch_bytes(rows); },
                 *profile,
-                !(reproducible && running_sessions > 1));
+                !(deterministic_exec && running_sessions > 1));
             sweep_tokens = host_ledger.sweep_tokens;
             lin.sweep_tokens = host_ledger.sweep_tokens;
             lin.host_form_scratch = host_form->scratch_bytes(host_ledger.sweep_tokens);
@@ -607,7 +612,7 @@ struct DeviceBackend::Impl {
                 pcfg.hysteresis.short_prompt_bypass_tokens =
                     static_cast<int>(cfg.get_int("prefill.short_prompt_bypass_tokens"));
             }
-            if (reproducible) {
+            if (deterministic_exec) {
                 pcfg.policy = "static";
             }
             policy = placement::make_policy(pcfg);
@@ -626,8 +631,8 @@ struct DeviceBackend::Impl {
                     placement::CardBudget{.cache_bytes = card_expert_budget, .slot_bytes = layer_slot_bytes});
             }
             const placement::WarmStartConfig wsc{
-                .pin_massive = is_full_1214, .uniform_slots = false, .keep_spare = !reproducible};
-            if (reproducible) {
+                .pin_massive = is_full_1214, .uniform_slots = false, .keep_spare = !deterministic_exec};
+            if (deterministic_exec) {
                 initial_placement = policy->initial(budgets, *profile);
             } else {
                 initial_placement = policy->initial(budgets, *profile, wsc);
@@ -770,7 +775,7 @@ struct DeviceBackend::Impl {
 
             cache::ExpertCacheConfig eccfg;
             eccfg.promotion_chunk_bytes = static_cast<std::size_t>(cfg.get_int("cache.promotion_chunk_kib")) << 10;
-            eccfg.enable_d2h_demotion = !reproducible;
+            eccfg.enable_d2h_demotion = !deterministic_exec;
             eccfg.copies_feed_promotions = host_form->copies_feed_promotions();
             // HysteresisPolicy owns exclusive Host GC via Decisions::host_evict; avoid double-evicting on commit.
             eccfg.gc_duplicates_on_commit = false;
@@ -781,7 +786,7 @@ struct DeviceBackend::Impl {
                 device_ptrs, weights->expert_slots, host_cache.get(), reader.get(), pacing_gate, eccfg, expert_records);
 
             vram_loan = std::make_unique<cache::VramLoanManager>(cache::VramLoanConfig{
-                .enabled = !reproducible && cfg.get_bool("vram_loan.enabled"),
+                .enabled = !deterministic_exec && cfg.get_bool("vram_loan.enabled"),
                 .hysteresis = static_cast<float>(cfg.get_number("vram_loan.hysteresis")),
                 .min_gain = static_cast<float>(cfg.get_number("vram_loan.min_gain"))});
 
@@ -790,7 +795,7 @@ struct DeviceBackend::Impl {
             hdcfg.spin_us = static_cast<int>(cfg.get_int("host.spin_us"));
             hdcfg.worker_cpus = cfg.get_cpus("host.cpus");
             hdcfg.h2d_saturation_queue_us = cfg.get_number("hybrid.h2d_saturation_queue_us");
-            hdcfg.deterministic_reduce = reproducible;
+            hdcfg.deterministic_reduce = deterministic_exec;
             hdcfg.step_progress = [this] { notices.step_progress(); };
             // Step Thread is already pinned to threads.step_cpu by app/main.cpp; temporarily expand
             // the calling thread's affinity with host.cpus so ThreadPool can validate and pin workers.
@@ -825,7 +830,7 @@ struct DeviceBackend::Impl {
         try {
             backbone = std::make_unique<model::Backbone>(*weights, static_cast<std::size_t>(context_length));
             model::GraphBucketConfig gcfg;
-            gcfg.decode_buckets = decode_buckets_for(running_sessions);
+            gcfg.decode_buckets = decode_buckets_for(running_sessions, min_decode_bucket);
             gcfg.prefill_buckets = prefill_buckets_for(chunk_tokens);
             gcfg.enable_graphs = true;
             gcfg.max_decode_logit_rows = static_cast<std::size_t>(gcfg.decode_buckets.back());
@@ -852,7 +857,7 @@ struct DeviceBackend::Impl {
             scfg.max_prefill_chunk_tokens = gcfg.prefill_buckets.back();
             scfg.decode_buckets = gcfg.decode_buckets;
             scfg.prefill_buckets = gcfg.prefill_buckets;
-            scfg.reproducible_mode = reproducible;
+            scfg.reproducible_mode = deterministic_exec;
             scheduler = std::make_unique<MultiSessionScheduler>(scfg);
             runner = std::make_unique<MultiSessionRunner>(*scheduler, *graph_runner, *kv);
         } catch (const std::exception& e) {
@@ -1171,7 +1176,7 @@ void DeviceBackend::load_initial_experts(bool wait) {
         if (start_host) {
             impl_->host_cache->wait_fill();
         }
-        if (impl_->reproducible) {
+        if (impl_->deterministic_exec) {
             impl_->expert_cache->freeze();
         }
     }

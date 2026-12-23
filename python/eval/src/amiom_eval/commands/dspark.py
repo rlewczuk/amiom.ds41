@@ -81,64 +81,108 @@ def _run_concurrent_batch(client: EngineClient, concurrency: int, prompt: str, m
     }
 
 
+def _caller_set_keys(args: argparse.Namespace) -> set[str]:
+    return {kv.partition("=")[0].strip() for kv in (args.sets or [])}
+
+
+def _card_expert_cache_mib(memory_ledger: dict[str, Any] | None) -> int | None:
+    if not isinstance(memory_ledger, dict):
+        return None
+    vram = memory_ledger.get("vram")
+    if not isinstance(vram, dict):
+        return None
+    raw = vram.get("card_expert_cache")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:
+        return None
+    return int(raw) // (1024 * 1024)
+
+
 def run_dspark(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     concurrencies = [int(x.strip()) for x in str(args.concurrencies).split(",") if x.strip()]
     max_c = max(concurrencies) if concurrencies else 1
-    extra_sets = [f"sessions={max_c}"]
-    if args.min_p is not None:
-        extra_sets.append(f"sampling.min_p={args.min_p}")
+    drafter_on = args.drafter if (args.drafter and args.drafter != "off") else "embedded"
+    min_p_sets = [f"sampling.min_p={args.min_p}"] if args.min_p is not None else []
 
-    # 1. Drafter ON (embedded or explicit path)
-    opts_on = engine_options_from_args(args, extra_sets=extra_sets)
-    opts_on.drafter = args.drafter if (args.drafter and args.drafter != "off") else "embedded"
-    with EngineClient(opts_on) as c_on:
-        g_on = c_on.generate(req_id="greedy_on", text=args.prompt, max_tokens=args.max_tokens, temperature=0.0)
-        s_on = c_on.generate(
+    # 1. Dedicated parity runs: deterministic execution + decode-bucket floor (8) + single session.
+    parity_on_sets = ["sessions=1", "deterministic_exec=true", "graph.min_decode_bucket=8", *min_p_sets]
+    opts_parity_on = engine_options_from_args(args, extra_sets=parity_on_sets)
+    opts_parity_on.drafter = drafter_on
+    with EngineClient(opts_parity_on) as c_parity_on:
+        g_on = c_parity_on.generate(req_id="greedy_on", text=args.prompt, max_tokens=args.max_tokens, temperature=0.0)
+        s_on = c_parity_on.generate(
             req_id="stoch_on",
             text=args.prompt,
             max_tokens=args.max_tokens,
             temperature=args.temperature,
             top_p=args.top_p,
+            top_k=args.top_k,
             seed=args.seed,
         )
-        tool_info: dict[str, Any] = {"skipped": bool(args.skip_tool_check)}
-        tool_ok = True
-        if not args.skip_tool_check:
-            tr = c_on.generate(
-                req_id="tool_trim",
-                text=args.prompt,
-                max_tokens=max(8, args.max_tokens),
-                temperature=0.0,
-                grammar=SIMPLE_JSON_GRAMMAR,
-            )
-            fin = tr["final"]
-            dspark_stats = (fin.get("stats") or {}).get("dspark") or {}
-            tool_ok = fin.get("finish_reason") != "error"
-            tool_info = {
-                "skipped": False,
-                "finish_reason": fin.get("finish_reason"),
-                "completion_tokens": fin.get("completion_tokens", 0),
-                "accepted_tokens": dspark_stats.get("accepted_tokens", 0),
-                "draft_len": dspark_stats.get("draft_len", 0),
-                "gate_reason": dspark_stats.get("gate_reason", "DisabledByConfig"),
-            }
-        sweep_on = {c: _run_concurrent_batch(c_on, c, args.prompt, max(4, args.max_tokens), "on") for c in concurrencies}
-        memory_ledger = c_on.memory_ledger
+        memory_ledger = c_parity_on.memory_ledger
 
-    # 2. Drafter OFF
-    opts_off = engine_options_from_args(args, extra_sets=extra_sets)
-    opts_off.drafter = "off"
-    with EngineClient(opts_off) as c_off:
-        g_off = c_off.generate(req_id="greedy_off", text=args.prompt, max_tokens=args.max_tokens, temperature=0.0)
-        s_off = c_off.generate(
+    parity_off_sets = list(parity_on_sets)
+    if not args.fake_backend and "cache.budget_mib" not in _caller_set_keys(args):
+        budget_mib = _card_expert_cache_mib(memory_ledger)
+        if budget_mib is not None:
+            parity_off_sets.append(f"cache.budget_mib={budget_mib}")
+
+    opts_parity_off = engine_options_from_args(args, extra_sets=parity_off_sets)
+    opts_parity_off.drafter = "off"
+    with EngineClient(opts_parity_off) as c_parity_off:
+        g_off = c_parity_off.generate(req_id="greedy_off", text=args.prompt, max_tokens=args.max_tokens, temperature=0.0)
+        s_off = c_parity_off.generate(
             req_id="stoch_off",
             text=args.prompt,
             max_tokens=args.max_tokens,
             temperature=args.temperature,
             top_p=args.top_p,
+            top_k=args.top_k,
             seed=args.seed,
         )
-        sweep_off = {c: _run_concurrent_batch(c_off, c, args.prompt, max(4, args.max_tokens), "off") for c in concurrencies}
+
+    # 2. Separate production-settings runs for GBNF/tool check and C1..C16 concurrency gating sweeps.
+    sweep_sets = [f"sessions={max_c}", *min_p_sets]
+    tool_info: dict[str, Any] = {"skipped": bool(args.skip_tool_check)}
+    tool_ok = True
+    sweep_on: dict[int, dict[str, Any]] = {}
+    sweep_off: dict[int, dict[str, Any]] = {}
+
+    if concurrencies or not args.skip_tool_check:
+        opts_sweep_on = engine_options_from_args(args, extra_sets=sweep_sets)
+        opts_sweep_on.drafter = drafter_on
+        with EngineClient(opts_sweep_on) as c_sweep_on:
+            if not args.skip_tool_check:
+                tr = c_sweep_on.generate(
+                    req_id="tool_trim",
+                    text=args.prompt,
+                    max_tokens=max(8, args.max_tokens),
+                    temperature=0.0,
+                    grammar=SIMPLE_JSON_GRAMMAR,
+                )
+                fin = tr["final"]
+                dspark_stats = (fin.get("stats") or {}).get("dspark") or {}
+                tool_ok = fin.get("finish_reason") != "error"
+                tool_info = {
+                    "skipped": False,
+                    "finish_reason": fin.get("finish_reason"),
+                    "completion_tokens": fin.get("completion_tokens", 0),
+                    "accepted_tokens": dspark_stats.get("accepted_tokens", 0),
+                    "draft_len": dspark_stats.get("draft_len", 0),
+                    "gate_reason": dspark_stats.get("gate_reason", "DisabledByConfig"),
+                }
+            sweep_on = {
+                c: _run_concurrent_batch(c_sweep_on, c, args.prompt, max(4, args.max_tokens), "on")
+                for c in concurrencies
+            }
+
+    if concurrencies:
+        opts_sweep_off = engine_options_from_args(args, extra_sets=sweep_sets)
+        opts_sweep_off.drafter = "off"
+        with EngineClient(opts_sweep_off) as c_sweep_off:
+            sweep_off = {
+                c: _run_concurrent_batch(c_sweep_off, c, args.prompt, max(4, args.max_tokens), "off")
+                for c in concurrencies
+            }
 
     parity = evaluate_dspark_parity(
         greedy_on=_extract_token_ids(g_on),

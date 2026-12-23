@@ -92,6 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
     ds.add_argument("--seed", type=int, default=42, help="Seed for stochastic parity check")
     ds.add_argument("--temperature", type=float, default=0.7, help="Temperature for seeded stochastic check")
     ds.add_argument("--top-p", type=float, default=0.95, help="top_p for seeded stochastic check")
+    ds.add_argument("--top-k", type=int, default=40, help="top_k for seeded stochastic check")
     ds.add_argument("--min-p", type=float, default=None, help="Optional engine --set sampling.min_p value")
     ds.add_argument("--concurrencies", default="1,2,4,8,16", help="Comma-separated concurrencies to sweep")
     ds.add_argument("--skip-tool-check", action="store_true", help="Skip GBNF/tool Output Constraint trim check")

@@ -195,6 +195,7 @@ struct EngineState {
         chunk_tokens(config.get_int("prefill.chunk_tokens")),
         shared_chunk_tokens(config.get_int("prefill.shared_chunk_tokens")),
         reproducible(config.get_bool("reproducible")),
+        deterministic_exec(reproducible || config.get_bool("deterministic_exec")),
         writable(!config.placement().profile.read_only && !config.placement().profile.shipped_only),
         request_diag(config.get_string("log.level") != "warning"),
         breakdown(config.get_bool("perf.breakdown")),
@@ -238,7 +239,7 @@ struct EngineState {
     // silent for at most beat + step_timeout_ms, under the Liveness guarantee's step_timeout_ms + 30 s.
     const std::chrono::milliseconds beat;
     const std::int64_t chunk_tokens, shared_chunk_tokens;  // the shared size clamped to the chunk (Config::finish)
-    const bool reproducible, writable, request_diag, breakdown, sync_segments, layer_events;
+    const bool reproducible, deterministic_exec, writable, request_diag, breakdown, sync_segments, layer_events;
     const std::vector<int> aux_cpus;
     const prompt_cache::RetentionConfig retention;  // prompt_cache.ttl, orphan_ttl, min_tokens
     const std::string salt;                         // prompt_cache.salt
@@ -1338,7 +1339,7 @@ int serve(
     StepChooser chooser({
         .chunk = s.chunk_tokens,
         .shared = s.shared_chunk_tokens,
-        .always_shared = s.reproducible && s.sessions > 1,
+        .always_shared = s.deterministic_exec && s.sessions > 1,
         .sweep = info.sweep_tokens,
     });
     // prefill.layer_skip's tail, 0 with the key off: a chunk before it skips the source's FFN and the layers after
@@ -1788,7 +1789,7 @@ int Engine::run(Backend& backend, const Codec& codec) {
                     prompt_cache_ready->emplace("ssd", s.prompt_cache->ssd_ready());
                 }
             }
-            if (s.reproducible) {
+            if (s.deterministic_exec) {
                 s.warning("prompt_cache_reproducible", "outputs are reproducible for a given Prompt Cache state");
             }
         }
@@ -1830,7 +1831,7 @@ int Engine::run(Backend& backend, const Codec& codec) {
                                                : std::nullopt,
                     .vram_mib = std::move(vram_mib)});
         };
-        if (s.reproducible) {
+        if (s.deterministic_exec) {
             backend.load_initial_experts(true);
             ready();
         } else {

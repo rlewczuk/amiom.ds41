@@ -1187,6 +1187,40 @@ TEST_SUITE("requests") {
         CHECK(at("ready") != err.end());
     }
 
+    TEST_CASE(
+        "deterministic_exec without reproducible: preserves caller sampling, blocking load before ready, no save") {
+        EngineHarness h({"deterministic_exec=true", "fake.eos_after=-1"});
+        CHECK(h.config().get_bool("placement.profile.shipped_only"));
+        CHECK(h.config().source("placement.profile.shipped_only") == amiom::engine::Source::reproducible);
+        const Ids prompt = bytes("detexec");
+        const Sampling drawn{.temperature = 0.8f, .top_p = 0.95f, .top_k = 40, .seed = 5};
+        const Lines out = serve(
+            h,
+            {gen("a",
+                 {{"tokens", prompt},
+                  {"temperature", 0.8},
+                  {"top_p", 0.95},
+                  {"top_k", 40},
+                  {"seed", 5},
+                  {"max_tokens", 6}}),
+             gen("b", {{"tokens", prompt}, {"temperature", 0}, {"max_tokens", 6}})});
+        CHECK(token_ids(out, "a") == expected_ids(prompt, 6, drawn, -1));
+        CHECK(token_ids(out, "b") == expected_ids(prompt, 6, greedy, -1));
+        const json f = of(out, "final", "a")[0];
+        CHECK(f.at("seed") == 5);
+        CHECK(f.at("reproducible") == false);
+        const Lines err = h.err().lines();
+        CHECK(of(err, "warning").empty());
+        const auto rec = h.fake().record();
+        CHECK(rec.initial_loads == std::vector<bool>{true});
+        CHECK(rec.save_calls == 0);
+        const auto at = [&](std::string_view type) {
+            return std::find_if(err.begin(), err.end(), [&](const json& l) { return l.at("type") == type; });
+        };
+        CHECK(at("cache_loaded") < at("ready"));
+        CHECK(at("ready") != err.end());
+    }
+
     TEST_CASE("reproducible mode: penalties are kept, repeat, and alone give no sampling_overridden") {
         const Ids prompt = bytes("hello");
         REQUIRE(repeats(expected_ids(prompt, 32, greedy, -1)));

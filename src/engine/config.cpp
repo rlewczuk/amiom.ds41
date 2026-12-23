@@ -91,6 +91,8 @@ const std::vector<KeyDef>& engine_keys() {
         {"context_length", Kind::integer, 131072, 1},  // at most ModelLimits::max_context (Config::finish)
         {"sessions", Kind::integer, 1, 1, 16},
         {"reproducible", Kind::boolean, false},
+        {"deterministic_exec", Kind::boolean, false},
+        {"graph.min_decode_bucket", Kind::integer, 0, 0, 48},
         {"step_timeout_ms", Kind::integer, 120000, 1000},
         {"input.max_line_bytes",
          Kind::integer,
@@ -612,7 +614,8 @@ std::vector<std::string> inactive_skip_keys(const Config& c) {
 }
 
 bool reproducible_tier_inactive(const Config& c) {
-    return c.get_string("moe.reproducible_tier") == "host" && !c.get_bool("reproducible");
+    return c.get_string("moe.reproducible_tier") == "host" && !c.get_bool("reproducible") &&
+           !c.get_bool("deterministic_exec");
 }
 
 CpuTopology read_cpu_topology() {
@@ -988,7 +991,9 @@ void Config::finish() {
         entries_.at("moe.skip.min_keep").value.get<std::int64_t>(),
         entries_.at("moe.skip.substitute_top").value.get<std::int64_t>(),
         entries_.at("moe.skip.layer_thresholds").value.get<std::string>());
-    if (entries_.at("reproducible").value.get<bool>()) {
+    const bool deterministic_exec =
+        entries_.at("reproducible").value.get<bool>() || entries_.at("deterministic_exec").value.get<bool>();
+    if (deterministic_exec) {
         Entry& e = entries_.at("placement.profile.shipped_only");
         e.value = true;
         e.source = Source::reproducible;
@@ -1008,7 +1013,6 @@ void Config::finish() {
     // the chunk, so a default never becomes a config error.
     Entry& sweep_entry = entries_.at("prefill.sweep_tokens");
     const std::int64_t context = entries_.at("context_length").value.get<std::int64_t>();
-    const bool reproducible = entries_.at("reproducible").value.get<bool>();
     const std::int64_t sessions = entries_.at("sessions").value.get<std::int64_t>();
     // The KV sets fit dense::kMaxSessions whether or not the Prompt Cache is on, so the check is the config's alone.
     if (const std::int64_t extra = entries_.at("prompt_cache.device.sessions").value.get<std::int64_t>();
@@ -1018,7 +1022,7 @@ void Config::finish() {
             std::to_string(extra) + " with sessions " + std::to_string(sessions) +
                 ": sessions + prompt_cache.device.sessions must be at most 32");
     }
-    const auto error_of = [&](std::int64_t n) { return sweep_error(n, chunk, context, reproducible, sessions); };
+    const auto error_of = [&](std::int64_t n) { return sweep_error(n, chunk, context, deterministic_exec, sessions); };
     if (sweep_entry.source == Source::hardware && !sweep_entry.value.is_string() &&
         error_of(sweep_entry.value.get<std::int64_t>())) {
         sweep_entry.value = chunk;
@@ -1149,7 +1153,8 @@ std::vector<SsdDirKey> Config::prompt_cache_ssd_dirs() const {
 }
 
 bool prompt_cache_wanted(const Config& c) {
-    return c.prompt_cache_host_mib() != 0u && (!c.get_bool("reproducible") || c.get_bool("prompt_cache.reproducible"));
+    const bool det = c.get_bool("reproducible") || c.get_bool("deterministic_exec");
+    return c.prompt_cache_host_mib() != 0u && (!det || c.get_bool("prompt_cache.reproducible"));
 }
 
 std::int32_t kv_sets(const Config& c) {

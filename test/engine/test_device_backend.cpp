@@ -355,6 +355,114 @@ std::filesystem::path write_tiny_ds41_gguf(const std::filesystem::path& path) {
     return path;
 }
 
+// Writes a compact (< 1 MiB) standalone dflash GGUF matching write_tiny_ds41_gguf's geometry.
+std::filesystem::path write_tiny_dflash_gguf(const std::filesystem::path& path) {
+    constexpr std::size_t kVocab = 264;
+    constexpr std::size_t kDim = 64;
+    constexpr std::size_t kHeads = 2;
+    constexpr std::size_t kHeadDim = 512;
+    constexpr std::size_t kQLora = 32;
+    constexpr std::size_t kOGroups = 2;
+    constexpr std::size_t kOLora = 32;
+    constexpr std::size_t kGroupIn = (kHeads / kOGroups) * kHeadDim;  // 512
+    constexpr std::size_t kExperts = 4;
+    constexpr std::size_t kInter = 64;
+    constexpr std::size_t kMarkov = 16;
+    constexpr std::size_t kHcMult = 4;
+    constexpr std::size_t kHcMix = kHcMult * (kHcMult + 2u);  // 24
+
+    GgufWriter w;
+    w.add_string("general.architecture", "dflash");
+    w.add_u32("dflash.block_size", 5u);
+    w.add_u32("dflash.noise_token_id", 263u);
+    w.add_u32("dflash.markov_rank", static_cast<std::uint32_t>(kMarkov));
+    w.add_u32("dflash.expert_count", static_cast<std::uint32_t>(kExperts));
+    w.add_u32("dflash.expert_used_count", 2u);
+    const std::array<std::int32_t, 3> targets{37, 38, 39};
+    w.add_array_i32("dflash.target_layers", targets);
+
+    w.add_tensor("conf_proj.weight", Type::F32, {kDim + kMarkov, 1}, make_f32_payload(kDim + kMarkov, 0.2f));
+    w.add_tensor("enc.output_norm.weight", Type::F32, {kDim}, make_f32_payload(kDim, 1.0f));
+    w.add_tensor("fc.weight", Type::BF16, {3u * kDim, kDim}, make_bf16_payload(3u * kDim * kDim, 0.03f, 101));
+    w.add_tensor("markov_w1.weight", Type::BF16, {kMarkov, kVocab}, make_bf16_payload(kMarkov * kVocab, 0.03f, 102));
+    w.add_tensor("markov_w2.weight", Type::BF16, {kMarkov, kVocab}, make_bf16_payload(kMarkov * kVocab, 0.03f, 103));
+    w.add_tensor("output_norm.weight", Type::F32, {kDim}, make_f32_payload(kDim, 1.0f));
+
+    for (std::uint32_t s = 0; s < 3u; ++s) {
+        const std::string sp = "blk." + std::to_string(s) + ".";
+        const int seed = static_cast<int>(200u + s * 20u);
+        w.add_tensor(sp + "attn_norm.weight", Type::F32, {kDim}, make_f32_payload(kDim, 1.0f));
+        w.add_tensor(sp + "attn_q_a_norm.weight", Type::F32, {kQLora}, make_f32_payload(kQLora, 1.0f));
+        w.add_tensor(sp + "attn_kv_a_norm.weight", Type::F32, {kHeadDim}, make_f32_payload(kHeadDim, 1.0f));
+        w.add_tensor(sp + "attn_sinks.weight", Type::F32, {kHeads}, make_f32_payload(kHeads, 0.1f));
+        w.add_tensor(sp + "attn_q_a.weight", Type::BF16, {kDim, kQLora}, make_bf16_payload(kDim * kQLora, 0.03f, seed));
+        w.add_tensor(
+            sp + "attn_q_b.weight",
+            Type::BF16,
+            {kQLora, kHeads * kHeadDim},
+            make_bf16_payload(kQLora * kHeads * kHeadDim, 0.02f, seed + 1));
+        w.add_tensor(
+            sp + "attn_kv.weight", Type::BF16, {kDim, kHeadDim}, make_bf16_payload(kDim * kHeadDim, 0.03f, seed + 2));
+        w.add_tensor(
+            sp + "attn_output_a.weight",
+            Type::BF16,
+            {kGroupIn, kOGroups * kOLora},
+            make_bf16_payload(kGroupIn * kOGroups * kOLora, 0.02f, seed + 3));
+        w.add_tensor(
+            sp + "attn_output_b.weight",
+            Type::BF16,
+            {kOGroups * kOLora, kDim},
+            make_bf16_payload(kOGroups * kOLora * kDim, 0.03f, seed + 4));
+        w.add_tensor(sp + "ffn_norm.weight", Type::F32, {kDim}, make_f32_payload(kDim, 1.0f));
+        w.add_tensor(sp + "ffn_gate_inp.weight", Type::F32, {kDim, kExperts}, make_f32_payload(kDim * kExperts, 0.05f));
+        w.add_tensor(sp + "exp_probs_b.bias", Type::F32, {kExperts}, make_f32_payload(kExperts, 0.0f));
+        w.add_tensor(
+            sp + "ffn_gate_shexp.weight",
+            Type::BF16,
+            {kDim, kInter},
+            make_bf16_payload(kDim * kInter, 0.03f, seed + 5));
+        w.add_tensor(
+            sp + "ffn_up_shexp.weight", Type::BF16, {kDim, kInter}, make_bf16_payload(kDim * kInter, 0.03f, seed + 6));
+        w.add_tensor(
+            sp + "ffn_down_shexp.weight",
+            Type::BF16,
+            {kInter, kDim},
+            make_bf16_payload(kInter * kDim, 0.03f, seed + 7));
+        w.add_tensor(
+            sp + "hc_attn_fn.weight",
+            Type::F32,
+            {kHcMult * kDim, kHcMix},
+            make_f32_payload(kHcMult * kDim * kHcMix, 0.001f));
+        w.add_tensor(sp + "hc_attn_base.weight", Type::F32, {kHcMix}, make_f32_payload(kHcMix, 0.0f));
+        w.add_tensor(sp + "hc_attn_scale.weight", Type::F32, {3}, make_f32_payload(3, 0.01f));
+        w.add_tensor(
+            sp + "hc_ffn_fn.weight",
+            Type::F32,
+            {kHcMult * kDim, kHcMix},
+            make_f32_payload(kHcMult * kDim * kHcMix, 0.001f));
+        w.add_tensor(sp + "hc_ffn_base.weight", Type::F32, {kHcMix}, make_f32_payload(kHcMix, 0.0f));
+        w.add_tensor(sp + "hc_ffn_scale.weight", Type::F32, {3}, make_f32_payload(3, 0.01f));
+        w.add_tensor(
+            sp + "ffn_gate_exps.weight",
+            Type::MXFP4,
+            {kDim, kInter, kExperts},
+            make_mxfp4_payload(kInter, kDim, kExperts, seed + 8));
+        w.add_tensor(
+            sp + "ffn_up_exps.weight",
+            Type::MXFP4,
+            {kDim, kInter, kExperts},
+            make_mxfp4_payload(kInter, kDim, kExperts, seed + 9));
+        w.add_tensor(
+            sp + "ffn_down_exps.weight",
+            Type::MXFP4,
+            {kInter, kDim, kExperts},
+            make_mxfp4_payload(kDim, kInter, kExperts, seed + 10));
+    }
+
+    w.write(path);
+    return path;
+}
+
 Config make_1gpu_config(const std::filesystem::path& model_path, std::initializer_list<const char*> extra_sets = {}) {
     ConfigOptions opts;
     opts.fake = false;
@@ -892,5 +1000,143 @@ TEST_SUITE("device") {
             CHECK(busy_count >= 1);
             CHECK(final_ok == 1);
         }
+    }
+
+    TEST_CASE(
+        "DeviceBackend 1-GPU DSpark parity: deterministic_exec + graph.min_decode_bucket=8 bit-identical greedy and "
+        "seeded stochastic") {
+        TempDir dir;
+        const auto model_path = write_tiny_ds41_gguf(dir.root() / "tiny_ds41.gguf");
+        const auto dflash_path = write_tiny_dflash_gguf(dir.root() / "tiny_dflash.gguf");
+
+        auto run_parity = [&](const std::vector<std::string>& extra_sets) {
+            ConfigOptions opts;
+            opts.fake = false;
+            opts.model_env = model_path.string();
+            opts.host_model_env = "";
+            opts.engram_file_env = "";
+            Config cfg(opts);
+            cfg.apply_set("device.ids=[0]");
+            cfg.apply_set("context_length=512");
+            cfg.apply_set("prefill.chunk_tokens=64");
+            cfg.apply_set("prefill.shared_chunk_tokens=64");
+            cfg.apply_set("memory.cap_mib=4096");
+            cfg.apply_set("moe.host_fill=true");
+            for (const std::string& s : extra_sets) {
+                cfg.apply_set(s);
+            }
+            cfg.finish();
+
+            PipeInBuf in_buf;
+            std::istream in(&in_buf);
+            bool sent = false;
+            LineTriggerBuf out_buf([](std::string_view) {});
+            LineTriggerBuf err_buf([&](std::string_view line) {
+                if (!sent && line.find("\"type\":\"ready\"") != std::string_view::npos) {
+                    sent = true;
+                    in_buf.push(
+                        R"({"type":"generate","id":"g_greedy","text":"hello world! parity check","max_tokens":8,"temperature":0,"seed":0})"
+                        "\n"
+                        R"({"type":"generate","id":"g_stoch","text":"hello world! parity check","max_tokens":8,"temperature":0.7,"top_k":40,"top_p":0.95,"seed":42})"
+                        "\n");
+                    in_buf.close();
+                }
+            });
+            std::ostream out(&out_buf);
+            std::ostream err(&err_buf);
+            Engine engine(cfg, in, out, err);
+            DeviceBackend backend(cfg, engine);
+            const int rc = engine.run(backend, backend.codec());
+            REQUIRE(rc == 0);
+            return std::make_pair(parse_lines(out_buf.text()), parse_lines(err_buf.text()));
+        };
+
+        auto extract_tokens = [](const std::vector<json>& lines, const std::string& id) {
+            std::vector<std::int32_t> ids;
+            for (const json& l : lines) {
+                if (l.at("type") == "token" && l.at("id") == id) {
+                    ids.push_back(l.at("token").get<std::int32_t>());
+                }
+            }
+            return ids;
+        };
+
+        auto find_final = [](const std::vector<json>& lines, const std::string& id) -> json {
+            for (const json& l : lines) {
+                if (l.at("type") == "final" && l.at("id") == id) {
+                    return l;
+                }
+            }
+            return json{};
+        };
+
+        // 1. Default VRAM cache budget (aligned from DSpark-on memory_ledger.vram.card_expert_cache).
+        const auto [out_on, err_on] = run_parity(
+            {"drafter=" + dflash_path.string(),
+             "deterministic_exec=true",
+             "graph.min_decode_bucket=8",
+             "sampling.min_p=0.05",
+             "dspark.dinkelbach_bias=10.0"});
+
+        std::uint64_t card_cache_bytes = 0;
+        bool saw_ledger = false;
+        for (const json& e : err_on) {
+            if (e.at("type") == "memory_ledger" && e.contains("vram")) {
+                saw_ledger = true;
+                card_cache_bytes = e.at("vram").at("card_expert_cache").get<std::uint64_t>();
+            }
+            CHECK_FALSE((e.at("type") == "warning" && e.at("code") == "sampling_overridden"));
+        }
+        REQUIRE(saw_ledger);
+        const std::uint64_t budget_mib = card_cache_bytes >> 20;
+
+        const auto [out_off, err_off] = run_parity(
+            {"drafter=off",
+             "deterministic_exec=true",
+             "graph.min_decode_bucket=8",
+             "sampling.min_p=0.05",
+             "cache.budget_mib=" + std::to_string(budget_mib)});
+        for (const json& e : err_off) {
+            CHECK_FALSE((e.at("type") == "warning" && e.at("code") == "sampling_overridden"));
+        }
+
+        const auto greedy_on = extract_tokens(out_on, "g_greedy");
+        const auto greedy_off = extract_tokens(out_off, "g_greedy");
+        const auto stoch_on = extract_tokens(out_on, "g_stoch");
+        const auto stoch_off = extract_tokens(out_off, "g_stoch");
+        REQUIRE(greedy_on.size() == 8);
+        REQUIRE(stoch_on.size() == 8);
+        CHECK(greedy_on == greedy_off);
+        CHECK(stoch_on == stoch_off);
+
+        const json fin_greedy_on = find_final(out_on, "g_greedy");
+        const json fin_stoch_on = find_final(out_on, "g_stoch");
+        REQUIRE_FALSE(fin_greedy_on.empty());
+        REQUIRE_FALSE(fin_stoch_on.empty());
+        CHECK(fin_greedy_on.at("reproducible") == false);
+        CHECK(fin_stoch_on.at("reproducible") == false);
+        CHECK(fin_stoch_on.at("seed") == 42);
+        CHECK(fin_greedy_on.at("stats").at("dspark").at("draft_len").get<std::uint64_t>() > 0);
+        CHECK(fin_stoch_on.at("stats").at("dspark").at("draft_len").get<std::uint64_t>() > 0);
+
+        // 2. Cold-expert parity (cache.budget_mib=0) exercises deterministic_reduce=true under deterministic_exec.
+        const auto [cold_on, cold_err_on] = run_parity(
+            {"drafter=" + dflash_path.string(),
+             "deterministic_exec=true",
+             "graph.min_decode_bucket=8",
+             "sampling.min_p=0.05",
+             "dspark.dinkelbach_bias=10.0",
+             "cache.budget_mib=0"});
+        const auto [cold_off, cold_err_off] = run_parity(
+            {"drafter=off",
+             "deterministic_exec=true",
+             "graph.min_decode_bucket=8",
+             "sampling.min_p=0.05",
+             "cache.budget_mib=0"});
+        (void)cold_err_on;
+        (void)cold_err_off;
+        CHECK(extract_tokens(cold_on, "g_greedy") == extract_tokens(cold_off, "g_greedy"));
+        CHECK(extract_tokens(cold_on, "g_stoch") == extract_tokens(cold_off, "g_stoch"));
+        CHECK(find_final(cold_on, "g_greedy").at("stats").at("dspark").at("draft_len").get<std::uint64_t>() > 0);
     }
 }

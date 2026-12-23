@@ -273,3 +273,110 @@ def test_quality_gates_fail_on_empty_positions_and_score_error():
 
     with pytest.raises(EngineError, match="finish_reason=error"):
         score_segments(_ErrorClient(), {"seg0": [0, 65, 66]})  # type: ignore[arg-type]
+
+
+def test_dspark_parity_sweep_split_budget_alignment_and_top_k(tmp_path: Path, monkeypatch):
+    import amiom_eval.commands.dspark as dspark_mod
+    from amiom_eval.cli import build_parser
+
+    def _run_with_fake_clients(
+        argv: list[str],
+        *,
+        ledger: dict | None,
+    ) -> tuple[dict, list[dict]]:
+        recorded: list[dict] = []
+
+        class _MockClient:
+            def __init__(self, opts):
+                self.opts = opts
+                self.memory_ledger = ledger
+                self.calls: list[dict] = []
+                recorded.append({"opts": opts, "calls": self.calls})
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def generate(self, **kwargs):
+                self.calls.append(kwargs)
+                return {
+                    "tokens": [{"token": 10}, {"token": 20}],
+                    "final": {
+                        "id": kwargs["req_id"],
+                        "finish_reason": "length",
+                        "completion_tokens": 2,
+                        "stats": {"dspark": {"accepted_tokens": 2, "draft_len": 2, "gate_reason": "Enabled"}},
+                    },
+                }
+
+        monkeypatch.setattr(dspark_mod, "EngineClient", _MockClient)
+        monkeypatch.setattr("amiom_eval.cli.find_binary", lambda name, explicit=None: Path("/fake/amiom"))
+        args = build_parser().parse_args(["dspark", *argv])
+        result = dspark_mod.run_dspark(args, tmp_path)
+        return result, recorded
+
+    # 1. Full run: parity ON, parity OFF (with auto cache.budget_mib floored to MiB), sweep ON, sweep OFF.
+    res, clients = _run_with_fake_clients(
+        ["--concurrencies", "1,2", "--min-p", "0.05", "--top-k", "24"],
+        ledger={"vram": {"card_expert_cache": 512 * 1024 * 1024 + 999}},
+    )
+    assert res["passed"] is True
+    assert len(clients) == 4
+    p_on, p_off, s_on, s_off = clients
+
+    assert p_on["opts"].drafter == "embedded"
+    assert "sessions=1" in p_on["opts"].sets
+    assert "deterministic_exec=true" in p_on["opts"].sets
+    assert "graph.min_decode_bucket=8" in p_on["opts"].sets
+    assert "sampling.min_p=0.05" in p_on["opts"].sets
+    assert any(c["req_id"] == "stoch_on" and c["top_k"] == 24 for c in p_on["calls"])
+
+    assert p_off["opts"].drafter == "off"
+    assert "sessions=1" in p_off["opts"].sets
+    assert "deterministic_exec=true" in p_off["opts"].sets
+    assert "graph.min_decode_bucket=8" in p_off["opts"].sets
+    assert "cache.budget_mib=512" in p_off["opts"].sets
+    assert "sampling.min_p=0.05" in p_off["opts"].sets
+    assert any(c["req_id"] == "stoch_off" and c["top_k"] == 24 for c in p_off["calls"])
+
+    for sweep_client, expected_drafter in ((s_on, "embedded"), (s_off, "off")):
+        assert sweep_client["opts"].drafter == expected_drafter
+        assert "sessions=2" in sweep_client["opts"].sets
+        assert "sampling.min_p=0.05" in sweep_client["opts"].sets
+        assert not any(kv.startswith("deterministic_exec=") for kv in sweep_client["opts"].sets)
+        assert not any(kv.startswith("graph.min_decode_bucket=") for kv in sweep_client["opts"].sets)
+        assert not any(kv.startswith("cache.budget_mib=") for kv in sweep_client["opts"].sets)
+    assert any(c["req_id"] == "tool_trim" for c in s_on["calls"])
+
+    # 2. Caller-specified --set cache.budget_mib is preserved (not overridden by auto-alignment).
+    _, clients_user = _run_with_fake_clients(
+        ["--concurrencies", "", "--skip-tool-check", "--set", "cache.budget_mib=256"],
+        ledger={"vram": {"card_expert_cache": 512 * 1024 * 1024}},
+    )
+    assert len(clients_user) == 2
+    assert [kv for kv in clients_user[1]["opts"].sets if kv.startswith("cache.budget_mib=")] == ["cache.budget_mib=256"]
+
+    # 3. --fake-backend and missing card_expert_cache skip auto cache.budget_mib.
+    _, clients_fake = _run_with_fake_clients(
+        ["--fake-backend", "--concurrencies", "", "--skip-tool-check"],
+        ledger={"vram": {"card_expert_cache": 512 * 1024 * 1024}},
+    )
+    assert len(clients_fake) == 2
+    assert not any(kv.startswith("cache.budget_mib=") for kv in clients_fake[1]["opts"].sets)
+
+    _, clients_no_ledger = _run_with_fake_clients(
+        ["--concurrencies", "", "--skip-tool-check"],
+        ledger={"vram": {}},
+    )
+    assert len(clients_no_ledger) == 2
+    assert not any(kv.startswith("cache.budget_mib=") for kv in clients_no_ledger[1]["opts"].sets)
+
+    # 4. Empty --concurrencies without --skip-tool-check skips c_sweep_off but keeps c_sweep_on for tool_trim.
+    _, clients_tool_only = _run_with_fake_clients(
+        ["--concurrencies", ""],
+        ledger={"vram": {}},
+    )
+    assert len(clients_tool_only) == 3
+    assert any(c["req_id"] == "tool_trim" for c in clients_tool_only[2]["calls"])

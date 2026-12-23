@@ -141,8 +141,9 @@ private:
     placement::Config placement_;
 };
 
-// The Prompt Cache's host Tier is asked for (prompt_cache.host.mib not 0) and Reproducible Mode allows it (off there
-// unless prompt_cache.reproducible). Without an SSD directory this is the Prompt Cache's on state.
+// The Prompt Cache's host Tier is asked for (prompt_cache.host.mib not 0) and deterministic execution
+// (reproducible || deterministic_exec) allows it (off there unless prompt_cache.reproducible). Without an SSD directory
+// this is the Prompt Cache's on state.
 bool prompt_cache_wanted(const Config&);
 
 // The engine's KV sets: sessions, plus prompt_cache.device.sessions while prompt_cache_wanted. At most sessions of them
@@ -162,8 +163,8 @@ void check_skip_bounds(
 // skip_inactive warning's (docs/engine.md). Empty when candidates is on.
 std::vector<std::string> inactive_skip_keys(const Config&);
 
-// moe.reproducible_tier is host while reproducible is false: the reproducible_tier_inactive warning's
-// (docs/engine.md); the run goes on as frozen.
+// moe.reproducible_tier is host while neither reproducible nor deterministic_exec is set: the
+// reproducible_tier_inactive warning's (docs/engine.md); the run goes on as frozen.
 bool reproducible_tier_inactive(const Config&);
 
 }  // namespace amiom::engine

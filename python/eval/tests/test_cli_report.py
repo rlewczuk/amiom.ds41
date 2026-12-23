@@ -115,3 +115,9 @@ def test_engine_options_from_args_preserves_caller_sets_over_defaults():
     assert "prompt_cache.min_tokens=16" in opts.sets
     # Forced arm override in extra_sets still comes after caller sets
     assert opts.sets[-1] == "kv.format=bf16_debug"
+
+
+def test_dspark_cli_top_k_default_and_override():
+    parser = build_parser()
+    assert parser.parse_args(["dspark"]).top_k == 40
+    assert parser.parse_args(["dspark", "--top-k", "16"]).top_k == 16

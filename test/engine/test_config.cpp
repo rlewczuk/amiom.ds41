@@ -218,6 +218,8 @@ const std::set<std::string> engine_keys = {
     "context_length",
     "sessions",
     "reproducible",
+    "deterministic_exec",
+    "graph.min_decode_bucket",
     "step_timeout_ms",
     "input.max_line_bytes",
     "device.id",
@@ -1151,6 +1153,62 @@ TEST_SUITE("config") {
         const Config n = with_sets({"reproducible=false", "placement.profile.shipped_only=false"});
         CHECK_FALSE(n.get_bool("placement.profile.shipped_only"));
         CHECK(n.source("placement.profile.shipped_only") == Source::set);
+    }
+
+    TEST_CASE("deterministic_exec and graph.min_decode_bucket: validation and deterministic execution semantics") {
+        const Config d = with_sets({});
+        CHECK_FALSE(d.get_bool("deterministic_exec"));
+        CHECK(d.source("deterministic_exec") == Source::default_value);
+        CHECK(d.get_int("graph.min_decode_bucket") == 0);
+        CHECK(d.source("graph.min_decode_bucket") == Source::default_value);
+
+        const Config ok = with_sets({"deterministic_exec=true", "graph.min_decode_bucket=8"});
+        CHECK(ok.get_bool("deterministic_exec"));
+        CHECK_FALSE(ok.get_bool("reproducible"));
+        CHECK(ok.get_int("graph.min_decode_bucket") == 8);
+        CHECK(with_sets({"graph.min_decode_bucket=48"}).get_int("graph.min_decode_bucket") == 48);
+
+        // Invalid types and out-of-range values name the key.
+        for (const char* bad : {"deterministic_exec=1", "deterministic_exec=yes"}) {
+            CAPTURE(bad);
+            check_names(set_error(bad), "deterministic_exec");
+        }
+        for (const char* bad :
+             {"graph.min_decode_bucket=-1",
+              "graph.min_decode_bucket=49",
+              "graph.min_decode_bucket=1.5",
+              "graph.min_decode_bucket=foo"}) {
+            CAPTURE(bad);
+            check_names(set_error(bad), "graph.min_decode_bucket");
+        }
+
+        // deterministic_exec=true forces placement.profile.shipped_only with Source::reproducible.
+        const Config det = with_sets({"deterministic_exec=true", "placement.profile.shipped_only=false"});
+        CHECK(det.get_bool("placement.profile.shipped_only"));
+        CHECK(det.source("placement.profile.shipped_only") == Source::reproducible);
+        CHECK(event_of(det)["source"]["placement.profile.shipped_only"] == "reproducible");
+        CHECK(det.placement().profile.shipped_only);
+
+        // Prompt cache off under deterministic_exec unless prompt_cache.reproducible=true.
+        CHECK_FALSE(prompt_cache_wanted(with_sets({"deterministic_exec=true"})));
+        CHECK(prompt_cache_wanted(with_sets({"deterministic_exec=true", "prompt_cache.reproducible=true"})));
+        CHECK(kv_sets(with_sets({"sessions=2", "prompt_cache.device.sessions=2", "deterministic_exec=true"})) == 2);
+
+        // moe.reproducible_tier=host is active under deterministic_exec=true.
+        CHECK_FALSE(
+            amiom::engine::reproducible_tier_inactive(
+                with_sets({"moe.reproducible_tier=host", "deterministic_exec=true"})));
+
+        // Prefill sweep > chunk is refused at sessions > 1 under deterministic_exec=true, allowed at sessions=1 or
+        // equal to chunk.
+        check_names(
+            error_of([] { (void)with_sets({"deterministic_exec=true", "sessions=2", "prefill.sweep_tokens=8192"}); }),
+            "prefill.sweep_tokens");
+        CHECK(
+            with_sets({"deterministic_exec=true", "sessions=2", "prefill.sweep_tokens=2048"})
+                .value("prefill.sweep_tokens") == 2048);
+        CHECK(
+            with_sets({"deterministic_exec=true", "prefill.sweep_tokens=8192"}).value("prefill.sweep_tokens") == 8192);
     }
 
     TEST_CASE("placement() is parse_config of the nested placement.* values") {
