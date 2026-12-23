@@ -142,6 +142,8 @@ def run_dspark(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
 
     # 2. Separate production-settings runs for GBNF/tool check and C1..C16 concurrency gating sweeps.
     sweep_sets = [f"sessions={max_c}", *min_p_sets]
+    if "context_length" not in _caller_set_keys(args):
+        sweep_sets.append("context_length=8192")
     tool_info: dict[str, Any] = {"skipped": bool(args.skip_tool_check)}
     tool_ok = True
     sweep_on: dict[int, dict[str, Any]] = {}

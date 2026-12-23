@@ -380,3 +380,55 @@ def test_dspark_parity_sweep_split_budget_alignment_and_top_k(tmp_path: Path, mo
     )
     assert len(clients_tool_only) == 3
     assert any(c["req_id"] == "tool_trim" for c in clients_tool_only[2]["calls"])
+
+
+def test_dspark_sweep_default_context_length_and_override(tmp_path: Path, monkeypatch):
+    import amiom_eval.commands.dspark as dspark_mod
+    from amiom_eval.cli import build_parser
+
+    def _run(argv: list[str]) -> list[dict]:
+        recorded: list[dict] = []
+
+        class _MockClient:
+            def __init__(self, opts):
+                self.opts = opts
+                self.memory_ledger = None
+                recorded.append({"opts": opts})
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def generate(self, **kwargs):
+                return {
+                    "tokens": [{"token": 10}, {"token": 20}],
+                    "final": {
+                        "id": kwargs["req_id"],
+                        "finish_reason": "length",
+                        "completion_tokens": 2,
+                        "stats": {"dspark": {"accepted_tokens": 2, "draft_len": 2, "gate_reason": "Enabled"}},
+                    },
+                }
+
+        monkeypatch.setattr(dspark_mod, "EngineClient", _MockClient)
+        monkeypatch.setattr("amiom_eval.cli.find_binary", lambda name, explicit=None: Path("/fake/amiom"))
+        args = build_parser().parse_args(["dspark", *argv])
+        dspark_mod.run_dspark(args, tmp_path)
+        return recorded
+
+    # Default: no --set context_length -> sweep clients receive context_length=8192.
+    clients_default = _run(["--concurrencies", "1,16"])
+    assert len(clients_default) == 4
+    p_on, p_off, s_on, s_off = clients_default
+    assert not any(kv.startswith("context_length=") for kv in p_on["opts"].sets)
+    assert not any(kv.startswith("context_length=") for kv in p_off["opts"].sets)
+    for sweep_client in (s_on, s_off):
+        assert [kv for kv in sweep_client["opts"].sets if kv.startswith("context_length=")] == ["context_length=8192"]
+
+    # Caller override: --set context_length=4096 is preserved without appending context_length=8192.
+    clients_override = _run(["--concurrencies", "1,16", "--set", "context_length=4096"])
+    assert len(clients_override) == 4
+    for client in clients_override:
+        assert [kv for kv in client["opts"].sets if kv.startswith("context_length=")] == ["context_length=4096"]
