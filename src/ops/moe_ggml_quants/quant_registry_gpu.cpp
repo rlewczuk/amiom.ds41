@@ -107,7 +107,22 @@ std::size_t ggml_reg_workspace_bytes(std::size_t max_rows, std::size_t n, std::s
     if (num_experts == 0u || max_rows == 0u || n == 0u || k == 0u) {
         return 0u;
     }
-    return detail::compute_ggml_grouped_scratch_layout(max_rows, n, k, num_experts, block_elems).total_bytes;
+    return detail::compute_ggml_grouped_scratch_layout(max_rows, n, k, num_experts, block_elems, false).total_bytes;
+}
+
+template <detail::GgmlQuantKind Kind, DataType DT>
+std::size_t ggml_reg_fused_workspace_bytes(
+    std::size_t max_rows, std::size_t n, std::size_t k, std::size_t num_experts) {
+    const std::size_t block_elems = dtype_info(DT).block_elements;
+    if (k % block_elems != 0u) {
+        throw std::invalid_argument(
+            "amiom::ops::quant_gemm_workspace_bytes: k (" + std::to_string(k) + ") must be divisible by " +
+            std::to_string(block_elems) + " for " + std::string(dtype_name(DT)));
+    }
+    if (num_experts == 0u || max_rows == 0u || n == 0u || k == 0u) {
+        return 0u;
+    }
+    return detail::compute_ggml_grouped_scratch_layout(max_rows, n, k, num_experts, block_elems, true).total_bytes;
 }
 
 template <detail::GgmlQuantKind Kind, DataType DT>
@@ -146,7 +161,7 @@ void ggml_reg_grouped_gemm(
     }
 
     const detail::GgmlGroupedScratchLayout sl =
-        detail::compute_ggml_grouped_scratch_layout(v.s, v.n, v.k, v.e, dtype_info(DT).block_elements);
+        detail::compute_ggml_grouped_scratch_layout(v.s, v.n, v.k, v.e, dtype_info(DT).block_elements, false);
     Tensor owned_scratch;
     Tensor* ws = scratch;
     if (ws == nullptr) {
@@ -232,7 +247,7 @@ void ggml_reg_fused_gate_up_swiglu(
     }
 
     const detail::GgmlGroupedScratchLayout sl =
-        detail::compute_ggml_grouped_scratch_layout(v.s, v.n, v.k, v.e, dtype_info(DT).block_elements);
+        detail::compute_ggml_grouped_scratch_layout(v.s, v.n, v.k, v.e, dtype_info(DT).block_elements, true);
     Tensor owned_scratch;
     Tensor* ws = scratch;
     if (ws == nullptr) {
@@ -312,6 +327,7 @@ constexpr GpuQuantKernelOps make_ggml_kernel_ops() {
         .grouped_gemm = &ggml_reg_grouped_gemm<Kind, DT>,
         .fused_gate_up_swiglu = &ggml_reg_fused_gate_up_swiglu<Kind, DT>,
         .workspace_bytes = &ggml_reg_workspace_bytes<Kind, DT>,
+        .fused_workspace_bytes = &ggml_reg_fused_workspace_bytes<Kind, DT>,
     };
 }
 

@@ -217,6 +217,17 @@ void validate_k_divisible(std::size_t k, DataType w_dtype, const char* op_name, 
     return ops->workspace_bytes(max_rows, n, k, num_experts);
 }
 
+[[nodiscard]] std::size_t query_ops_fused_workspace(
+    const GpuQuantKernelOps* ops, std::size_t max_rows, std::size_t n, std::size_t k, std::size_t num_experts) {
+    if (ops == nullptr) {
+        return 0u;
+    }
+    if (ops->fused_workspace_bytes != nullptr) {
+        return ops->fused_workspace_bytes(max_rows, n, k, num_experts);
+    }
+    return query_ops_workspace(ops, max_rows, n, k, num_experts);
+}
+
 }  // namespace
 
 namespace detail {
@@ -300,7 +311,12 @@ MoeGgmlLaunchConfig compute_ggml_wmma_launch_config(std::size_t m, std::size_t n
 }
 
 GgmlGroupedScratchLayout compute_ggml_grouped_scratch_layout(
-    std::size_t max_rows, std::size_t n, std::size_t k, std::size_t num_experts, std::size_t block_elements) {
+    std::size_t max_rows,
+    std::size_t n,
+    std::size_t k,
+    std::size_t num_experts,
+    std::size_t block_elements,
+    bool include_fused_gate_up) {
     if (block_elements == 0u || (k % block_elements) != 0u) {
         throw std::invalid_argument(
             "amiom::ops::ggml_grouped_gemm: k (" + std::to_string(k) + ") must be divisible by block_elements (" +
@@ -326,7 +342,7 @@ GgmlGroupedScratchLayout compute_ggml_grouped_scratch_layout(
         cursor, checked_mul(max_wmma, sizeof(GgmlGroupedTile), "ggml grouped wmma_tiles"), "ggml grouped wmma_tiles");
     layout.worklist_bytes = cursor;
 
-    if (max_wmma > 0u) {
+    if (include_fused_gate_up && max_wmma > 0u) {
         const std::size_t f32_bytes =
             checked_mul(checked_mul(max_rows, n, "ggml fused wmma rows*n"), sizeof(float), "ggml fused wmma f32");
         layout.gate_f32_off = alloc_slice(cursor, f32_bytes, "ggml fused gate_f32");
@@ -365,10 +381,13 @@ MoeGgmlScratchLayout compute_moe_ggml_scratch_layout(
     }
 
     const std::size_t max_picks = checked_mul(max_tokens, top_k, "moe_ggml max_picks");
-    const std::size_t ws1 = query_ops_workspace(plan.ops1, max_picks, inter_dim, dim, num_experts);
-    const std::size_t ws3 = query_ops_workspace(plan.ops3, max_picks, inter_dim, dim, num_experts);
+    const std::size_t ws_gate_up = plan.use_fused_gate_up
+                                       ? query_ops_fused_workspace(plan.ops1, max_picks, inter_dim, dim, num_experts)
+                                       : std::max(
+                                             query_ops_workspace(plan.ops1, max_picks, inter_dim, dim, num_experts),
+                                             query_ops_workspace(plan.ops3, max_picks, inter_dim, dim, num_experts));
     const std::size_t ws2 = query_ops_workspace(plan.ops2, max_picks, dim, inter_dim, num_experts);
-    const std::size_t sub_ws = std::max({ws1, ws3, ws2});
+    const std::size_t sub_ws = std::max(ws_gate_up, ws2);
 
     const std::size_t gate_bytes = align_up(
         checked_mul(checked_mul(max_picks, inter_dim, "moe_ggml gate"), sizeof(float), "moe_ggml gate bytes"),

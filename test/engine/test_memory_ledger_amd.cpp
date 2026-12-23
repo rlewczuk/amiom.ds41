@@ -148,7 +148,7 @@ TEST_SUITE("memory_amd") {
         }
     }
 
-    TEST_CASE("VRAM: 4x R9700 = 130,496 MiB, fixed rows, an ~86.09 GiB Expert Cache") {
+    TEST_CASE("VRAM: 4x R9700 = 130,496 MiB, fixed rows, an ~87.59 GiB Expert Cache") {
         const VramModel m = amiom::models::deepseek::vram_ledger();
         const VramLedger v = split_vram({.model = m, .floor_bytes = mxfp4_floor_bytes()});
         CHECK(v.usable == 4 * 32'624ULL * kMiB);
@@ -156,7 +156,7 @@ TEST_SUITE("memory_amd") {
             {"dense_shared", 4 * 4'004ULL * kMiB},            // 16,016 MiB measured 1214 MXFP4 dense/shared
             {"drafter", 4 * 2'408ULL * kMiB},                 // 9,632 MiB measured BF16/embedded DSpark
             {"active_kv", 4 * 156ULL * kMiB},                 // 624 MiB measured S=1, C=131K compact KV
-            {"graphs_prefill_staging", 4 * 2'632ULL * kMiB},  // 2,632 MiB/card GraphRunner + HybridColdExpertHook
+            {"graphs_prefill_staging", 4 * 2'250ULL * kMiB},  // 2,250 MiB/card GraphRunner + HybridColdExpertHook
             {"runtime", 4 * 1'384ULL * kMiB},                 // 232 HIP + 128 granularity + 1,024 free headroom
         };
         REQUIRE(v.entries.size() == want.size());
@@ -166,10 +166,10 @@ TEST_SUITE("memory_amd") {
             CHECK(v.entries[i].bytes == want[i].second);
             CHECK(v.entries[i].kind == "vram");
         }
-        CHECK(v.expert_cache == 4 * 22'040ULL * kMiB);  // 92,442,460,160 B: 86.09 GiB
-        CHECK(v.expert_cache >= 86 * kGiB);
-        CHECK(v.expert_cache <= 87 * kGiB);
-        CHECK(v.card_expert_cache == 22'040ULL * kMiB);
+        CHECK(v.expert_cache == 4 * 22'422ULL * kMiB);  // 94,044,684,288 B: 87.59 GiB
+        CHECK(v.expert_cache >= 87 * kGiB);
+        CHECK(v.expert_cache <= 88 * kGiB);
+        CHECK(v.card_expert_cache == 22'422ULL * kMiB);
         // The Drafter's row is not Expert Cache: the whole pool and the row together stay within the usable VRAM.
         CHECK(v.expert_cache + 4 * 2'408ULL * kMiB <= v.usable);
     }
@@ -254,7 +254,7 @@ TEST_SUITE("memory_amd") {
             }
         }
         SUBCASE("an Expert Cache below its per-layer floors (pins included)") {
-            constexpr std::uint64_t kDefaultExpertCache = 4 * 22'040ULL * kMiB;
+            constexpr std::uint64_t kDefaultExpertCache = 4 * 22'422ULL * kMiB;
             try {
                 (void)split_vram({.model = m, .floor_bytes = kDefaultExpertCache + 1});
                 FAIL("no LedgerFailure");
@@ -381,7 +381,7 @@ TEST_SUITE("memory_amd") {
         }
 
         SUBCASE("tight cap falls back to 1 GiB Prompt Cache from host_cache") {
-            const LedgerInputs in = make_exclusive(kMxfp4Slot, kMxfp4Routed, vram_on.expert_cache, 200 * kGiB);
+            const LedgerInputs in = make_exclusive(kMxfp4Slot, kMxfp4Routed, vram_on.expert_cache, 198 * kGiB);
             const MemoryLedger without = split_memory(in, shipped());
             const auto [with_pc, pc] = resolve_prompt_cache(std::nullopt, in, shipped(), without, vm_on.active_kv);
             CHECK(pc.bytes == kGiB);
@@ -400,10 +400,10 @@ TEST_SUITE("memory_amd") {
         CHECK(mxfp4_dec <= 8 * kMiB);
         CHECK(mxfp4_pre >= 312 * kMiB);
         CHECK(mxfp4_pre <= 313 * kMiB);
-        CHECK(ggml_dec >= 20 * kMiB);
-        CHECK(ggml_dec <= 22 * kMiB);
-        CHECK(ggml_pre >= 894 * kMiB);
-        CHECK(ggml_pre <= 895 * kMiB);
+        CHECK(ggml_dec >= 14 * kMiB);
+        CHECK(ggml_dec <= 16 * kMiB);
+        CHECK(ggml_pre >= 630 * kMiB);
+        CHECK(ggml_pre <= 631 * kMiB);
 
         // Full 1214 ModelArgs for KV and graphs estimation.
         amiom::models::deepseek::ModelArgs a1214{};
@@ -459,17 +459,17 @@ TEST_SUITE("memory_amd") {
         CHECK(kv_16x250k >= 13 * kGiB);
         CHECK(kv_16x250k <= 15 * kGiB);
 
-        // graphs_per_card: MXFP4 (~2,632 MiB/card) vs UD-IQ3_XXS (~4,388 MiB/card, +1,750 MiB/card).
+        // graphs_per_card: MXFP4 (~2,315 MiB/card) vs UD-IQ3_XXS (~2,988 MiB/card, +673 MiB/card).
         const std::uint64_t g_mxfp4 =
             estimate_graphs_per_card_bytes(a1214, 4, 131'072, 1, 2048, 48, false, kMxfp4Slot, true, 6144);
         const std::uint64_t g_iq3 =
             estimate_graphs_per_card_bytes(a1214, 4, 131'072, 1, 2048, 48, true, kIq3Slot, true, 6144);
-        CHECK(g_mxfp4 >= 2'550ULL * kMiB);
-        CHECK(g_mxfp4 <= 2'720ULL * kMiB);
-        CHECK(g_iq3 >= 4'300ULL * kMiB);
-        CHECK(g_iq3 <= 4'500ULL * kMiB);
-        CHECK(g_iq3 - g_mxfp4 >= 1'700ULL * kMiB);
-        CHECK(g_iq3 - g_mxfp4 <= 1'800ULL * kMiB);
+        CHECK(g_mxfp4 >= 2'200ULL * kMiB);
+        CHECK(g_mxfp4 <= 2'350ULL * kMiB);
+        CHECK(g_iq3 >= 2'900ULL * kMiB);
+        CHECK(g_iq3 <= 3'050ULL * kMiB);
+        CHECK(g_iq3 - g_mxfp4 >= 600ULL * kMiB);
+        CHECK(g_iq3 - g_mxfp4 <= 720ULL * kMiB);
 
         // Multi-session 4x1M exclusive residency: 1214 MXFP4 + DSpark fails fast under 206.5 GiB auto cap,
         // while 1214 MXFP4 + drafter off and UD-IQ3_XXS + DSpark both fit cleanly.
@@ -870,7 +870,7 @@ TEST_SUITE("memory_amd") {
         CHECK(vm_emb.drafter == vm_sa_bf16.drafter);
         CHECK(vm_sa_q8.drafter > 0);
         CHECK(vm_sa_q8.drafter < vm_sa_bf16.drafter);
-        CHECK(vm_sa_bf16.graphs_per_card > vm_emb.graphs_per_card);
+        CHECK(vm_sa_bf16.graphs_per_card >= vm_emb.graphs_per_card);
         CHECK_NOTHROW(split_vram({.model = vm_sa_bf16}));
     }
 }

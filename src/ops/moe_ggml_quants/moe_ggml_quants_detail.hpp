@@ -197,7 +197,12 @@ struct MoeGgmlScratchLayout {
 [[nodiscard]] MoeGgmlLaunchConfig compute_ggml_wmma_launch_config(std::size_t m, std::size_t n);
 
 [[nodiscard]] GgmlGroupedScratchLayout compute_ggml_grouped_scratch_layout(
-    std::size_t max_rows, std::size_t n, std::size_t k, std::size_t num_experts, std::size_t block_elements);
+    std::size_t max_rows,
+    std::size_t n,
+    std::size_t k,
+    std::size_t num_experts,
+    std::size_t block_elements,
+    bool include_fused_gate_up = true);
 
 [[nodiscard]] MoeGgmlScratchLayout compute_moe_ggml_scratch_layout(
     DataType w1_dtype,

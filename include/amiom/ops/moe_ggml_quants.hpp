@@ -34,6 +34,9 @@ struct GpuQuantKernelOps {
         Tensor* scratch,
         Stream& stream);
     std::size_t (*workspace_bytes)(std::size_t max_rows, std::size_t n, std::size_t k, std::size_t num_experts);
+    // Optional workspace query for fused_gate_up_swiglu (falls back to workspace_bytes when null).
+    std::size_t (*fused_workspace_bytes)(std::size_t max_rows, std::size_t n, std::size_t k, std::size_t num_experts) =
+        nullptr;
 };
 
 // Idempotent (std::call_once); automatically invoked on registry lookup and dispatch.

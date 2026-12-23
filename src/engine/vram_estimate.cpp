@@ -79,7 +79,7 @@ constexpr std::uint64_t kP2pArPerCtxBytes = 74ULL << 20;    // UncachedDeviceBuf
 }
 
 [[nodiscard]] std::uint64_t ggml_grouped_scratch_bytes(
-    std::size_t max_rows, std::size_t n, std::size_t num_experts) noexcept {
+    std::size_t max_rows, std::size_t n, std::size_t num_experts, bool include_fused_gate_up) noexcept {
     if (max_rows == 0u || n == 0u || num_experts == 0u) {
         return 0;
     }
@@ -89,7 +89,7 @@ constexpr std::uint64_t kP2pArPerCtxBytes = 74ULL << 20;    // UncachedDeviceBuf
     (void)alloc_slice(cursor, 2u * sizeof(std::uint32_t));
     (void)alloc_slice(cursor, static_cast<std::uint64_t>(max_small) * kGroupedTileBytes);
     (void)alloc_slice(cursor, static_cast<std::uint64_t>(max_wmma) * kGroupedTileBytes);
-    if (max_wmma > 0u) {
+    if (include_fused_gate_up && max_wmma > 0u) {
         const std::uint64_t f32_bytes = static_cast<std::uint64_t>(max_rows) * n * sizeof(float);
         (void)alloc_slice(cursor, f32_bytes);
         (void)alloc_slice(cursor, f32_bytes);
@@ -260,8 +260,8 @@ std::uint64_t estimate_moe_ggml_workspace_bytes(
         return 0;
     }
     const std::size_t max_picks = max_tokens * top_k;
-    const std::uint64_t ws1 = ggml_grouped_scratch_bytes(max_picks, inter_dim, num_experts);
-    const std::uint64_t ws2 = ggml_grouped_scratch_bytes(max_picks, dim, num_experts);
+    const std::uint64_t ws1 = ggml_grouped_scratch_bytes(max_picks, inter_dim, num_experts, fused_gate_up);
+    const std::uint64_t ws2 = ggml_grouped_scratch_bytes(max_picks, dim, num_experts, false);
     const std::uint64_t sub_ws = std::max(ws1, ws2);
 
     const std::uint64_t gate_bytes =
@@ -634,19 +634,23 @@ std::uint64_t estimate_graphs_per_card_bytes(
     const std::uint64_t p2p_ar = (cards == 4u) ? (2u * kP2pArPerCtxBytes) : 0u;
     const std::uint64_t graph_granularity = std::min<std::uint64_t>(116ULL << 20, (dec_bufs + pre_bufs) / 8u);
 
-    // HybridColdExpertHook: DoubleBufferedPrefillH2d (2 stages) + DecodeRank (2 staging slots), both sized at R_pre.
+    // HybridColdExpertHook: DoubleBufferedPrefillH2d (2 stages at R_pre) + DecodeRank (2 staging slots at R_dec).
     const std::uint64_t D = static_cast<std::uint64_t>(args.dim);
     const std::uint64_t top_k = static_cast<std::uint64_t>(args.n_activated_experts);
     const std::uint64_t inter = static_cast<std::uint64_t>(args.moe_inter_dim);
-    const std::uint64_t cast_rows = std::min<std::uint64_t>(R_pre, kCastTileRows);
-    const std::uint64_t hook_moe_ws = has_non_mxfp4_experts
-                                          ? estimate_moe_ggml_workspace_bytes(R_pre, top_k, D, inter, 1u)
-                                          : estimate_moe_mxfp4_workspace_bytes(R_pre, top_k, D, inter, 1u);
-    const std::uint64_t hook_raw = 4u * R_pre * D * sizeof(float) +           // prefill + decode accum & tmp
-                                   2u * cast_rows * 4u * D * sizeof(float) +  // prefill + decode cast_expand
-                                   2u * hook_moe_ws +                         // prefill + decode scratch
-                                   4u * max_expert_slot_bytes +  // 2 prefill stages + 2 decode staging slots
-                                   3u * R_pre * top_k * (sizeof(std::int32_t) + sizeof(float));
+    const std::uint64_t cast_rows_pre = std::min<std::uint64_t>(R_pre, kCastTileRows);
+    const std::uint64_t cast_rows_dec = std::min<std::uint64_t>(R_dec, kCastTileRows);
+    const std::uint64_t hook_moe_ws_pre = has_non_mxfp4_experts
+                                              ? estimate_moe_ggml_workspace_bytes(R_pre, top_k, D, inter, 1u)
+                                              : estimate_moe_mxfp4_workspace_bytes(R_pre, top_k, D, inter, 1u);
+    const std::uint64_t hook_moe_ws_dec = has_non_mxfp4_experts
+                                              ? estimate_moe_ggml_workspace_bytes(R_dec, top_k, D, inter, 2u)
+                                              : estimate_moe_mxfp4_workspace_bytes(R_dec, top_k, D, inter, 2u);
+    const std::uint64_t hook_raw = 2u * (R_pre + R_dec) * D * sizeof(float) +                  // prefill + decode accum
+                                   (cast_rows_pre + cast_rows_dec) * 4u * D * sizeof(float) +  // cast_expand
+                                   hook_moe_ws_pre + hook_moe_ws_dec +                         // prefill/decode scratch
+                                   4u * max_expert_slot_bytes +                                // 2 prefill + 2 decode
+                                   (2u * R_pre + R_dec) * top_k * (sizeof(std::int32_t) + sizeof(float));
     const std::uint64_t hook_granularity = std::min<std::uint64_t>(10ULL << 20, hook_raw / 10u);
 
     const std::uint64_t multi_session_extra = (!drafter_on && D >= 1024u) ? (12ULL << 20) : 0u;

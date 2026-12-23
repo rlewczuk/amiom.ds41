@@ -430,6 +430,13 @@ TEST_SUITE("host") {
             std::invalid_argument);
 
         bad = base;
+        bad.decode_max_rows = -1;
+        CHECK_THROWS_WITH_AS(
+            (HybridColdExpertHook{std::span<amiom::Device* const>{}, nullptr, nullptr, nullptr, nullptr, shape, bad}),
+            doctest::Contains("decode_max_rows"),
+            std::invalid_argument);
+
+        bad = base;
         bad.decode_staging_slots = 0;
         CHECK_THROWS_AS(
             (HybridColdExpertHook{std::span<amiom::Device* const>{}, nullptr, nullptr, nullptr, nullptr, shape, bad}),
@@ -3923,6 +3930,203 @@ TEST_SUITE("device") {
             fx.hook->end_step();
             CHECK(marks.load(std::memory_order_acquire) == fx.experts);
             CHECK_FALSE(wrong_thread.load(std::memory_order_acquire));
+        }
+    }
+
+    TEST_CASE("HybridColdExpertHook decode_max_rows reclaims DecodeRank VRAM and enforces decode/prefill bounds") {
+        amiom::Device dev(0);
+        constexpr std::size_t kMiB = 1024u * 1024u;
+
+        // Minimal HostForm/HostKernel stub for zero-disk-write 1214-scale VRAM sizing measurement.
+        struct SizingStubKernel final : public amiom::host::HostKernel {
+            void start(
+                int,
+                std::span<const float>,
+                int,
+                std::span<const amiom::host::ColdPick>,
+                std::span<float>,
+                int,
+                const amiom::host::WaveReads&,
+                bool) override {}
+            amiom::host::JobTimes wait() override { return {}; }
+        };
+        struct SizingStubHostForm final : public amiom::host::HostForm {
+            std::array<std::size_t, 3> slices{};
+            [[nodiscard]] amiom::FileRange locate(int, int) const override {
+                return amiom::FileRange{0u, 0u, slices[0] + slices[1] + slices[2]};
+            }
+            [[nodiscard]] std::array<amiom::FileRange, 3> locate_slices(int, int) const override {
+                return {
+                    amiom::FileRange{0u, 0u, slices[0]},
+                    amiom::FileRange{0u, slices[0], slices[1]},
+                    amiom::FileRange{0u, slices[0] + slices[1], slices[2]}};
+            }
+            [[nodiscard]] std::uint64_t slot_bytes(int, int) const override {
+                const std::uint64_t total = slices[0] + slices[1] + slices[2];
+                return ((total + 4095u) / 4096u) * 4096u;
+            }
+            [[nodiscard]] std::uint64_t scratch_bytes(int) const override { return 0u; }
+            [[nodiscard]] std::unique_ptr<amiom::host::HostKernel> make_kernel(
+                amiom::host::ThreadPool&, int) const override {
+                return std::make_unique<SizingStubKernel>();
+            }
+        };
+
+        auto measure_hook_vram = [&](amiom::DataType dt, int decode_max_rows) -> std::size_t {
+            const MoeShape shape{1, 6, 6, 5120, 2304, 10.0f};
+            const auto& info = amiom::dtype_info(dt);
+            const std::size_t w13_slice = 2304u * (5120u / info.block_elements) * info.block_bytes;
+            const std::size_t w2_slice = 5120u * (2304u / info.block_elements) * info.block_bytes;
+            SizingStubHostForm form;
+            form.slices = {w13_slice, w13_slice, w2_slice};
+
+            amiom::model::LayerExpertFormat fmt{};
+            fmt.matrix_dtypes = {dt, dt, dt};
+            fmt.matrix_slice_bytes = form.slices;
+
+            const std::uint64_t sb = form.slot_bytes(0, 0);
+            amiom::placement::HostBudget budget{};
+            budget.copies_feed_promotions = true;
+            budget.classes = {amiom::placement::HostClass{sb, 2u, 1u}};
+            budget.bytes = sb * 2u;
+            budget.record_class.assign(6u, 0u);
+            std::vector<std::array<amiom::FileRange, 3>> records(6u, form.locate_slices(0, 0));
+            std::vector<std::byte> empty_file;
+            FakeHostReads reads(empty_file);
+            amiom::hostcache::HostCacheConfig hcfg{};
+            hcfg.layers = 1;
+            hcfg.experts = 6;
+            hcfg.register_with_hip = false;
+            hcfg.touch_threads = 1;
+            amiom::hostcache::HostCache host_cache(budget, records, reads, hcfg);
+
+            amiom::model::ExpertSlotTable table;
+            table.world_size = 1;
+            table.num_layers = 1;
+            table.num_experts = 6;
+            table.layer_formats = {fmt};
+            table.map.assign(6, amiom::model::ExpertSlot{-1, -1});
+            table.pools.resize(1);
+            table.pools[0].resize(1);
+            DummySlotWriter writer;
+            amiom::cache::PromotionPacingGate gate;
+            amiom::cache::ExpertCache expert_cache(
+                table, writer, &host_cache, nullptr, gate, amiom::cache::ExpertCacheConfig{});
+            ReleaseAllPolicy policy;
+
+            HybridDispatchConfig cfg{};
+            cfg.max_rows = 2048;
+            cfg.decode_max_rows = decode_max_rows;
+            cfg.worker_threads = 1;
+            cfg.decode_staging_slots = 2;
+            cfg.prefill_stages_per_rank = 2;
+            const std::array<amiom::Device*, 1> devs{&dev};
+
+            const std::size_t before = dev.allocated_bytes();
+            HybridColdExpertHook hook(devs, &form, &host_cache, &expert_cache, &policy, shape, cfg);
+            const std::size_t after = dev.allocated_bytes();
+            REQUIRE(after >= before);
+            return after - before;
+        };
+
+        // 1. 1214-scale VRAM savings: measure sequentially so peak VRAM stays low.
+        // For IQ3_XXS, Step 1 already shrank moe_ggml_workspace_bytes(2048, ...) from 894.15 MiB to 630.15 MiB
+        // (-264 MiB), so sizing DecodeRank to decode_max_rows=48 saves an additional ~695 MiB/card (~959 MiB/card
+        // combined vs the 894.15 MiB baseline, well above 800 MiB/card).
+        const std::size_t iq3_base = measure_hook_vram(amiom::DataType::IQ3_XXS, 0);
+        const std::size_t iq3_opt = measure_hook_vram(amiom::DataType::IQ3_XXS, 48);
+        INFO("IQ3_XXS hook VRAM: base=" << (iq3_base / kMiB) << " MiB, opt=" << (iq3_opt / kMiB) << " MiB");
+        REQUIRE(iq3_base > iq3_opt);
+        CHECK(iq3_base - iq3_opt >= 680u * kMiB);
+
+        const std::size_t mxfp4_base = measure_hook_vram(amiom::DataType::MXFP4, 0);
+        const std::size_t mxfp4_opt = measure_hook_vram(amiom::DataType::MXFP4, 48);
+        INFO("MXFP4 hook VRAM: base=" << (mxfp4_base / kMiB) << " MiB, opt=" << (mxfp4_opt / kMiB) << " MiB");
+        REQUIRE(mxfp4_base > mxfp4_opt);
+        CHECK(mxfp4_base - mxfp4_opt >= 280u * kMiB);
+
+        // 2. Decode/prefill bounds and execution correctness with decode_max_rows < max_rows.
+        TinyHookFixture fx(dev, amiom::gguf::Type::IQ3_XXS, amiom::DataType::IQ3_XXS, 256, 256, 4, 2, 16, 16);
+        HybridDispatchConfig dec_cfg = fx.cfg;
+        dec_cfg.max_rows = 16;
+        dec_cfg.decode_max_rows = 4;
+        HybridColdExpertHook hook(
+            std::span<amiom::Device* const>{fx.devices.data(), fx.devices.size()},
+            fx.form.get(),
+            fx.host_cache.get(),
+            fx.expert_cache.get(),
+            &fx.policy,
+            fx.shape,
+            dec_cfg);
+        hook.set_mode(DispatchMode::all_pcie);
+
+        const std::vector<std::int32_t> picks16 = fx.default_picks();
+        const std::vector<float> weights16 = fx.default_weights();
+
+        // Decode with bucket_rows = 8 > decode_max_rows (4) must throw std::invalid_argument.
+        {
+            amiom::Tensor x8 = fx.x_dev.view(0u, amiom::Shape{8u, fx.dim}, amiom::DataType::BF16);
+            amiom::Tensor out8 = amiom::create_device_tensor(amiom::Shape{8u, fx.dim}, amiom::DataType::BF16, dev);
+            std::vector<std::int32_t> hot8(8u * static_cast<std::size_t>(fx.top_k), -1);
+            std::array<std::span<std::int32_t>, 1> hot_spans{hot8};
+            std::array<amiom::Tensor, 1> out_spans{out8};
+            amiom::model::ColdExpertDispatchArgs args{};
+            args.layer = 0;
+            args.active_rows = 8;
+            args.bucket_rows = 8;
+            args.top_k = fx.top_k;
+            args.picks_host = std::span<const std::int32_t>{picks16.data(), 8u * static_cast<std::size_t>(fx.top_k)};
+            args.weights_host = std::span<const float>{weights16.data(), 8u * static_cast<std::size_t>(fx.top_k)};
+            args.local_hot_ids_host_out = hot_spans;
+            args.ffn_x_device = &x8;
+            args.cold_out_per_rank = out_spans;
+            args.phase = amiom::placement::Phase::decode;
+            CHECK_THROWS_AS(hook.dispatch(args), std::invalid_argument);
+        }
+
+        // Decode with bucket_rows = 4 <= decode_max_rows (4) executes cleanly.
+        {
+            amiom::Tensor x4 = fx.x_dev.view(0u, amiom::Shape{4u, fx.dim}, amiom::DataType::BF16);
+            amiom::Tensor out4 = amiom::create_device_tensor(amiom::Shape{4u, fx.dim}, amiom::DataType::BF16, dev);
+            std::vector<std::int32_t> hot4(4u * static_cast<std::size_t>(fx.top_k), -1);
+            std::array<std::span<std::int32_t>, 1> hot_spans{hot4};
+            std::array<amiom::Tensor, 1> out_spans{out4};
+            amiom::model::ColdExpertDispatchArgs args{};
+            args.layer = 0;
+            args.active_rows = 4;
+            args.bucket_rows = 4;
+            args.top_k = fx.top_k;
+            args.picks_host = std::span<const std::int32_t>{picks16.data(), 4u * static_cast<std::size_t>(fx.top_k)};
+            args.weights_host = std::span<const float>{weights16.data(), 4u * static_cast<std::size_t>(fx.top_k)};
+            args.local_hot_ids_host_out = hot_spans;
+            args.ffn_x_device = &x4;
+            args.cold_out_per_rank = out_spans;
+            args.phase = amiom::placement::Phase::decode;
+            CHECK_NOTHROW(hook.dispatch(args));
+            hook.end_step();
+        }
+
+        // Prefill with bucket_rows = 16 > decode_max_rows (4) (<= max_rows) executes cleanly and matches reference.
+        {
+            const amiom::Tensor ref16 = fx.reference_output(picks16, weights16);
+            amiom::Tensor out16 = amiom::create_device_tensor(amiom::Shape{16u, fx.dim}, amiom::DataType::BF16, dev);
+            std::vector<std::int32_t> hot16(16u * static_cast<std::size_t>(fx.top_k), -1);
+            std::array<std::span<std::int32_t>, 1> hot_spans{hot16};
+            std::array<amiom::Tensor, 1> out_spans{out16};
+            amiom::model::ColdExpertDispatchArgs args{};
+            args.layer = 0;
+            args.active_rows = 16;
+            args.bucket_rows = 16;
+            args.top_k = fx.top_k;
+            args.picks_host = picks16;
+            args.weights_host = weights16;
+            args.local_hot_ids_host_out = hot_spans;
+            args.ffn_x_device = &fx.x_dev;
+            args.cold_out_per_rank = out_spans;
+            args.phase = amiom::placement::Phase::prefill;
+            CHECK_NOTHROW(hook.dispatch(args));
+            hook.end_step();
+            fx.check_parity(out16, ref16, /*strict=*/true);
         }
     }
 }

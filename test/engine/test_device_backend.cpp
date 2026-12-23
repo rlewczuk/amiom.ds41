@@ -1025,10 +1025,21 @@ TEST_SUITE("device") {
                 amiom::engine::estimate_moe_mxfp4_workspace_bytes(rows, 6, 5120, 2304, 1) ==
                 amiom::ops::moe_mxfp4_workspace_bytes(rows, 6, 5120, 2304, 1));
             CHECK(
-                amiom::engine::estimate_moe_ggml_workspace_bytes(rows, 6, 5120, 2304, 1) ==
+                amiom::engine::estimate_moe_ggml_workspace_bytes(rows, 6, 5120, 2304, 1, true) ==
                 amiom::ops::moe_ggml_workspace_bytes(
                     amiom::DataType::IQ3_XXS,
                     amiom::DataType::IQ3_XXS,
+                    amiom::DataType::IQ3_XXS,
+                    rows,
+                    6,
+                    5120,
+                    2304,
+                    1));
+            CHECK(
+                amiom::engine::estimate_moe_ggml_workspace_bytes(rows, 6, 5120, 2304, 1, false) ==
+                amiom::ops::moe_ggml_workspace_bytes(
+                    amiom::DataType::IQ2_XXS,
+                    amiom::DataType::IQ2_XS,
                     amiom::DataType::IQ3_XXS,
                     rows,
                     6,

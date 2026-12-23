@@ -147,7 +147,7 @@ struct VramModel {
     std::uint64_t dense_shared = 4ULL * (4'004ULL << 20);  // 16,016 MiB: dense/shared + backbone + engram staging
     std::uint64_t drafter = 4ULL * (2'408ULL << 20);       // 9,632 MiB: BF16/embedded DSpark (worst-rank r0 x 4)
     std::uint64_t active_kv = 4ULL * (156ULL << 20);       // 624 MiB: S=1, C=131K compact KV (4x replicated)
-    std::uint64_t graphs_per_card = 2'632ULL << 20;        // GraphRunner + HybridColdExpertHook (MXFP4, chunk=2048)
+    std::uint64_t graphs_per_card = 2'250ULL << 20;        // GraphRunner + HybridColdExpertHook (MXFP4, chunk=2048)
     std::uint64_t runtime_per_card = 1'384ULL << 20;       // 232 HIP baseline + 128 granularity + 1,024 headroom
 };
 struct VramLedgerInputs {

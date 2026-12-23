@@ -815,6 +815,7 @@ struct DeviceBackend::Impl {
 
             moe::HybridDispatchConfig hdcfg;
             hdcfg.max_rows = static_cast<int>(chunk_tokens);
+            hdcfg.decode_max_rows = static_cast<int>(dspark_cfg.decode_buckets.back());
             hdcfg.spin_us = static_cast<int>(cfg.get_int("host.spin_us"));
             hdcfg.worker_cpus = cfg.get_cpus("host.cpus");
             hdcfg.h2d_saturation_queue_us = cfg.get_number("hybrid.h2d_saturation_queue_us");

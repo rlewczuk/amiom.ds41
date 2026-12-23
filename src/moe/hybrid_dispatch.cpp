@@ -56,6 +56,9 @@ void validate_config(const HybridDispatchConfig& cfg) {
     if (cfg.max_rows < 1) {
         throw std::invalid_argument("HybridDispatchConfig: max_rows must be positive");
     }
+    if (cfg.decode_max_rows < 0) {
+        throw std::invalid_argument("HybridDispatchConfig: decode_max_rows must be non-negative");
+    }
     if (cfg.decode_staging_slots < 1 || cfg.decode_staging_slots > 8) {
         throw std::invalid_argument("HybridDispatchConfig: decode_staging_slots must be in [1, 8]");
     }
@@ -345,6 +348,10 @@ struct HybridColdExpertHook::Impl {
     [[nodiscard]] const model::ExpertSlotTable& slots() const noexcept { return expert_cache->slot_table(); }
 
     [[nodiscard]] int world_size() const noexcept { return static_cast<int>(devices.size()); }
+
+    [[nodiscard]] int decode_max_rows() const noexcept {
+        return config.decode_max_rows > 0 ? config.decode_max_rows : config.max_rows;
+    }
 
     [[nodiscard]] Stream& compute_stream_for(int rank, const model::ColdExpertDispatchArgs& args) const noexcept {
         if (rank == 0 && args.compute_stream_rank0 != nullptr) {
@@ -797,8 +804,12 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
     if (args.prompt_tokens < 0) {
         throw std::invalid_argument("HybridColdExpertHook::dispatch: negative prompt_tokens");
     }
-    if (args.bucket_rows > config.max_rows) {
-        throw std::invalid_argument("HybridColdExpertHook::dispatch: bucket_rows exceeds max_rows");
+    const int row_limit = (args.phase == placement::Phase::prefill) ? config.max_rows : decode_max_rows();
+    if (args.bucket_rows > row_limit) {
+        throw std::invalid_argument(
+            args.phase == placement::Phase::prefill
+                ? "HybridColdExpertHook::dispatch: bucket_rows exceeds max_rows"
+                : "HybridColdExpertHook::dispatch: decode bucket_rows exceeds decode_max_rows");
     }
     const int world = world_size();
     const std::size_t R = static_cast<std::size_t>(args.bucket_rows);
@@ -1762,7 +1773,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
         ops::add(accum0, tmp0, accum0, &comp0);
     }
 
-    const std::size_t cast_rows = std::min<std::size_t>(static_cast<std::size_t>(config.max_rows), kCastTileRows);
+    const std::size_t cast_rows = std::min<std::size_t>(static_cast<std::size_t>(decode_max_rows()), kCastTileRows);
     for (int r = 0; r < world; ++r) {
         Device& dev = *devices[static_cast<std::size_t>(r)];
         Stream& comp = compute_stream_for(r, args);
@@ -1855,8 +1866,10 @@ HybridColdExpertHook::HybridColdExpertHook(
     if (cpus.empty()) {
         throw std::runtime_error("HybridColdExpertHook: empty HostKernel CPU list");
     }
+    const int dec_max_rows = im.decode_max_rows();
+    const std::size_t dec_rows = static_cast<std::size_t>(dec_max_rows);
     im.pool = std::make_unique<host::ThreadPool>(host::ThreadPoolOptions{.cpus = cpus, .spin_us = config.spin_us});
-    im.kernel = host_form->make_kernel(*im.pool, config.max_rows);
+    im.kernel = host_form->make_kernel(*im.pool, dec_max_rows);
     im.prefill = std::make_unique<DoubleBufferedPrefillH2d>(
         devices, slot_table, shape, config.max_rows, config.prefill_stages_per_rank);
 
@@ -1868,7 +1881,7 @@ HybridColdExpertHook::HybridColdExpertHook(
             max_slice[m] = std::max(max_slice[m], fmt.matrix_slice_bytes[m]);
         }
         const std::size_t ws = all_mxfp4(fmt) ? ops::moe_mxfp4_workspace_bytes(
-                                                    static_cast<std::size_t>(config.max_rows),
+                                                    dec_rows,
                                                     top_k,
                                                     static_cast<std::size_t>(shape.dim),
                                                     static_cast<std::size_t>(shape.inter),
@@ -1877,7 +1890,7 @@ HybridColdExpertHook::HybridColdExpertHook(
                                                     fmt.matrix_dtypes[0],
                                                     fmt.matrix_dtypes[1],
                                                     fmt.matrix_dtypes[2],
-                                                    static_cast<std::size_t>(config.max_rows),
+                                                    dec_rows,
                                                     top_k,
                                                     static_cast<std::size_t>(shape.dim),
                                                     static_cast<std::size_t>(shape.inter),
@@ -1887,7 +1900,7 @@ HybridColdExpertHook::HybridColdExpertHook(
 
     im.ranks.resize(devices.size());
     const std::size_t dim = static_cast<std::size_t>(shape.dim);
-    const std::size_t cast_rows = std::min<std::size_t>(static_cast<std::size_t>(config.max_rows), kCastTileRows);
+    const std::size_t cast_rows = std::min<std::size_t>(dec_rows, kCastTileRows);
     for (std::size_t r = 0; r < devices.size(); ++r) {
         Device& dev = *devices[r];
         Impl::RankDecode& rank = im.ranks[r];
@@ -1896,23 +1909,21 @@ HybridColdExpertHook::HybridColdExpertHook(
         for (std::size_t m = 0; m < 3u; ++m) {
             rank.weights_slab[m] = create_device_tensor(Shape{slots_n * max_slice[m]}, DataType::U8, dev);
         }
-        rank.picks_dev =
-            create_device_tensor(Shape{static_cast<std::size_t>(config.max_rows), top_k}, DataType::I32, dev);
-        rank.router_weights_dev =
-            create_device_tensor(Shape{static_cast<std::size_t>(config.max_rows), top_k}, DataType::F32, dev);
-        rank.accum = create_device_tensor(Shape{static_cast<std::size_t>(config.max_rows), dim}, DataType::F32, dev);
-        rank.tmp = create_device_tensor(Shape{static_cast<std::size_t>(config.max_rows), dim}, DataType::F32, dev);
+        rank.picks_dev = create_device_tensor(Shape{dec_rows, top_k}, DataType::I32, dev);
+        rank.router_weights_dev = create_device_tensor(Shape{dec_rows, top_k}, DataType::F32, dev);
+        rank.accum = create_device_tensor(Shape{dec_rows, dim}, DataType::F32, dev);
+        rank.tmp = create_device_tensor(Shape{dec_rows, dim}, DataType::F32, dev);
         rank.cast_expand = create_device_tensor(Shape{cast_rows, 4u, dim}, DataType::F32, dev);
         rank.scratch = create_device_tensor(Shape{std::max<std::size_t>(max_workspace, 1u)}, DataType::U8, dev);
-        rank.picks_host.assign(static_cast<std::size_t>(config.max_rows) * top_k, -1);
-        rank.weights_host.assign(static_cast<std::size_t>(config.max_rows) * top_k, 0.0f);
+        rank.picks_host.assign(dec_rows * top_k, -1);
+        rank.weights_host.assign(dec_rows * top_k, 0.0f);
         rank.dma_start = std::make_unique<Event>(dev, /*enable_timing=*/true);
         rank.dma_done = std::make_unique<Event>(dev, /*enable_timing=*/true);
         rank.compute_start = std::make_unique<Event>(dev, /*enable_timing=*/true);
         rank.compute_done = std::make_unique<Event>(dev, /*enable_timing=*/true);
     }
 
-    const std::size_t host_values = static_cast<std::size_t>(config.max_rows) * dim;
+    const std::size_t host_values = dec_rows * dim;
     im.x_bf16_host.resize(host_values);
     im.cpu_x_host.resize(host_values);
     im.cpu_y_host.resize(host_values);

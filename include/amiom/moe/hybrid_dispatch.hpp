@@ -173,6 +173,7 @@ private:
 
 struct HybridDispatchConfig {
     int max_rows = 2048;
+    int decode_max_rows = 0;                 // 0 -> max_rows; sizes RankDecode, HostKernel, and decode staging
     int decode_staging_slots = 2;            // GPU staging slots per rank in [1, 8]
     int prefill_stages_per_rank = 2;         // double-buffered prefill stages per rank in [2, 8]
     int spin_us = 2000;                      // HostKernel ThreadPool spin before blocking
