@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+[project]
+name = "amiom-eval"
+version = "0.1.0"
+description = "Offline CPU-only evaluation harness for amiom (DeepSeek-V4.1-Flash on AMD RDNA4)"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0",
+]
+
+[project.scripts]
+amiom-eval = "amiom_eval.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9.26,<0.15.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]

@@ -36,7 +36,7 @@ if [ -e .git ] && [ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$PWD" ]; t
 else
     mapfile -d '' listed < <(
         find . -type d \( -name third_party -o -name 'build*' -o -name 'cmake-build-*' \
-            -o -name .git -o -name .cswd -o -name .cache -o -name generated \) -prune -o \
+            -o -name .git -o -name .cswd -o -name .cache -o -name .venv -o -name generated \) -prune -o \
             -type f \( -name '*.cpp' -o -name '*.cc' -o -name '*.hpp' -o -name '*.h' -o -name '*.hip' \) \
             -printf '%P\0' | LC_ALL=C sort -z
     )
