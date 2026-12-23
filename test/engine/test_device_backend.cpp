@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -28,6 +29,7 @@
 #include <sstream>
 #include <streambuf>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "amiom/bf16.hpp"
@@ -35,6 +37,7 @@
 #include "amiom/engine/config.hpp"
 #include "amiom/engine/device_backend.hpp"
 #include "amiom/engine/engine.hpp"
+#include "amiom/engine/watchdog.hpp"
 #include "amiom/loader/gguf.hpp"
 #include "amiom/protocol/event.hpp"
 #include "gguf_writer.hpp"
@@ -64,6 +67,9 @@ struct QuietNotices final : Notices {
     std::vector<std::string> warnings;
     bool cache_loaded_called = false;
     bool host_loaded_called = false;
+    std::thread::id expected_step_tid{};
+    std::atomic<int> progress_marks{0};
+    std::atomic<bool> wrong_thread{false};
 
     void warning(std::string_view code, std::string_view message) override {
         warnings.push_back(std::string(code) + ": " + std::string(message));
@@ -72,6 +78,41 @@ struct QuietNotices final : Notices {
     void host_cache_loaded(const amiom::HostCacheLoadReport&) override { host_loaded_called = true; }
     void diag(const json& fields) override { diags.push_back(fields); }
     void memory_ledger(const json& fields) override { ledgers.push_back(fields); }
+    void step_progress() override {
+        if (expected_step_tid != std::thread::id{} && std::this_thread::get_id() != expected_step_tid) {
+            wrong_thread.store(true, std::memory_order_release);
+        }
+        progress_marks.fetch_add(1, std::memory_order_acq_rel);
+    }
+};
+
+struct SlowProgressNotices final : Notices {
+    Notices& inner;
+    std::thread::id expected_step_tid;
+    int sleep_count = 7;
+    std::chrono::milliseconds sleep_each{200};
+    std::atomic<int> marks{0};
+    std::atomic<bool> wrong_thread{false};
+
+    SlowProgressNotices(Notices& inner_in, std::thread::id step_tid) : inner(inner_in), expected_step_tid(step_tid) {}
+
+    void warning(std::string_view code, std::string_view message) override { inner.warning(code, message); }
+    void cache_loaded(double ms, std::uint32_t experts, std::uint32_t failed) override {
+        inner.cache_loaded(ms, experts, failed);
+    }
+    void host_cache_loaded(const amiom::HostCacheLoadReport& r) override { inner.host_cache_loaded(r); }
+    void diag(const json& fields) override { inner.diag(fields); }
+    void memory_ledger(const json& fields) override { inner.memory_ledger(fields); }
+    void step_progress() override {
+        if (std::this_thread::get_id() != expected_step_tid) {
+            wrong_thread.store(true, std::memory_order_release);
+        }
+        const int n = marks.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (n <= sleep_count) {
+            std::this_thread::sleep_for(sleep_each);
+        }
+        inner.step_progress();
+    }
 };
 
 std::vector<std::byte> make_f32_payload(std::size_t n, float val) {
@@ -767,5 +808,89 @@ TEST_SUITE("device") {
             }
         }
         CHECK(saw_cold_picks);
+
+        // 5. DeviceBackend step_progress wiring: Step-Thread marks on cold prefill, Watchdog reset, and busy emission.
+        {
+            const std::thread::id step_tid = std::this_thread::get_id();
+            const Config cfg = make_1gpu_config(
+                model_path, {"drafter=off", "reproducible=true", "cache.budget_mib=0", "moe.host_fill=false"});
+            QuietNotices notices;
+            notices.expected_step_tid = step_tid;
+            DeviceBackend backend(cfg, notices);
+            backend.load_initial_experts(true);
+
+            const std::vector<std::int32_t> prompt{65, 66, 67, 68, 69, 70};
+            backend.prefill(0, prompt, 0);
+            backend.end_prompt(0, true, static_cast<std::int64_t>(prompt.size()));
+            const int prefill_marks = notices.progress_marks.load(std::memory_order_acquire);
+            CHECK(prefill_marks >= 4);
+            CHECK_FALSE(notices.wrong_thread.load(std::memory_order_acquire));
+
+            const std::int32_t tok = backend.sample({.temperature = 0.0f, .seed = 0}, 0);
+            const Part p{.session = 0, .kind = PartKind::decode, .ids = std::span(&tok, 1), .logits = {}};
+            backend.window(std::span(&p, 1));
+            CHECK_FALSE(notices.wrong_thread.load(std::memory_order_acquire));
+        }
+        {
+            const std::thread::id step_tid = std::this_thread::get_id();
+            const Config cfg = make_1gpu_config(
+                model_path,
+                {"drafter=off",
+                 "reproducible=true",
+                 "cache.budget_mib=0",
+                 "moe.host_fill=false",
+                 "step_timeout_ms=1000"});
+            PipeInBuf in_buf;
+            std::istream in(&in_buf);
+            bool sent = false;
+            LineTriggerBuf out_buf([&](std::string_view line) {
+                if (line.find("\"type\":\"final\"") != std::string_view::npos &&
+                    line.find("\"id\":\"g_prog\"") != std::string_view::npos) {
+                    in_buf.close();
+                }
+            });
+            LineTriggerBuf err_buf([&](std::string_view line) {
+                if (!sent && line.find("\"type\":\"ready\"") != std::string_view::npos) {
+                    sent = true;
+                    in_buf.push(
+                        R"({"type":"generate","id":"g_prog","text":"hello world!","max_tokens":2,"temperature":0,"seed":0})"
+                        "\n");
+                }
+            });
+            std::ostream out(&out_buf);
+            std::ostream err(&err_buf);
+            Engine engine(cfg, in, out, err);
+            std::atomic<bool> timed_out{false};
+            amiom::engine::Watchdog watchdog(std::chrono::milliseconds(1000), [&](std::string_view, std::int64_t) {
+                timed_out.store(true, std::memory_order_release);
+                engine.fail(4, "step_timeout", "test watchdog fired");
+            });
+            engine.attach_watchdog(watchdog);
+            SlowProgressNotices slow_notices(engine, step_tid);
+            DeviceBackend backend(cfg, slow_notices);
+            amiom::engine::TimedBackend timed(backend, watchdog);
+            const int rc = engine.run(timed, backend.codec());
+            CHECK(rc == 0);
+            CHECK_FALSE(timed_out.load(std::memory_order_acquire));
+            CHECK_FALSE(slow_notices.wrong_thread.load(std::memory_order_acquire));
+            CHECK(slow_notices.marks.load(std::memory_order_acquire) >= 7);
+
+            const auto out_lines = parse_lines(out_buf.text());
+            int busy_count = 0;
+            int final_ok = 0;
+            for (const json& l : out_lines) {
+                const auto parsed =
+                    amiom::protocol::parse_event(l.dump(), amiom::protocol::Mode::strict, amiom::protocol::Stream::out);
+                REQUIRE_MESSAGE(std::holds_alternative<amiom::protocol::Event>(parsed), l.dump());
+                if (l.at("type") == "busy") {
+                    ++busy_count;
+                } else if (l.at("type") == "final" && l.at("id") == "g_prog") {
+                    CHECK(l.at("finish_reason") == "length");
+                    ++final_ok;
+                }
+            }
+            CHECK(busy_count >= 1);
+            CHECK(final_ok == 1);
+        }
     }
 }

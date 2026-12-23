@@ -395,11 +395,18 @@ struct HybridColdExpertHook::Impl {
             deferred_results.end(), std::make_move_iterator(results.begin()), std::make_move_iterator(results.end()));
     }
 
+    void emit_step_progress() const {
+        if (config.step_progress) {
+            config.step_progress();
+        }
+    }
+
     void wait_landed(const hostcache::HostSlot& slot) {
         const auto& mark = host_cache->landed(slot);
         const auto t0 = std::chrono::steady_clock::now();
         wait_landed_mark(mark);
         telemetry.stall_ms += duration_ms(t0, std::chrono::steady_clock::now());
+        emit_step_progress();
     }
 
     hostcache::HostSlot resolve_host_slot(int layer, int expert, bool& did_read) {
@@ -469,7 +476,7 @@ struct HybridColdExpertHook::Impl {
                 // No reusable slot remains: wait for the current background host job (if any), settle its
                 // completions, then retry the lookup/lease after marking the current wave computed.
                 try {
-                    host_cache->wait_fill();
+                    host_cache->wait_fill(config.step_progress);
                 } catch (const std::logic_error&) {
                     // No background fill is running: settle any completed loads already queued.
                     append_host_results(host_cache->commit_loads());
@@ -1063,6 +1070,9 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
     if (cls.unique_cold.empty()) {
         observe_policy();
         zero_outputs(args, outputs);
+        if (args.phase == placement::Phase::prefill) {
+            emit_step_progress();
+        }
         return;
     }
 
@@ -1144,6 +1154,9 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
         }
         telemetry.host_pcie_picks += picks;
         layer_plan->observe(args.layer, cls.unique_cold, cls.cold_rows, 0.0, 0.0, 0.0);
+        if (args.phase == placement::Phase::prefill) {
+            emit_step_progress();
+        }
         return;
     }
 
@@ -1182,6 +1195,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
     if (args.phase == placement::Phase::prefill) {
         execute_prefill(args, outputs, resolved);
         layer_plan->observe(args.layer, cls.unique_cold, cls.cold_rows, 0.0, 0.0, 0.0);
+        emit_step_progress();
         return;
     }
 

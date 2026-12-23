@@ -1881,6 +1881,76 @@ TEST_SUITE("host") {
         CHECK(hc.state(s0) == State::resident);
         CHECK_FALSE(hc.find(0, 1).has_value());
     }
+
+    TEST_CASE(
+        "HostCache wait_fill(on_progress) fires on calling thread as fill_finished advances and not when stalled") {
+        Fixture f({6, 2, 2}, {1, 1, 1});
+        HostCache& hc = f.c();
+        f.reads.set_lanes(1);
+
+        const std::vector<placement::Prefetch> loads = {
+            {placement::kFirstPrefetchId + 0, 0, 0},
+            {placement::kFirstPrefetchId + 1, 0, 1},
+            {placement::kFirstPrefetchId + 2, 0, 2},
+        };
+        hc.start_fill(loads, {});
+        f.reads.wait_submitted(1);
+
+        const std::thread::id caller_tid = std::this_thread::get_id();
+        std::atomic<int> marks{0};
+        std::atomic<bool> wrong_thread{false};
+        std::mutex gate_m;
+        std::condition_variable gate_cv;
+        bool in_first_callback = false;
+        bool release_first_callback = false;
+
+        std::thread driver([&] {
+            // Hold stalled briefly before completing any read: no progress mark may fire.
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            CHECK(marks.load(std::memory_order_acquire) == 0);
+
+            // Complete read 0; wait until wait_fill() enters on_progress for it.
+            f.reads.complete(f.reads.submitted()[0].ticket);
+            {
+                std::unique_lock lock(gate_m);
+                REQUIRE(gate_cv.wait_for(lock, std::chrono::seconds(5), [&] { return in_first_callback; }));
+            }
+
+            // While wait_fill() is blocked inside on_progress(), fill_thread must NOT be blocked by shared->m:
+            // read 1 gets submitted and completed concurrently while on_progress() is still running.
+            f.reads.wait_submitted(2);
+            f.reads.complete(f.reads.submitted()[1].ticket);
+            f.reads.wait_submitted(3);
+
+            {
+                const std::lock_guard lock(gate_m);
+                release_first_callback = true;
+            }
+            gate_cv.notify_all();
+
+            // Complete read 2 to finish fill.
+            f.reads.complete(f.reads.submitted()[2].ticket);
+        });
+
+        hc.wait_fill([&] {
+            if (std::this_thread::get_id() != caller_tid) {
+                wrong_thread.store(true, std::memory_order_release);
+            }
+            const int n = marks.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (n == 1) {
+                std::unique_lock lock(gate_m);
+                in_first_callback = true;
+                gate_cv.notify_all();
+                REQUIRE(gate_cv.wait_for(lock, std::chrono::seconds(5), [&] { return release_first_callback; }));
+            }
+        });
+        driver.join();
+
+        CHECK_FALSE(wrong_thread.load(std::memory_order_acquire));
+        // At least 2 marks: read 0 fired mark 1; read 1 + read 2 advanced fill_finished at least once more.
+        CHECK(marks.load(std::memory_order_acquire) >= 2);
+        CHECK(hc.resident_digest().count == 3);
+    }
 }
 
 TEST_SUITE("device") {

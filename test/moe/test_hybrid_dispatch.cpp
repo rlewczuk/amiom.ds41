@@ -1084,7 +1084,8 @@ struct TinyHookFixture {
         amiom::placement::Policy* policy_override = nullptr,
         bool hot_expert_zero = false,
         std::optional<CostModelSeeds> seeds_override = std::nullopt,
-        std::optional<amiom::placement::HostBudget> host_budget = std::nullopt) :
+        std::optional<amiom::placement::HostBudget> host_budget = std::nullopt,
+        std::function<void()> step_progress = {}) :
         TinyHookFixture(
             std::vector<amiom::Device*>{&dev_in},
             gtype,
@@ -1104,7 +1105,8 @@ struct TinyHookFixture {
             policy_override,
             hot_expert_zero,
             seeds_override,
-            host_budget) {}
+            host_budget,
+            std::move(step_progress)) {}
 
     TinyHookFixture(
         std::vector<amiom::Device*> devs_in,
@@ -1125,7 +1127,8 @@ struct TinyHookFixture {
         amiom::placement::Policy* policy_override = nullptr,
         bool hot_expert_zero = false,
         std::optional<CostModelSeeds> seeds_override = std::nullopt,
-        std::optional<amiom::placement::HostBudget> host_budget = std::nullopt) :
+        std::optional<amiom::placement::HostBudget> host_budget = std::nullopt,
+        std::function<void()> step_progress = {}) :
         dev(*devs_in.front()),
         dim(dim_in),
         inter(inter_in),
@@ -1232,6 +1235,7 @@ struct TinyHookFixture {
         if (seeds_override.has_value()) {
             cfg.seeds = *seeds_override;
         }
+        cfg.step_progress = std::move(step_progress);
         amiom::placement::Policy* active_policy = policy_override != nullptr ? policy_override : &policy;
         hook = std::make_unique<HybridColdExpertHook>(
             std::span<amiom::Device* const>{devices.data(), devices.size()},
@@ -3737,6 +3741,189 @@ TEST_SUITE("device") {
         fx.hook->end_step();
         CHECK(rec.observe_count == 1u);
         CHECK(rec.tick_count == 1u);
+    }
+
+    TEST_CASE("HybridColdExpertHook step_progress fires on Step Thread for cold reads and prefill layers") {
+        amiom::Device dev(0);
+        const std::thread::id step_tid = std::this_thread::get_id();
+
+        // 1. All-Hot layer: fires once on prefill completion, zero times on decode.
+        {
+            std::atomic<int> marks{0};
+            std::atomic<bool> wrong_thread{false};
+            TinyHookFixture fx(
+                dev,
+                amiom::gguf::Type::MXFP4,
+                amiom::DataType::MXFP4,
+                256,
+                256,
+                /*experts=*/2,
+                /*top_k=*/1,
+                /*active=*/2,
+                /*bucket=*/2,
+                0x123456789ABCDEF0ULL,
+                /*has_free_slot=*/false,
+                /*custom_writer=*/nullptr,
+                /*host_slots=*/3,
+                /*prefetch=*/true,
+                /*h2d_saturation_queue_us=*/500.0,
+                /*policy_override=*/nullptr,
+                /*hot_expert_zero=*/true,
+                /*seeds_override=*/std::nullopt,
+                /*host_budget=*/std::nullopt,
+                [&] {
+                    if (std::this_thread::get_id() != step_tid) {
+                        wrong_thread.store(true, std::memory_order_release);
+                    }
+                    marks.fetch_add(1, std::memory_order_acq_rel);
+                });
+            const std::vector<std::int32_t> hot_picks{0, 0};
+            const std::vector<float> weights{1.0f, 1.0f};
+
+            (void)fx.dispatch_mode(DispatchMode::all_pcie, hot_picks, weights, false, amiom::placement::Phase::decode);
+            fx.hook->end_step();
+            CHECK(marks.load(std::memory_order_acquire) == 0);
+
+            (void)fx.dispatch_mode(DispatchMode::all_pcie, hot_picks, weights, false, amiom::placement::Phase::prefill);
+            fx.hook->end_step();
+            CHECK(marks.load(std::memory_order_acquire) == 1);
+            CHECK_FALSE(wrong_thread.load(std::memory_order_acquire));
+        }
+
+        // 2. Non-isolated prefill with cold demand reads: 1 mark per landed demand read + 1 prefill layer mark.
+        {
+            std::atomic<int> marks{0};
+            std::atomic<bool> wrong_thread{false};
+            TinyHookFixture fx(
+                dev,
+                amiom::gguf::Type::MXFP4,
+                amiom::DataType::MXFP4,
+                256,
+                256,
+                /*experts=*/2,
+                /*top_k=*/2,
+                /*active=*/2,
+                /*bucket=*/2,
+                0x123456789ABCDEF0ULL,
+                /*has_free_slot=*/false,
+                /*custom_writer=*/nullptr,
+                /*host_slots=*/3,
+                /*prefetch=*/false,
+                /*h2d_saturation_queue_us=*/500.0,
+                /*policy_override=*/nullptr,
+                /*hot_expert_zero=*/false,
+                /*seeds_override=*/std::nullopt,
+                /*host_budget=*/std::nullopt,
+                [&] {
+                    if (std::this_thread::get_id() != step_tid) {
+                        wrong_thread.store(true, std::memory_order_release);
+                    }
+                    marks.fetch_add(1, std::memory_order_acq_rel);
+                });
+            const std::vector<std::int32_t> picks{0, 1, 0, 1};
+            const std::vector<float> weights{0.5f, 0.5f, 0.5f, 0.5f};
+
+            (void)fx.dispatch_mode(
+                DispatchMode::all_pcie, picks, weights, false, amiom::placement::Phase::prefill, /*prompt_tokens=*/2);
+            fx.hook->end_step();
+            CHECK(marks.load(std::memory_order_acquire) == 3);
+            CHECK_FALSE(wrong_thread.load(std::memory_order_acquire));
+        }
+
+        // 3. Isolated prefill with stream reads: 1 mark per landed stream read + 1 prefill layer mark.
+        {
+            std::atomic<int> marks{0};
+            std::atomic<bool> wrong_thread{false};
+            LivePolicySetup live(/*experts=*/2, /*top_k=*/2);
+            RecordingPolicy rec(*live.policy);
+            TinyHookFixture fx(
+                dev,
+                amiom::gguf::Type::MXFP4,
+                amiom::DataType::MXFP4,
+                256,
+                256,
+                /*experts=*/2,
+                /*top_k=*/2,
+                /*active=*/2,
+                /*bucket=*/4,
+                0x123456789ABCDEF0ULL,
+                /*has_free_slot=*/false,
+                /*custom_writer=*/nullptr,
+                /*host_slots=*/1,
+                /*prefetch=*/false,
+                /*h2d_saturation_queue_us=*/500.0,
+                /*policy_override=*/&rec,
+                /*hot_expert_zero=*/false,
+                /*seeds_override=*/std::nullopt,
+                /*host_budget=*/std::nullopt,
+                [&] {
+                    if (std::this_thread::get_id() != step_tid) {
+                        wrong_thread.store(true, std::memory_order_release);
+                    }
+                    marks.fetch_add(1, std::memory_order_acq_rel);
+                });
+            const std::vector<std::int32_t> picks{0, 1, 0, 1, 0, 0, 0, 0};
+            const std::vector<float> weights{0.25f, 0.75f, 0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+            (void)fx.dispatch_mode(
+                DispatchMode::all_cpu, picks, weights, false, amiom::placement::Phase::prefill, /*prompt_tokens=*/48);
+            fx.hook->end_step();
+            CHECK(fx.hook->telemetry().stream_experts == 2u);
+            CHECK(marks.load(std::memory_order_acquire) == 3);
+            CHECK_FALSE(wrong_thread.load(std::memory_order_acquire));
+        }
+
+        // 4. Decode joining loading Host Cache fill reads: 1 mark per landed joined read.
+        {
+            std::atomic<int> marks{0};
+            std::atomic<bool> wrong_thread{false};
+            TinyHookFixture fx(
+                dev,
+                amiom::gguf::Type::MXFP4,
+                amiom::DataType::MXFP4,
+                256,
+                256,
+                /*experts=*/4,
+                /*top_k=*/2,
+                /*active=*/2,
+                /*bucket=*/2,
+                0x123456789ABCDEF0ULL,
+                /*has_free_slot=*/false,
+                /*custom_writer=*/nullptr,
+                /*host_slots=*/5,
+                /*prefetch=*/false,
+                /*h2d_saturation_queue_us=*/500.0,
+                /*policy_override=*/nullptr,
+                /*hot_expert_zero=*/false,
+                /*seeds_override=*/std::nullopt,
+                /*host_budget=*/std::nullopt,
+                [&] {
+                    if (std::this_thread::get_id() != step_tid) {
+                        wrong_thread.store(true, std::memory_order_release);
+                    }
+                    marks.fetch_add(1, std::memory_order_acq_rel);
+                });
+            fx.reads->set_lanes(4);
+            fx.reads->set_hold_fill(true);
+            fx.reads->set_raise_delay_us(500);
+            std::vector<amiom::placement::Prefetch> loads;
+            for (int e = 0; e < fx.experts; ++e) {
+                loads.push_back(
+                    amiom::placement::Prefetch{
+                        amiom::placement::kFirstPrefetchId + static_cast<std::uint32_t>(e),
+                        0,
+                        static_cast<amiom::placement::Expert>(e)});
+            }
+            fx.host_cache->start_fill(loads, {});
+            REQUIRE(fx.reads->wait_pending(static_cast<std::size_t>(fx.experts), std::chrono::milliseconds(5000)));
+
+            const std::vector<std::int32_t> picks = fx.default_picks();
+            const std::vector<float> weights = fx.default_weights();
+            (void)fx.dispatch_mode(DispatchMode::all_cpu, picks, weights, false, amiom::placement::Phase::decode);
+            fx.hook->end_step();
+            CHECK(marks.load(std::memory_order_acquire) == fx.experts);
+            CHECK_FALSE(wrong_thread.load(std::memory_order_acquire));
+        }
     }
 }
 

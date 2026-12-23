@@ -184,6 +184,9 @@ struct HybridDispatchConfig {
     CostModelSeeds seeds{};
     // Diagnostic control over actual Host misses only. Receives layer and expert ID.
     std::function<bool(int, int)> decode_cpu_override{};
+    // Invoked synchronously on the Step Thread on genuine forward progress (landed cold reads,
+    // wait_fill progress, and prefill layer completions). Never called from a background thread.
+    std::function<void()> step_progress{};
 };
 
 // Online hybrid Cold Expert dispatcher integrated with FORWARD-STACK / GRAPH-RUNNER:

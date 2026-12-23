@@ -791,6 +791,7 @@ struct DeviceBackend::Impl {
             hdcfg.worker_cpus = cfg.get_cpus("host.cpus");
             hdcfg.h2d_saturation_queue_us = cfg.get_number("hybrid.h2d_saturation_queue_us");
             hdcfg.deterministic_reduce = reproducible;
+            hdcfg.step_progress = [this] { notices.step_progress(); };
             // Step Thread is already pinned to threads.step_cpu by app/main.cpp; temporarily expand
             // the calling thread's affinity with host.cpus so ThreadPool can validate and pin workers.
             cpu_set_t saved_affinity;

@@ -1752,14 +1752,26 @@ void HostCache::Impl::fill_run(
     sh.cv.notify_all();
 }
 
-void HostCache::wait_fill() {
+void HostCache::wait_fill(std::function<void()> on_progress) {
     Impl& m = *impl_;
     if (!m.fill_started) {
         throw std::logic_error("host_cache: wait_fill before start_fill");
     }
     {
         std::unique_lock lock(m.shared->m);
-        m.shared->cv.wait(lock, [&m] { return m.shared->fill_returned; });
+        std::uint32_t seen = m.shared->fill_finished;
+        while (!m.shared->fill_returned || m.shared->fill_finished != seen) {
+            m.shared->cv.wait(lock, [&m, seen] { return m.shared->fill_returned || m.shared->fill_finished != seen; });
+            const std::uint32_t cur = m.shared->fill_finished;
+            if (cur != seen) {
+                seen = cur;
+                if (on_progress) {
+                    lock.unlock();
+                    on_progress();
+                    lock.lock();
+                }
+            }
+        }
     }
     const std::vector<placement::Result> results = commit_loads();
     m.rejected.insert(m.rejected.begin(), results.begin(), results.end());
