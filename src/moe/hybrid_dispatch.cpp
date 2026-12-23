@@ -416,107 +416,7 @@ struct HybridColdExpertHook::Impl {
         emit_step_progress();
     }
 
-    hostcache::HostSlot resolve_host_slot(int layer, int expert, bool& did_read) {
-        using State = hostcache::HostCache::State;
-        did_read = false;
-        bool need_commit = false;
-        hostcache::HostSlot slot{};
-
-        auto handle_found = [&](const hostcache::HostSlot& found_slot) {
-            slot = found_slot;
-            const State st = host_cache->state(slot);
-            if (st == State::transient) {
-                if (!host_cache->landed(slot).load(std::memory_order_acquire) || host_cache->failed(slot)) {
-                    bool demanded = false;
-                    try {
-                        host_cache->demand(slot);
-                        demanded = true;
-                    } catch (const std::logic_error&) {
-                        if (!host_cache->landed(slot).load(std::memory_order_acquire)) {
-                            throw;
-                        }
-                    }
-                    if (demanded) {
-                        did_read = true;
-                        wait_landed(slot);
-                        need_commit = true;
-                    }
-                }
-            } else if (st == State::loading) {
-                bool joined = false;
-                try {
-                    host_cache->demand(slot);
-                    joined = true;
-                } catch (const std::logic_error&) {
-                    // A loading slot leased for D2H demotion cannot be joined from this thread.
-                    // Settle finished Promotions/demotions and retry briefly before failing.
-                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-                    while (std::chrono::steady_clock::now() < deadline) {
-                        append_host_results(expert_cache->commit());
-                        append_host_results(host_cache->commit_loads());
-                        const auto fresh = host_cache->find(layer, expert);
-                        if (!fresh.has_value()) {
-                            break;
-                        }
-                        if (!host_cache->landed(*fresh).load(std::memory_order_acquire) ||
-                            host_cache->state(*fresh) == State::loading) {
-                            std::this_thread::sleep_for(std::chrono::microseconds(50));
-                            continue;
-                        }
-                        break;
-                    }
-                }
-                if (joined) {
-                    did_read = true;
-                    wait_landed(slot);
-                    need_commit = true;
-                }
-            }
-        };
-
-        auto found = host_cache->find(layer, expert);
-        if (found.has_value()) {
-            handle_found(*found);
-        } else {
-            auto leased = host_cache->lease(layer, expert);
-            if (!leased.has_value()) {
-                // No reusable slot remains: wait for the current background host job (if any), settle its
-                // completions, then retry the lookup/lease after marking the current wave computed.
-                try {
-                    host_cache->wait_fill(config.step_progress);
-                } catch (const std::logic_error&) {
-                    // No background fill is running: settle any completed loads already queued.
-                    append_host_results(host_cache->commit_loads());
-                }
-                found = host_cache->find(layer, expert);
-                if (found.has_value()) {
-                    handle_found(*found);
-                } else {
-                    host_cache->end_waves({});
-                    leased = host_cache->lease(layer, expert);
-                    if (!leased.has_value()) {
-                        throw std::runtime_error(
-                            "HybridColdExpertHook: no reusable Host Cache slot for layer " + std::to_string(layer) +
-                            " expert " + std::to_string(expert));
-                    }
-                    slot = *leased;
-                    host_cache->demand(slot);
-                    did_read = true;
-                    wait_landed(slot);
-                    need_commit = true;
-                }
-            } else {
-                slot = *leased;
-                host_cache->demand(slot);
-                did_read = true;
-                wait_landed(slot);
-                need_commit = true;
-            }
-        }
-
-        if (need_commit) {
-            append_host_results(host_cache->commit_loads());
-        }
+    hostcache::HostSlot verify_resolved_slot(int layer, int expert) const {
         const auto after = host_cache->find(layer, expert);
         if (!after.has_value()) {
             throw std::runtime_error(
@@ -534,6 +434,107 @@ struct HybridColdExpertHook::Impl {
                 std::to_string(expert));
         }
         return *after;
+    }
+
+    hostcache::HostSlot resolve_mapped_slot(
+        int layer, int expert, const hostcache::HostSlot& found_slot, bool& did_read) {
+        using State = hostcache::HostCache::State;
+        did_read = false;
+        bool need_commit = false;
+        const hostcache::HostSlot slot = found_slot;
+        const State st = host_cache->state(slot);
+        if (st == State::transient) {
+            if (!host_cache->landed(slot).load(std::memory_order_acquire) || host_cache->failed(slot)) {
+                bool demanded = false;
+                try {
+                    host_cache->demand(slot);
+                    demanded = true;
+                } catch (const std::logic_error&) {
+                    if (!host_cache->landed(slot).load(std::memory_order_acquire)) {
+                        throw;
+                    }
+                }
+                if (demanded) {
+                    did_read = true;
+                    wait_landed(slot);
+                    need_commit = true;
+                }
+            }
+        } else if (st == State::loading) {
+            bool joined = false;
+            try {
+                host_cache->demand(slot);
+                joined = true;
+            } catch (const std::logic_error&) {
+                // A loading slot leased for D2H demotion cannot be joined from this thread.
+                // Settle finished Promotions/demotions and retry briefly before failing.
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                while (std::chrono::steady_clock::now() < deadline) {
+                    append_host_results(expert_cache->commit());
+                    append_host_results(host_cache->commit_loads());
+                    const auto fresh = host_cache->find(layer, expert);
+                    if (!fresh.has_value()) {
+                        break;
+                    }
+                    if (!host_cache->landed(*fresh).load(std::memory_order_acquire) ||
+                        host_cache->state(*fresh) == State::loading) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if (joined) {
+                did_read = true;
+                wait_landed(slot);
+                need_commit = true;
+            }
+        }
+        if (need_commit) {
+            append_host_results(host_cache->commit_loads());
+        }
+        return verify_resolved_slot(layer, expert);
+    }
+
+    std::optional<hostcache::HostSlot> try_lease_offline_slot(
+        int layer, int expert, bool allow_fallback, bool& did_read) {
+        did_read = false;
+        if (const auto found = host_cache->find(layer, expert); found.has_value()) {
+            return resolve_mapped_slot(layer, expert, *found, did_read);
+        }
+        auto leased = host_cache->lease(layer, expert);
+        if (!leased.has_value()) {
+            if (!allow_fallback) {
+                return std::nullopt;
+            }
+            // Reclaim prior-wave unpinned transients first so we do not stall on an active background fill.
+            host_cache->end_waves({});
+            leased = host_cache->lease(layer, expert);
+            if (!leased.has_value()) {
+                try {
+                    host_cache->wait_fill(config.step_progress);
+                } catch (const std::logic_error&) {
+                    // No background fill is running: settle any completed loads already queued.
+                    append_host_results(host_cache->commit_loads());
+                }
+                if (const auto found = host_cache->find(layer, expert); found.has_value()) {
+                    return resolve_mapped_slot(layer, expert, *found, did_read);
+                }
+                host_cache->end_waves({});
+                leased = host_cache->lease(layer, expert);
+                if (!leased.has_value()) {
+                    throw std::runtime_error(
+                        "HybridColdExpertHook: no reusable Host Cache slot for layer " + std::to_string(layer) +
+                        " expert " + std::to_string(expert));
+                }
+            }
+        }
+        const hostcache::HostSlot slot = *leased;
+        host_cache->demand(slot);
+        did_read = true;
+        wait_landed(slot);
+        append_host_results(host_cache->commit_loads());
+        return verify_resolved_slot(layer, expert);
     }
 
     void build_mask(
@@ -610,21 +611,6 @@ struct HybridColdExpertHook::Impl {
         prefill->execute(p);
         const PrefillH2dStats& after = prefill->stats();
         telemetry.h2d_fetch_bytes += after.h2d_bytes - before.h2d_bytes;
-    }
-
-    void execute_prefill(
-        const model::ColdExpertDispatchArgs& args, std::span<Tensor> outputs, const std::vector<Resolved>& resolved) {
-        std::vector<PrefillExpertRecord> records;
-        records.reserve(resolved.size());
-        for (const Resolved& r : resolved) {
-            records.push_back(PrefillExpertRecord{r.expert, r.record});
-        }
-        run_prefill_batch(args, outputs, records, /*reset_accum=*/true, /*finalize=*/true);
-        std::uint64_t picks = 0;
-        for (const Resolved& r : resolved) {
-            picks += r.entries_count;
-        }
-        telemetry.host_pcie_picks += picks;
     }
 
     // Under prefill scan isolation: hits accumulate first, then offline misses stream through Host Cache Stream
@@ -1087,7 +1073,6 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
         return;
     }
 
-    std::vector<hostcache::HostSlot> pinned_slots;
     struct PinGuard {
         hostcache::HostCache* cache = nullptr;
         std::vector<hostcache::HostSlot>& pinned;
@@ -1100,7 +1085,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
             }
             pinned.clear();
         }
-    } pin_guard{host_cache, pinned_slots};
+    };
 
     struct ColdStartInfo {
         bool online = false;   // resident or transient in Host Cache at dispatch start
@@ -1118,9 +1103,9 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
         start_info[i].loading = state == hostcache::HostCache::State::loading;
     }
 
-    KernelJobGuard kernel_job{kernel.get()};
-
     if (isolate_prefill) {
+        std::vector<hostcache::HostSlot> pinned_slots;
+        PinGuard pin_guard{host_cache, pinned_slots};
         // Resident/transient/loading hits keep the find/join path; offline misses stay unmapped and stream through
         // Host Cache Stream Slots. Non-resident found hits are pinned so stream slot reuse cannot take them.
         std::vector<PrefillExpertRecord> hit_records;
@@ -1140,7 +1125,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
                 continue;
             }
             bool did_read = false;
-            const hostcache::HostSlot slot = resolve_host_slot(args.layer, r.expert, did_read);
+            const hostcache::HostSlot slot = resolve_mapped_slot(args.layer, r.expert, *found, did_read);
             const auto state = host_cache->state(slot);
             if ((state == hostcache::HostCache::State::transient || state == hostcache::HostCache::State::free) &&
                 (host_cache->flags(slot) & hostcache::HostCache::Flag::pinned) == 0u) {
@@ -1171,19 +1156,18 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
         return;
     }
 
-    for (std::size_t i = 0; i < resolved.size(); ++i) {
-        Resolved& r = resolved[i];
-        if (r.loaned) {
-            telemetry.loaned_picks += r.entries_count;
-            continue;
-        }
-        bool did_read = false;
-        const hostcache::HostSlot slot = resolve_host_slot(args.layer, r.expert, did_read);
-        if (host_cache->state(slot) == hostcache::HostCache::State::transient &&
+    observe_policy();
+
+    const auto pin_if_needed = [&](const hostcache::HostSlot& slot, std::vector<hostcache::HostSlot>& wave_pinned) {
+        const auto state = host_cache->state(slot);
+        if ((state == hostcache::HostCache::State::transient || state == hostcache::HostCache::State::free) &&
             (host_cache->flags(slot) & hostcache::HostCache::Flag::pinned) == 0u) {
             host_cache->pin(slot);
-            pinned_slots.push_back(slot);
+            wave_pinned.push_back(slot);
         }
+    };
+    const auto record_resolved_slot = [&](std::size_t i, const hostcache::HostSlot& slot, bool did_read) {
+        Resolved& r = resolved[i];
         if (!start_info[i].online) {
             telemetry.offline_picks += r.entries_count;
         }
@@ -1199,12 +1183,84 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
                 telemetry.host_pcie_picks += r.entries_count;
             }
         }
-    }
+    };
 
-    observe_policy();
+    std::vector<std::size_t> pending_offline;
+    pending_offline.reserve(resolved.size());
+    std::size_t offline_cursor = 0;
+    bool first_wave = true;
+
+    const auto fill_wave = [&](std::vector<std::size_t>& wave_indices, std::vector<hostcache::HostSlot>& wave_pinned) {
+        wave_indices.clear();
+        if (first_wave) {
+            for (std::size_t i = 0; i < resolved.size(); ++i) {
+                Resolved& r = resolved[i];
+                if (r.loaned) {
+                    telemetry.loaned_picks += r.entries_count;
+                    wave_indices.push_back(i);
+                    continue;
+                }
+                if (const auto found = host_cache->find(args.layer, r.expert); found.has_value()) {
+                    bool did_read = false;
+                    const hostcache::HostSlot slot = resolve_mapped_slot(args.layer, r.expert, *found, did_read);
+                    pin_if_needed(slot, wave_pinned);
+                    record_resolved_slot(i, slot, did_read);
+                    wave_indices.push_back(i);
+                } else {
+                    pending_offline.push_back(i);
+                }
+            }
+        }
+        while (offline_cursor < pending_offline.size()) {
+            const std::size_t i = pending_offline[offline_cursor];
+            const Resolved& r = resolved[i];
+            bool did_read = false;
+            const auto slot =
+                try_lease_offline_slot(args.layer, r.expert, /*allow_fallback=*/wave_pinned.empty(), did_read);
+            if (!slot.has_value()) {
+                break;
+            }
+            pin_if_needed(*slot, wave_pinned);
+            record_resolved_slot(i, *slot, did_read);
+            wave_indices.push_back(i);
+            ++offline_cursor;
+        }
+    };
 
     if (args.phase == placement::Phase::prefill) {
-        execute_prefill(args, outputs, resolved);
+        std::vector<std::size_t> wave_indices;
+        wave_indices.reserve(resolved.size());
+        std::vector<PrefillExpertRecord> records;
+        records.reserve(resolved.size());
+        for (;;) {
+            bool last_wave = false;
+            {
+                std::vector<hostcache::HostSlot> wave_pinned;
+                PinGuard wave_pin_guard{host_cache, wave_pinned};
+                fill_wave(wave_indices, wave_pinned);
+                last_wave = offline_cursor >= pending_offline.size();
+                records.clear();
+                for (const std::size_t i : wave_indices) {
+                    const Resolved& r = resolved[i];
+                    records.push_back(PrefillExpertRecord{r.expert, r.record});
+                }
+                std::sort(
+                    records.begin(), records.end(), [](const PrefillExpertRecord& a, const PrefillExpertRecord& b) {
+                        return a.expert < b.expert;
+                    });
+                run_prefill_batch(args, outputs, records, /*reset_accum=*/first_wave, /*finalize=*/last_wave);
+                first_wave = false;
+            }
+            if (last_wave) {
+                break;
+            }
+            host_cache->end_waves({});
+        }
+        std::uint64_t picks = 0;
+        for (const Resolved& r : resolved) {
+            picks += r.entries_count;
+        }
+        telemetry.host_pcie_picks += picks;
         layer_plan->observe(args.layer, cls.unique_cold, cls.cold_rows, 0.0, 0.0, 0.0);
         emit_step_progress();
         return;
@@ -1244,162 +1300,209 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
         double h2d_service_total_us = 0.0;
         double h2d_queue_max_us = 0.0;
 
-        for (std::size_t i = 0; i < resolved.size(); ++i) {
-            const Resolved& r = resolved[i];
-            std::vector<std::int32_t> rows;
-            rows.reserve(entries_by_idx[i].size());
-            for (const ColdPickEntry& e : entries_by_idx[i]) {
-                rows.push_back(e.row);
-            }
-            std::sort(rows.begin(), rows.end());
-            rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
-            if (rows.empty() || R == 0u) {
-                continue;
-            }
-            const int rank = r.loaned ? r.rank : (r.cpu ? 0 : r.rank);
-            contrib_values.resize((next_slot + rows.size()) * dim);
-            const float* src_row_base = nullptr;
-            if (r.cpu) {
-                prepare_cpu_x();
-                std::vector<host::ColdPick> picks;
-                picks.reserve(entries_by_idx[i].size());
-                for (const ColdPickEntry& e : entries_by_idx[i]) {
-                    picks.push_back(
-                        host::ColdPick{
-                            .row = e.row,
-                            .expert = e.expert,
-                            .weight = e.weight,
-                            .group = 0,
-                            .record = r.record,
-                            .landed = r.landed,
-                        });
-                }
-                kernel_job.start(
-                    args.layer,
-                    std::span<const float>{cpu_x_host.data(), R * dim},
-                    static_cast<int>(R),
-                    std::span<const host::ColdPick>{picks.data(), picks.size()},
-                    std::span<float>{cpu_y_host.data(), R * dim},
-                    config.spin_us,
-                    host::WaveReads{},
-                    /*gpu_decode_math=*/true);
-                const auto wait_t0 = std::chrono::steady_clock::now();
-                const host::JobTimes jt = kernel_job.wait();
-                const auto wait_t1 = std::chrono::steady_clock::now();
-                telemetry.stall_ms += duration_ms(wait_t0, wait_t1);
-                cpu_queue_max_us = std::max(cpu_queue_max_us, duration_us(jt.start, jt.first_task));
-                cpu_service_total_us += duration_us(jt.first_task, jt.done);
-                ++cpu_experts;
-                src_row_base = cpu_y_host.data();
-            } else {
-                auto& rank_state = ranks[static_cast<std::size_t>(rank)];
-                Device& dev = *devices[static_cast<std::size_t>(rank)];
-                Stream& comp = compute_stream_for(rank, args);
-                const std::array<std::int32_t, 1> one{r.expert};
-                build_mask(
-                    one,
-                    args.picks_host,
-                    args.weights_host,
-                    args.active_rows,
-                    args.bucket_rows,
-                    args.top_k,
-                    rank_state.picks_host,
-                    rank_state.weights_host);
-                Tensor picks_view = rank_state.picks_dev.view(0u, Shape{R, top_k}, DataType::I32);
-                Tensor weights_view = rank_state.router_weights_dev.view(0u, Shape{R, top_k}, DataType::F32);
-                Tensor tmp_view = rank_state.tmp.view(0u, Shape{R, dim}, DataType::F32);
-                const Tensor& x = x_for_rank(rank, args);
-                if (r.loaned) {
-                    const cache::LoanedSlot& item = r.loaned_slot;
-                    amiom::detail::ScopedDevice guard(dev.ordinal());
-                    copy_to_device(
-                        comp,
-                        std::as_bytes(std::span<const std::int32_t>{rank_state.picks_host.data(), total_entries}),
-                        picks_view,
-                        0u);
-                    copy_to_device(
-                        comp,
-                        std::as_bytes(std::span<const float>{rank_state.weights_host.data(), total_entries}),
-                        weights_view,
-                        0u);
-                    Tensor w1(item.w1.buffer(), item.w1.byte_offset(), Shape{1u, inter, dim}, item.w1.dtype());
-                    Tensor w3(item.w3.buffer(), item.w3.byte_offset(), Shape{1u, inter, dim}, item.w3.dtype());
-                    Tensor w2(item.w2.buffer(), item.w2.byte_offset(), Shape{1u, dim, inter}, item.w2.dtype());
-                    rank_state.compute_start->record(comp);
-                    launch_moe(
-                        shape, fmt, x, w1, w3, w2, picks_view, weights_view, tmp_view, rank_state.scratch, 1u, comp);
-                    rank_state.compute_done->record(comp);
-                } else {
-                    {
-                        ActiveFetchGateScope gate(expert_cache->pacing_gate());
-                        amiom::detail::ScopedDevice guard(dev.ordinal());
-                        Stream& xfer = dev.transfer_stream();
-                        rank_state.dma_start->record(xfer);
-                        const auto marker_t0 = std::chrono::steady_clock::now();
-                        // Queue wait: host-observed delay for the stream-start marker to execute behind prior
-                        // transfer-stream work, sampled before this expert's copies are enqueued.
-                        rank_state.dma_start->synchronize();
-                        h2d_queue_max_us =
-                            std::max(h2d_queue_max_us, duration_us(marker_t0, std::chrono::steady_clock::now()));
-                        std::size_t record_offset = 0u;
-                        for (std::size_t m = 0; m < 3u; ++m) {
-                            const std::size_t slice = fmt.matrix_slice_bytes[m];
-                            copy_to_device(
-                                xfer,
-                                std::span<const std::byte>{r.record + record_offset, slice},
-                                rank_state.weights_slab[m],
-                                0u);
-                            record_offset += slice;
-                        }
-                        rank_state.dma_done->record(xfer);
-                        rank_state.dma_done->synchronize();
-                        const double service_us =
-                            static_cast<double>(Event::elapsed_ms(*rank_state.dma_start, *rank_state.dma_done)) *
-                            1000.0;
-                        h2d_service_total_us += service_us;
-                        ++h2d_experts;
-                        telemetry.h2d_fetch_bytes += layer_slice_sum;
+        std::vector<std::size_t> wave_indices;
+        wave_indices.reserve(resolved.size());
+        for (;;) {
+            bool last_wave = false;
+            {
+                std::vector<hostcache::HostSlot> wave_pinned;
+                PinGuard wave_pin_guard{host_cache, wave_pinned};
+                KernelJobGuard wave_kernel_job{kernel.get()};
+                fill_wave(wave_indices, wave_pinned);
+                last_wave = offline_cursor >= pending_offline.size();
+                first_wave = false;
+
+                for (const std::size_t i : wave_indices) {
+                    const Resolved& r = resolved[i];
+                    std::vector<std::int32_t> rows;
+                    rows.reserve(entries_by_idx[i].size());
+                    for (const ColdPickEntry& e : entries_by_idx[i]) {
+                        rows.push_back(e.row);
                     }
-                    amiom::detail::ScopedDevice guard(dev.ordinal());
-                    copy_to_device(
-                        comp,
-                        std::as_bytes(std::span<const std::int32_t>{rank_state.picks_host.data(), total_entries}),
-                        picks_view,
-                        0u);
-                    copy_to_device(
-                        comp,
-                        std::as_bytes(std::span<const float>{rank_state.weights_host.data(), total_entries}),
-                        weights_view,
-                        0u);
-                    Tensor w1 = rank_state.weights_slab[0].view(0u, Shape{1u, inter, dim}, fmt.matrix_dtypes[0]);
-                    Tensor w3 = rank_state.weights_slab[1].view(0u, Shape{1u, inter, dim}, fmt.matrix_dtypes[1]);
-                    Tensor w2 = rank_state.weights_slab[2].view(0u, Shape{1u, dim, inter}, fmt.matrix_dtypes[2]);
-                    rank_state.compute_start->record(comp);
-                    launch_moe(
-                        shape, fmt, x, w1, w3, w2, picks_view, weights_view, tmp_view, rank_state.scratch, 1u, comp);
-                    rank_state.compute_done->record(comp);
+                    std::sort(rows.begin(), rows.end());
+                    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+                    if (rows.empty() || R == 0u) {
+                        continue;
+                    }
+                    const int rank = r.loaned ? r.rank : (r.cpu ? 0 : r.rank);
+                    contrib_values.resize((next_slot + rows.size()) * dim);
+                    const float* src_row_base = nullptr;
+                    if (r.cpu) {
+                        prepare_cpu_x();
+                        std::vector<host::ColdPick> picks;
+                        picks.reserve(entries_by_idx[i].size());
+                        for (const ColdPickEntry& e : entries_by_idx[i]) {
+                            picks.push_back(
+                                host::ColdPick{
+                                    .row = e.row,
+                                    .expert = e.expert,
+                                    .weight = e.weight,
+                                    .group = 0,
+                                    .record = r.record,
+                                    .landed = r.landed,
+                                });
+                        }
+                        wave_kernel_job.start(
+                            args.layer,
+                            std::span<const float>{cpu_x_host.data(), R * dim},
+                            static_cast<int>(R),
+                            std::span<const host::ColdPick>{picks.data(), picks.size()},
+                            std::span<float>{cpu_y_host.data(), R * dim},
+                            config.spin_us,
+                            host::WaveReads{},
+                            /*gpu_decode_math=*/true);
+                        const auto wait_t0 = std::chrono::steady_clock::now();
+                        const host::JobTimes jt = wave_kernel_job.wait();
+                        const auto wait_t1 = std::chrono::steady_clock::now();
+                        telemetry.stall_ms += duration_ms(wait_t0, wait_t1);
+                        cpu_queue_max_us = std::max(cpu_queue_max_us, duration_us(jt.start, jt.first_task));
+                        cpu_service_total_us += duration_us(jt.first_task, jt.done);
+                        ++cpu_experts;
+                        src_row_base = cpu_y_host.data();
+                    } else {
+                        auto& rank_state = ranks[static_cast<std::size_t>(rank)];
+                        Device& dev = *devices[static_cast<std::size_t>(rank)];
+                        Stream& comp = compute_stream_for(rank, args);
+                        const std::array<std::int32_t, 1> one{r.expert};
+                        build_mask(
+                            one,
+                            args.picks_host,
+                            args.weights_host,
+                            args.active_rows,
+                            args.bucket_rows,
+                            args.top_k,
+                            rank_state.picks_host,
+                            rank_state.weights_host);
+                        Tensor picks_view = rank_state.picks_dev.view(0u, Shape{R, top_k}, DataType::I32);
+                        Tensor weights_view = rank_state.router_weights_dev.view(0u, Shape{R, top_k}, DataType::F32);
+                        Tensor tmp_view = rank_state.tmp.view(0u, Shape{R, dim}, DataType::F32);
+                        const Tensor& x = x_for_rank(rank, args);
+                        if (r.loaned) {
+                            const cache::LoanedSlot& item = r.loaned_slot;
+                            amiom::detail::ScopedDevice guard(dev.ordinal());
+                            copy_to_device(
+                                comp,
+                                std::as_bytes(
+                                    std::span<const std::int32_t>{rank_state.picks_host.data(), total_entries}),
+                                picks_view,
+                                0u);
+                            copy_to_device(
+                                comp,
+                                std::as_bytes(std::span<const float>{rank_state.weights_host.data(), total_entries}),
+                                weights_view,
+                                0u);
+                            Tensor w1(item.w1.buffer(), item.w1.byte_offset(), Shape{1u, inter, dim}, item.w1.dtype());
+                            Tensor w3(item.w3.buffer(), item.w3.byte_offset(), Shape{1u, inter, dim}, item.w3.dtype());
+                            Tensor w2(item.w2.buffer(), item.w2.byte_offset(), Shape{1u, dim, inter}, item.w2.dtype());
+                            rank_state.compute_start->record(comp);
+                            launch_moe(
+                                shape,
+                                fmt,
+                                x,
+                                w1,
+                                w3,
+                                w2,
+                                picks_view,
+                                weights_view,
+                                tmp_view,
+                                rank_state.scratch,
+                                1u,
+                                comp);
+                            rank_state.compute_done->record(comp);
+                        } else {
+                            {
+                                ActiveFetchGateScope gate(expert_cache->pacing_gate());
+                                amiom::detail::ScopedDevice guard(dev.ordinal());
+                                Stream& xfer = dev.transfer_stream();
+                                rank_state.dma_start->record(xfer);
+                                const auto marker_t0 = std::chrono::steady_clock::now();
+                                // Queue wait: host-observed delay for the stream-start marker to execute behind prior
+                                // transfer-stream work, sampled before this expert's copies are enqueued.
+                                rank_state.dma_start->synchronize();
+                                h2d_queue_max_us = std::max(
+                                    h2d_queue_max_us, duration_us(marker_t0, std::chrono::steady_clock::now()));
+                                std::size_t record_offset = 0u;
+                                for (std::size_t m = 0; m < 3u; ++m) {
+                                    const std::size_t slice = fmt.matrix_slice_bytes[m];
+                                    copy_to_device(
+                                        xfer,
+                                        std::span<const std::byte>{r.record + record_offset, slice},
+                                        rank_state.weights_slab[m],
+                                        0u);
+                                    record_offset += slice;
+                                }
+                                rank_state.dma_done->record(xfer);
+                                rank_state.dma_done->synchronize();
+                                const double service_us = static_cast<double>(Event::elapsed_ms(
+                                                              *rank_state.dma_start, *rank_state.dma_done)) *
+                                                          1000.0;
+                                h2d_service_total_us += service_us;
+                                ++h2d_experts;
+                                telemetry.h2d_fetch_bytes += layer_slice_sum;
+                            }
+                            amiom::detail::ScopedDevice guard(dev.ordinal());
+                            copy_to_device(
+                                comp,
+                                std::as_bytes(
+                                    std::span<const std::int32_t>{rank_state.picks_host.data(), total_entries}),
+                                picks_view,
+                                0u);
+                            copy_to_device(
+                                comp,
+                                std::as_bytes(std::span<const float>{rank_state.weights_host.data(), total_entries}),
+                                weights_view,
+                                0u);
+                            Tensor w1 =
+                                rank_state.weights_slab[0].view(0u, Shape{1u, inter, dim}, fmt.matrix_dtypes[0]);
+                            Tensor w3 =
+                                rank_state.weights_slab[1].view(0u, Shape{1u, inter, dim}, fmt.matrix_dtypes[1]);
+                            Tensor w2 =
+                                rank_state.weights_slab[2].view(0u, Shape{1u, dim, inter}, fmt.matrix_dtypes[2]);
+                            rank_state.compute_start->record(comp);
+                            launch_moe(
+                                shape,
+                                fmt,
+                                x,
+                                w1,
+                                w3,
+                                w2,
+                                picks_view,
+                                weights_view,
+                                tmp_view,
+                                rank_state.scratch,
+                                1u,
+                                comp);
+                            rank_state.compute_done->record(comp);
+                        }
+                        copy_to_host(
+                            comp,
+                            tmp_view,
+                            0u,
+                            std::as_writable_bytes(std::span<float>{device_out_host.data(), R * dim}),
+                            true);
+                        const double compute_us = static_cast<double>(Event::elapsed_ms(
+                                                      *rank_state.compute_start, *rank_state.compute_done)) *
+                                                  1000.0;
+                        if (compute_us > 0.0) {
+                            gpu_service_total_us += compute_us;
+                        }
+                        ++gpu_experts;
+                        src_row_base = device_out_host.data();
+                    }
+                    for (const std::int32_t row : rows) {
+                        const std::size_t slot = next_slot++;
+                        std::copy_n(
+                            src_row_base + static_cast<std::size_t>(row) * dim,
+                            dim,
+                            contrib_values.data() + slot * dim);
+                        row_contribs[static_cast<std::size_t>(row)].push_back(RowContribution{r.expert, slot});
+                    }
                 }
-                copy_to_host(
-                    comp,
-                    tmp_view,
-                    0u,
-                    std::as_writable_bytes(std::span<float>{device_out_host.data(), R * dim}),
-                    true);
-                const double compute_us =
-                    static_cast<double>(Event::elapsed_ms(*rank_state.compute_start, *rank_state.compute_done)) *
-                    1000.0;
-                if (compute_us > 0.0) {
-                    gpu_service_total_us += compute_us;
-                }
-                ++gpu_experts;
-                src_row_base = device_out_host.data();
             }
-            for (const std::int32_t row : rows) {
-                const std::size_t slot = next_slot++;
-                std::copy_n(
-                    src_row_base + static_cast<std::size_t>(row) * dim, dim, contrib_values.data() + slot * dim);
-                row_contribs[static_cast<std::size_t>(row)].push_back(RowContribution{r.expert, slot});
+            if (last_wave) {
+                break;
             }
+            host_cache->end_waves({});
         }
 
         // Execution rank can change with the split. Round the global expert-ID fold once on rank 0.
@@ -1449,51 +1552,15 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
         return;
     }
 
-    std::vector<std::vector<const Resolved*>> gpu_items(static_cast<std::size_t>(world));
-    std::vector<host::ColdPick> cpu_picks;
-    std::size_t cpu_unique_experts = 0;
+    std::vector<std::uint8_t> had_work(static_cast<std::size_t>(world), 0u);
     for (const Resolved& r : resolved) {
         if (r.cpu) {
-            ++cpu_unique_experts;
-            for (const ColdPickEntry& e : entries_by_idx[r.cold_index]) {
-                cpu_picks.push_back(
-                    host::ColdPick{
-                        .row = e.row,
-                        .expert = e.expert,
-                        .weight = e.weight,
-                        .group = 0,
-                        .record = r.record,
-                        .landed = r.landed,
-                    });
-            }
+            had_work[0] = 1u;
         } else {
-            gpu_items[static_cast<std::size_t>(r.destination)].push_back(&r);
+            had_work[static_cast<std::size_t>(r.destination)] = 1u;
         }
     }
-
-    const bool cpu_launched = !cpu_picks.empty();
-    if (cpu_launched) {
-        const Tensor& x0 = x_for_rank(0, args);
-        Stream& comp0 = compute_stream_for(0, args);
-        copy_to_host(
-            comp0, x0, 0u, std::as_writable_bytes(std::span<std::uint16_t>{x_bf16_host.data(), R * dim}), true);
-        for (std::size_t i = 0; i < R * dim; ++i) {
-            cpu_x_host[i] = BFloat16{x_bf16_host[i]}.to_float();
-        }
-        kernel_job.start(
-            args.layer,
-            std::span<const float>{cpu_x_host.data(), R * dim},
-            static_cast<int>(R),
-            cpu_picks,
-            std::span<float>{cpu_y_host.data(), R * dim},
-            config.spin_us,
-            host::WaveReads{});
-    }
-
-    std::vector<std::uint8_t> had_work(static_cast<std::size_t>(world), 0u);
     for (int r = 0; r < world; ++r) {
-        had_work[static_cast<std::size_t>(r)] =
-            (!gpu_items[static_cast<std::size_t>(r)].empty() || (r == 0 && cpu_launched)) ? 1u : 0u;
         if (had_work[static_cast<std::size_t>(r)] == 0u || R == 0u) {
             continue;
         }
@@ -1504,273 +1571,355 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
         AMIOM_HIP_CHECK(hipMemsetAsync(accum_view.data(), 0, R * dim * sizeof(float), comp.raw()));
     }
 
-    double gpu_service_total_us = 0.0;
-    std::vector<std::uint8_t> pending(static_cast<std::size_t>(world), 0u);
-    const auto wait_pending = [&](int r) {
-        if (pending[static_cast<std::size_t>(r)] != 0u) {
-            auto& rank = ranks[static_cast<std::size_t>(r)];
-            rank.compute_done->synchronize();
-            const double compute_us =
-                static_cast<double>(Event::elapsed_ms(*rank.compute_start, *rank.compute_done)) * 1000.0;
-            if (compute_us > 0.0) {
-                gpu_service_total_us += compute_us;
-            }
-            pending[static_cast<std::size_t>(r)] = 0u;
+    bool cpu_prepared = false;
+    const auto prepare_cpu_x = [&]() {
+        if (cpu_prepared) {
+            return;
         }
+        const Tensor& x0 = x_for_rank(0, args);
+        Stream& comp0 = compute_stream_for(0, args);
+        copy_to_host(
+            comp0, x0, 0u, std::as_writable_bytes(std::span<std::uint16_t>{x_bf16_host.data(), R * dim}), true);
+        for (std::size_t i = 0; i < R * dim; ++i) {
+            cpu_x_host[i] = BFloat16{x_bf16_host[i]}.to_float();
+        }
+        cpu_prepared = true;
     };
+
     const std::size_t staging = static_cast<std::size_t>(config.decode_staging_slots);
     const std::size_t layer_slice_sum =
         fmt.matrix_slice_bytes[0] + fmt.matrix_slice_bytes[1] + fmt.matrix_slice_bytes[2];
-    std::vector<std::vector<std::int32_t>> batch_experts(static_cast<std::size_t>(world));
-
-    std::vector<std::size_t> gpu_offset(static_cast<std::size_t>(world), 0u);
+    double gpu_service_total_us = 0.0;
     double h2d_service_total_us = 0.0;
     double h2d_queue_wait_us = 0.0;
     std::size_t h2d_unique_count = 0;
+    std::size_t gpu_unique = 0;
+    double cpu_service_total_us = 0.0;
+    double cpu_queue_us = 0.0;
+    std::size_t cpu_unique_total = 0;
+
+    std::vector<std::size_t> wave_indices;
+    wave_indices.reserve(resolved.size());
+    std::vector<std::vector<const Resolved*>> gpu_items(static_cast<std::size_t>(world));
+    std::vector<host::ColdPick> cpu_picks;
+    std::vector<std::vector<std::int32_t>> batch_experts(static_cast<std::size_t>(world));
+
     for (;;) {
-        bool any = false;
-        std::vector<std::size_t> batch_size(static_cast<std::size_t>(world), 0u);
-        for (int r = 0; r < world; ++r) {
-            auto& list = gpu_items[static_cast<std::size_t>(r)];
-            if (gpu_offset[static_cast<std::size_t>(r)] >= list.size()) {
-                continue;
+        bool last_wave = false;
+        {
+            std::vector<hostcache::HostSlot> wave_pinned;
+            PinGuard wave_pin_guard{host_cache, wave_pinned};
+            KernelJobGuard wave_kernel_job{kernel.get()};
+            fill_wave(wave_indices, wave_pinned);
+            last_wave = offline_cursor >= pending_offline.size();
+            first_wave = false;
+            std::sort(wave_indices.begin(), wave_indices.end());
+
+            for (auto& list : gpu_items) {
+                list.clear();
             }
-            any = true;
-            wait_pending(r);
-            const std::size_t off = gpu_offset[static_cast<std::size_t>(r)];
-            // Stop at a loan so its contribution keeps its place. With three or more
-            // summands a partial batch could change F32 parenthesization. Keep batches
-            // row-disjoint in that case.
-            std::size_t batch = 0;
-            std::vector<bool> used(list.size() > 2 ? R : 0u);
-            while (batch < staging && off + batch < list.size()) {
-                const auto& item = *list[off + batch];
-                if (item.loaned) {
+            cpu_picks.clear();
+            for (const std::size_t i : wave_indices) {
+                const Resolved& r = resolved[i];
+                if (r.cpu) {
+                    ++cpu_unique_total;
+                    for (const ColdPickEntry& e : entries_by_idx[r.cold_index]) {
+                        cpu_picks.push_back(
+                            host::ColdPick{
+                                .row = e.row,
+                                .expert = e.expert,
+                                .weight = e.weight,
+                                .group = 0,
+                                .record = r.record,
+                                .landed = r.landed,
+                            });
+                    }
+                } else {
+                    gpu_items[static_cast<std::size_t>(r.destination)].push_back(&r);
+                    ++gpu_unique;
+                }
+            }
+
+            const bool cpu_launched = !cpu_picks.empty();
+            if (cpu_launched) {
+                prepare_cpu_x();
+                wave_kernel_job.start(
+                    args.layer,
+                    std::span<const float>{cpu_x_host.data(), R * dim},
+                    static_cast<int>(R),
+                    cpu_picks,
+                    std::span<float>{cpu_y_host.data(), R * dim},
+                    config.spin_us,
+                    host::WaveReads{});
+            }
+
+            std::vector<std::uint8_t> pending(static_cast<std::size_t>(world), 0u);
+            const auto wait_pending = [&](int r) {
+                if (pending[static_cast<std::size_t>(r)] != 0u) {
+                    auto& rank = ranks[static_cast<std::size_t>(r)];
+                    rank.compute_done->synchronize();
+                    const double compute_us =
+                        static_cast<double>(Event::elapsed_ms(*rank.compute_start, *rank.compute_done)) * 1000.0;
+                    if (compute_us > 0.0) {
+                        gpu_service_total_us += compute_us;
+                    }
+                    pending[static_cast<std::size_t>(r)] = 0u;
+                }
+            };
+
+            std::vector<std::size_t> gpu_offset(static_cast<std::size_t>(world), 0u);
+            for (;;) {
+                bool any = false;
+                std::vector<std::size_t> batch_size(static_cast<std::size_t>(world), 0u);
+                for (int r = 0; r < world; ++r) {
+                    auto& list = gpu_items[static_cast<std::size_t>(r)];
+                    if (gpu_offset[static_cast<std::size_t>(r)] >= list.size()) {
+                        continue;
+                    }
+                    any = true;
+                    wait_pending(r);
+                    const std::size_t off = gpu_offset[static_cast<std::size_t>(r)];
+                    // Stop at a loan so its contribution keeps its place. With three or more
+                    // summands a partial batch could change F32 parenthesization. Keep batches
+                    // row-disjoint in that case.
+                    std::size_t batch = 0;
+                    std::vector<bool> used(list.size() > 2 ? R : 0u);
+                    while (batch < staging && off + batch < list.size()) {
+                        const auto& item = *list[off + batch];
+                        if (item.loaned) {
+                            break;
+                        }
+                        if (!used.empty()) {
+                            const auto& entries = entries_by_idx[item.cold_index];
+                            if (std::any_of(entries.begin(), entries.end(), [&](auto& e) { return used[e.row]; })) {
+                                break;
+                            }
+                            for (const auto& e : entries) {
+                                used[e.row] = true;
+                            }
+                        }
+                        ++batch;
+                    }
+                    batch_size[static_cast<std::size_t>(r)] = batch;
+                    auto& be = batch_experts[static_cast<std::size_t>(r)];
+                    be.clear();
+                    be.reserve(batch);
+                    for (std::size_t s = 0; s < batch; ++s) {
+                        be.push_back(list[off + s]->expert);
+                    }
+                    auto& rank = ranks[static_cast<std::size_t>(r)];
+                    build_mask(
+                        be,
+                        args.picks_host,
+                        args.weights_host,
+                        args.active_rows,
+                        args.bucket_rows,
+                        args.top_k,
+                        rank.picks_host,
+                        rank.weights_host);
+                }
+                if (!any) {
                     break;
                 }
-                if (!used.empty()) {
-                    const auto& entries = entries_by_idx[item.cold_index];
-                    if (std::any_of(entries.begin(), entries.end(), [&](auto& e) { return used[e.row]; })) {
-                        break;
+                {
+                    ActiveFetchGateScope gate(expert_cache->pacing_gate());
+                    // Queue wait: time for each rank's stream-start marker to reach the head of its transfer stream
+                    // behind prior H2D/D2H work, sampled before this wave's copies are enqueued.
+                    for (int r = 0; r < world; ++r) {
+                        const std::size_t ru = static_cast<std::size_t>(r);
+                        if (batch_size[ru] == 0u) {
+                            continue;
+                        }
+                        auto& rank = ranks[ru];
+                        Stream& xfer = rank.device->transfer_stream();
+                        rank.dma_start->record(xfer);
+                        const auto marker_t0 = std::chrono::steady_clock::now();
+                        rank.dma_start->synchronize();
+                        h2d_queue_wait_us =
+                            std::max(h2d_queue_wait_us, duration_us(marker_t0, std::chrono::steady_clock::now()));
                     }
-                    for (const auto& e : entries) {
-                        used[e.row] = true;
-                    }
-                }
-                ++batch;
-            }
-            batch_size[static_cast<std::size_t>(r)] = batch;
-            auto& be = batch_experts[static_cast<std::size_t>(r)];
-            be.clear();
-            be.reserve(batch);
-            for (std::size_t s = 0; s < batch; ++s) {
-                be.push_back(list[off + s]->expert);
-            }
-            auto& rank = ranks[static_cast<std::size_t>(r)];
-            build_mask(
-                be,
-                args.picks_host,
-                args.weights_host,
-                args.active_rows,
-                args.bucket_rows,
-                args.top_k,
-                rank.picks_host,
-                rank.weights_host);
-        }
-        if (!any) {
-            break;
-        }
-        {
-            ActiveFetchGateScope gate(expert_cache->pacing_gate());
-            // Queue wait: time for each rank's stream-start marker to reach the head of its transfer stream
-            // behind prior H2D/D2H work, sampled before this wave's copies are enqueued.
-            for (int r = 0; r < world; ++r) {
-                const std::size_t ru = static_cast<std::size_t>(r);
-                if (batch_size[ru] == 0u) {
-                    continue;
-                }
-                auto& rank = ranks[ru];
-                Stream& xfer = rank.device->transfer_stream();
-                rank.dma_start->record(xfer);
-                const auto marker_t0 = std::chrono::steady_clock::now();
-                rank.dma_start->synchronize();
-                h2d_queue_wait_us =
-                    std::max(h2d_queue_wait_us, duration_us(marker_t0, std::chrono::steady_clock::now()));
-            }
-            for (int r = 0; r < world; ++r) {
-                const std::size_t batch = batch_size[static_cast<std::size_t>(r)];
-                if (batch == 0u) {
-                    continue;
-                }
-                auto& rank = ranks[static_cast<std::size_t>(r)];
-                Device& dev = *rank.device;
-                Stream& xfer = dev.transfer_stream();
-                const std::size_t off = gpu_offset[static_cast<std::size_t>(r)];
-                Tensor picks_view = rank.picks_dev.view(0u, Shape{R, top_k}, DataType::I32);
-                Tensor weights_view = rank.router_weights_dev.view(0u, Shape{R, top_k}, DataType::F32);
-                copy_to_device(
-                    xfer,
-                    std::as_bytes(std::span<const std::int32_t>{rank.picks_host.data(), total_entries}),
-                    picks_view,
-                    0u);
-                copy_to_device(
-                    xfer,
-                    std::as_bytes(std::span<const float>{rank.weights_host.data(), total_entries}),
-                    weights_view,
-                    0u);
-                for (std::size_t s = 0; s < batch; ++s) {
-                    const Resolved& item = *gpu_items[static_cast<std::size_t>(r)][off + s];
-                    std::size_t record_offset = 0u;
-                    for (std::size_t m = 0; m < 3u; ++m) {
-                        const std::size_t slice = fmt.matrix_slice_bytes[m];
+                    for (int r = 0; r < world; ++r) {
+                        const std::size_t batch = batch_size[static_cast<std::size_t>(r)];
+                        if (batch == 0u) {
+                            continue;
+                        }
+                        auto& rank = ranks[static_cast<std::size_t>(r)];
+                        Device& dev = *rank.device;
+                        Stream& xfer = dev.transfer_stream();
+                        const std::size_t off = gpu_offset[static_cast<std::size_t>(r)];
+                        Tensor picks_view = rank.picks_dev.view(0u, Shape{R, top_k}, DataType::I32);
+                        Tensor weights_view = rank.router_weights_dev.view(0u, Shape{R, top_k}, DataType::F32);
                         copy_to_device(
                             xfer,
-                            std::span<const std::byte>{item.record + record_offset, slice},
-                            rank.weights_slab[m],
-                            s * slice);
-                        record_offset += slice;
+                            std::as_bytes(std::span<const std::int32_t>{rank.picks_host.data(), total_entries}),
+                            picks_view,
+                            0u);
+                        copy_to_device(
+                            xfer,
+                            std::as_bytes(std::span<const float>{rank.weights_host.data(), total_entries}),
+                            weights_view,
+                            0u);
+                        for (std::size_t s = 0; s < batch; ++s) {
+                            const Resolved& item = *gpu_items[static_cast<std::size_t>(r)][off + s];
+                            std::size_t record_offset = 0u;
+                            for (std::size_t m = 0; m < 3u; ++m) {
+                                const std::size_t slice = fmt.matrix_slice_bytes[m];
+                                copy_to_device(
+                                    xfer,
+                                    std::span<const std::byte>{item.record + record_offset, slice},
+                                    rank.weights_slab[m],
+                                    s * slice);
+                                record_offset += slice;
+                            }
+                        }
+                        rank.dma_done->record(xfer);
+                    }
+                    for (int r = 0; r < world; ++r) {
+                        const std::size_t ru = static_cast<std::size_t>(r);
+                        if (batch_size[ru] == 0u) {
+                            continue;
+                        }
+                        auto& rank = ranks[ru];
+                        rank.dma_done->synchronize();
+                        const double service_us =
+                            static_cast<double>(Event::elapsed_ms(*rank.dma_start, *rank.dma_done)) * 1000.0;
+                        h2d_service_total_us += service_us;
+                        h2d_unique_count += batch_size[ru];
                     }
                 }
-                rank.dma_done->record(xfer);
-            }
-            for (int r = 0; r < world; ++r) {
-                const std::size_t ru = static_cast<std::size_t>(r);
-                if (batch_size[ru] == 0u) {
-                    continue;
+                for (int r = 0; r < world; ++r) {
+                    const std::size_t batch = batch_size[static_cast<std::size_t>(r)];
+                    if (batch == 0u) {
+                        continue;
+                    }
+                    auto& rank = ranks[static_cast<std::size_t>(r)];
+                    Stream& comp = compute_stream_for(r, args);
+                    rank.dma_done->wait(comp);
+                    Tensor picks_view = rank.picks_dev.view(0u, Shape{R, top_k}, DataType::I32);
+                    Tensor weights_view = rank.router_weights_dev.view(0u, Shape{R, top_k}, DataType::F32);
+                    Tensor w1 = rank.weights_slab[0].view(0u, Shape{batch, inter, dim}, fmt.matrix_dtypes[0]);
+                    Tensor w3 = rank.weights_slab[1].view(0u, Shape{batch, inter, dim}, fmt.matrix_dtypes[1]);
+                    Tensor w2 = rank.weights_slab[2].view(0u, Shape{batch, dim, inter}, fmt.matrix_dtypes[2]);
+                    Tensor tmp_view = rank.tmp.view(0u, Shape{R, dim}, DataType::F32);
+                    Tensor accum_view = rank.accum.view(0u, Shape{R, dim}, DataType::F32);
+                    const Tensor& x = x_for_rank(r, args);
+                    rank.compute_start->record(comp);
+                    launch_moe(
+                        shape, fmt, x, w1, w3, w2, picks_view, weights_view, tmp_view, rank.scratch, batch, comp);
+                    ops::add(accum_view, tmp_view, accum_view, &comp);
+                    rank.compute_done->record(comp);
+                    pending[static_cast<std::size_t>(r)] = 1u;
+                    telemetry.h2d_fetch_bytes += batch * layer_slice_sum;
+                    gpu_offset[static_cast<std::size_t>(r)] += batch;
                 }
-                auto& rank = ranks[ru];
-                rank.dma_done->synchronize();
-                const double service_us =
-                    static_cast<double>(Event::elapsed_ms(*rank.dma_start, *rank.dma_done)) * 1000.0;
-                h2d_service_total_us += service_us;
-                h2d_unique_count += batch_size[ru];
-            }
-        }
-        for (int r = 0; r < world; ++r) {
-            const std::size_t batch = batch_size[static_cast<std::size_t>(r)];
-            if (batch == 0u) {
-                continue;
-            }
-            auto& rank = ranks[static_cast<std::size_t>(r)];
-            Device& dev = *rank.device;
-            Stream& comp = compute_stream_for(r, args);
-            rank.dma_done->wait(comp);
-            Tensor picks_view = rank.picks_dev.view(0u, Shape{R, top_k}, DataType::I32);
-            Tensor weights_view = rank.router_weights_dev.view(0u, Shape{R, top_k}, DataType::F32);
-            Tensor w1 = rank.weights_slab[0].view(0u, Shape{batch, inter, dim}, fmt.matrix_dtypes[0]);
-            Tensor w3 = rank.weights_slab[1].view(0u, Shape{batch, inter, dim}, fmt.matrix_dtypes[1]);
-            Tensor w2 = rank.weights_slab[2].view(0u, Shape{batch, dim, inter}, fmt.matrix_dtypes[2]);
-            Tensor tmp_view = rank.tmp.view(0u, Shape{R, dim}, DataType::F32);
-            Tensor accum_view = rank.accum.view(0u, Shape{R, dim}, DataType::F32);
-            const Tensor& x = x_for_rank(r, args);
-            rank.compute_start->record(comp);
-            launch_moe(shape, fmt, x, w1, w3, w2, picks_view, weights_view, tmp_view, rank.scratch, batch, comp);
-            ops::add(accum_view, tmp_view, accum_view, &comp);
-            rank.compute_done->record(comp);
-            pending[static_cast<std::size_t>(r)] = 1u;
-            telemetry.h2d_fetch_bytes += batch * layer_slice_sum;
-            gpu_offset[static_cast<std::size_t>(r)] += batch;
-        }
 
-        // Run hits on the physical owner, transferring only the weighted F32
-        // result to the rank that would have staged this expert without loans.
-        for (int dest = 0; dest < world; ++dest) {
-            const auto du = static_cast<std::size_t>(dest);
-            const auto& list = gpu_items[du];
-            if (batch_size[du] != 0 || gpu_offset[du] == list.size()) {
-                continue;
+                // Run hits on the physical owner, transferring only the weighted F32
+                // result to the rank that would have staged this expert without loans.
+                for (int dest = 0; dest < world; ++dest) {
+                    const auto du = static_cast<std::size_t>(dest);
+                    const auto& list = gpu_items[du];
+                    if (batch_size[du] != 0 || gpu_offset[du] == list.size()) {
+                        continue;
+                    }
+                    const auto& item = *list[gpu_offset[du]++];
+                    const int r = item.rank;
+                    wait_pending(r);
+                    auto& rank = ranks[static_cast<std::size_t>(r)];
+                    const std::array<std::int32_t, 1> one{item.expert};
+                    build_mask(
+                        one,
+                        args.picks_host,
+                        args.weights_host,
+                        args.active_rows,
+                        args.bucket_rows,
+                        args.top_k,
+                        rank.picks_host,
+                        rank.weights_host);
+                    Stream& comp = compute_stream_for(r, args);
+                    Tensor picks_view = rank.picks_dev.view(0u, Shape{R, top_k}, DataType::I32);
+                    Tensor weights_view = rank.router_weights_dev.view(0u, Shape{R, top_k}, DataType::F32);
+                    copy_to_device(
+                        comp,
+                        std::as_bytes(std::span<const std::int32_t>{rank.picks_host.data(), total_entries}),
+                        picks_view,
+                        0u);
+                    copy_to_device(
+                        comp,
+                        std::as_bytes(std::span<const float>{rank.weights_host.data(), total_entries}),
+                        weights_view,
+                        0u);
+                    Tensor w1(
+                        item.loaned_slot.w1.buffer(),
+                        item.loaned_slot.w1.byte_offset(),
+                        Shape{1u, inter, dim},
+                        item.loaned_slot.w1.dtype());
+                    Tensor w3(
+                        item.loaned_slot.w3.buffer(),
+                        item.loaned_slot.w3.byte_offset(),
+                        Shape{1u, inter, dim},
+                        item.loaned_slot.w3.dtype());
+                    Tensor w2(
+                        item.loaned_slot.w2.buffer(),
+                        item.loaned_slot.w2.byte_offset(),
+                        Shape{1u, dim, inter},
+                        item.loaned_slot.w2.dtype());
+                    Tensor tmp_view = rank.tmp.view(0u, Shape{R, dim}, DataType::F32);
+                    const Tensor& x = x_for_rank(r, args);
+                    rank.compute_start->record(comp);
+                    launch_moe(shape, fmt, x, w1, w3, w2, picks_view, weights_view, tmp_view, rank.scratch, 1u, comp);
+                    auto& target = ranks[du];
+                    Stream& dst = compute_stream_for(dest, args);
+                    Tensor result = target.tmp.view(0u, Shape{R, dim}, DataType::F32);
+                    if (dest != r) {
+                        // Time the owner kernel separately from the destination add.
+                        // Retire the owner before it can serve another hit in this wave.
+                        rank.compute_done->record(comp);
+                        pending[static_cast<std::size_t>(r)] = 1u;
+                        copy_peer(tmp_view, result, comp);
+                        comp.synchronize();
+                        wait_pending(r);
+                        // The destination retired its previous add at wave start. Its
+                        // own event pair fences the new add before target.tmp reuse.
+                        target.compute_start->record(dst);
+                    }
+                    Tensor accum_view = target.accum.view(0u, Shape{R, dim}, DataType::F32);
+                    ops::add(accum_view, result, accum_view, &dst);
+                    target.compute_done->record(dst);
+                    pending[du] = 1u;
+                }
             }
-            const auto& item = *list[gpu_offset[du]++];
-            const int r = item.rank;
-            wait_pending(r);
-            auto& rank = ranks[static_cast<std::size_t>(r)];
-            const std::array<std::int32_t, 1> one{item.expert};
-            build_mask(
-                one,
-                args.picks_host,
-                args.weights_host,
-                args.active_rows,
-                args.bucket_rows,
-                args.top_k,
-                rank.picks_host,
-                rank.weights_host);
-            Stream& comp = compute_stream_for(r, args);
-            Tensor picks_view = rank.picks_dev.view(0u, Shape{R, top_k}, DataType::I32);
-            Tensor weights_view = rank.router_weights_dev.view(0u, Shape{R, top_k}, DataType::F32);
-            copy_to_device(
-                comp,
-                std::as_bytes(std::span<const std::int32_t>{rank.picks_host.data(), total_entries}),
-                picks_view,
-                0u);
-            copy_to_device(
-                comp, std::as_bytes(std::span<const float>{rank.weights_host.data(), total_entries}), weights_view, 0u);
-            Tensor w1(
-                item.loaned_slot.w1.buffer(),
-                item.loaned_slot.w1.byte_offset(),
-                Shape{1u, inter, dim},
-                item.loaned_slot.w1.dtype());
-            Tensor w3(
-                item.loaned_slot.w3.buffer(),
-                item.loaned_slot.w3.byte_offset(),
-                Shape{1u, inter, dim},
-                item.loaned_slot.w3.dtype());
-            Tensor w2(
-                item.loaned_slot.w2.buffer(),
-                item.loaned_slot.w2.byte_offset(),
-                Shape{1u, dim, inter},
-                item.loaned_slot.w2.dtype());
-            Tensor tmp_view = rank.tmp.view(0u, Shape{R, dim}, DataType::F32);
-            const Tensor& x = x_for_rank(r, args);
-            rank.compute_start->record(comp);
-            launch_moe(shape, fmt, x, w1, w3, w2, picks_view, weights_view, tmp_view, rank.scratch, 1u, comp);
-            auto& target = ranks[du];
-            Stream& dst = compute_stream_for(dest, args);
-            Tensor result = target.tmp.view(0u, Shape{R, dim}, DataType::F32);
-            if (dest != r) {
-                // Time the owner kernel separately from the destination add.
-                // Retire the owner before it can serve another hit in this wave.
-                rank.compute_done->record(comp);
-                pending[static_cast<std::size_t>(r)] = 1u;
-                copy_peer(tmp_view, result, comp);
-                comp.synchronize();
+
+            // Complete the GPU/loaned compute lanes before waiting on the CPU kernel so every pending wave's
+            // compute_start/compute_done elapsed time is accumulated while both lanes still overlap.
+            for (int r = 0; r < world; ++r) {
                 wait_pending(r);
-                // The destination retired its previous add at wave start. Its
-                // own event pair fences the new add before target.tmp reuse.
-                target.compute_start->record(dst);
+                if (!gpu_items[static_cast<std::size_t>(r)].empty()) {
+                    compute_stream_for(r, args).synchronize();
+                }
             }
-            Tensor accum_view = target.accum.view(0u, Shape{R, dim}, DataType::F32);
-            ops::add(accum_view, result, accum_view, &dst);
-            target.compute_done->record(dst);
-            pending[du] = 1u;
-        }
-    }
 
-    // Complete the GPU/loaned compute lanes before waiting on the CPU kernel so every pending wave's
-    // compute_start/compute_done elapsed time is accumulated while both lanes still overlap.
-    for (int r = 0; r < world; ++r) {
-        wait_pending(r);
-        if (!gpu_items[static_cast<std::size_t>(r)].empty()) {
-            compute_stream_for(r, args).synchronize();
+            if (cpu_launched) {
+                const auto wait_t0 = std::chrono::steady_clock::now();
+                const host::JobTimes jt = wave_kernel_job.wait();
+                const auto wait_t1 = std::chrono::steady_clock::now();
+                telemetry.stall_ms += duration_ms(wait_t0, wait_t1);
+                cpu_queue_us = std::max(cpu_queue_us, duration_us(jt.start, jt.first_task));
+                cpu_service_total_us += duration_us(jt.first_task, jt.done);
+                Stream& comp0 = compute_stream_for(0, args);
+                Tensor tmp0 = ranks[0].tmp.view(0u, Shape{R, dim}, DataType::F32);
+                Tensor accum0 = ranks[0].accum.view(0u, Shape{R, dim}, DataType::F32);
+                copy_to_device(comp0, std::as_bytes(std::span<const float>{cpu_y_host.data(), R * dim}), tmp0, 0u);
+                ops::add(accum0, tmp0, accum0, &comp0);
+                if (!last_wave) {
+                    // Ensure cpu_y_host copy completes before the next wave's HostKernel overwrites it.
+                    comp0.synchronize();
+                }
+            }
         }
-    }
-
-    double cpu_service_per_expert = 0.0;
-    double cpu_queue_us = 0.0;
-    if (cpu_launched) {
-        const auto wait_t0 = std::chrono::steady_clock::now();
-        const host::JobTimes jt = kernel_job.wait();
-        const auto wait_t1 = std::chrono::steady_clock::now();
-        telemetry.stall_ms += duration_ms(wait_t0, wait_t1);
-        cpu_queue_us = duration_us(jt.start, jt.first_task);
-        const double service_us = duration_us(jt.first_task, jt.done);
-        if (cpu_unique_experts > 0) {
-            cpu_service_per_expert = service_us / static_cast<double>(cpu_unique_experts);
+        if (last_wave) {
+            break;
         }
-        Stream& comp0 = compute_stream_for(0, args);
-        Tensor tmp0 = ranks[0].tmp.view(0u, Shape{R, dim}, DataType::F32);
-        Tensor accum0 = ranks[0].accum.view(0u, Shape{R, dim}, DataType::F32);
-        copy_to_device(comp0, std::as_bytes(std::span<const float>{cpu_y_host.data(), R * dim}), tmp0, 0u);
-        ops::add(accum0, tmp0, accum0, &comp0);
+        host_cache->end_waves({});
     }
 
     const std::size_t cast_rows = std::min<std::size_t>(static_cast<std::size_t>(decode_max_rows()), kCastTileRows);
@@ -1790,10 +1939,8 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
     for (int r = 0; r < world; ++r) {
         compute_stream_for(r, args).synchronize();
     }
-    std::size_t gpu_unique = 0;
-    for (int r = 0; r < world; ++r) {
-        gpu_unique += gpu_items[static_cast<std::size_t>(r)].size();
-    }
+    const double cpu_service_per_expert =
+        cpu_unique_total > 0 ? cpu_service_total_us / static_cast<double>(cpu_unique_total) : 0.0;
     const double gpu_service_per_expert = gpu_unique > 0 ? gpu_service_total_us / static_cast<double>(gpu_unique) : 0.0;
     const double h2d_service_per_expert =
         h2d_unique_count > 0 ? h2d_service_total_us / static_cast<double>(h2d_unique_count) : 0.0;

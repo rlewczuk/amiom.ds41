@@ -784,6 +784,16 @@ public:
         std::unique_lock lock(mu_);
         return cv_.wait_for(lock, timeout, [&] { return pending_.size() >= n; });
     }
+    void release_pending() {
+        std::vector<Pending> batch;
+        {
+            const std::lock_guard lock(mu_);
+            batch.swap(pending_);
+        }
+        for (Pending& item : batch) {
+            complete_req(item.req, item.ticket, amiom::reader::ReadResult::Status::done);
+        }
+    }
 
 private:
     struct Pending {
@@ -2973,6 +2983,460 @@ TEST_SUITE("device") {
         CHECK((fx.host_cache->flags(*slot1) & amiom::hostcache::HostCache::Flag::pinned) != 0u);
         CHECK_NOTHROW(fx.host_cache->unpin(*slot1));
         fx.hook->end_step();
+    }
+
+    TEST_CASE("non-isolated prefill avoids Host Cache slot exhaustion across bounded transient waves") {
+        amiom::Device dev(0);
+        constexpr int kExperts = 31;
+        constexpr int kTopK = 4;
+        constexpr int kRows = 6;  // < 48 tokens => isolate_prefill == false
+        constexpr std::uint32_t kReserve = 3;
+        constexpr std::uint32_t kResident = 7;
+        constexpr std::uint32_t kSlots = kResident + kReserve;
+        constexpr std::uint64_t kSeed = 0x5107E001ULL;
+
+        TinyHookFixture fx_full(
+            dev,
+            amiom::gguf::Type::MXFP4,
+            amiom::DataType::MXFP4,
+            256,
+            256,
+            kExperts,
+            kTopK,
+            kRows,
+            kRows,
+            kSeed,
+            /*has_free_slot=*/false,
+            /*custom_writer=*/nullptr,
+            /*host_slots=*/kExperts + 2,
+            /*prefetch=*/true);
+
+        amiom::placement::HostBudget constrained{};
+        constrained.classes = {amiom::placement::HostClass{fx_full.slot_bytes, kSlots, kReserve}};
+        constrained.record_class.assign(static_cast<std::size_t>(kExperts), 0);
+
+        ReleaseAllPolicy base_policy;
+        RecordingPolicy rec_policy(base_policy);
+        TinyHookFixture fx(
+            dev,
+            amiom::gguf::Type::MXFP4,
+            amiom::DataType::MXFP4,
+            256,
+            256,
+            kExperts,
+            kTopK,
+            kRows,
+            kRows,
+            kSeed,
+            /*has_free_slot=*/false,
+            /*custom_writer=*/nullptr,
+            /*host_slots=*/0,
+            /*prefetch=*/false,
+            /*h2d_saturation_queue_us=*/500.0,
+            &rec_policy,
+            /*hot_expert_zero=*/false,
+            std::nullopt,
+            constrained);
+
+        // Fill slots - reserve_floor with resident experts 24..30 so only kReserve transient slots remain.
+        amiom::placement::Decisions fill{};
+        for (int e = 24; e < kExperts; ++e) {
+            fill.prefetch.push_back(
+                amiom::placement::Prefetch{
+                    amiom::placement::kFirstPrefetchId + static_cast<std::uint32_t>(e),
+                    0,
+                    static_cast<amiom::placement::Expert>(e)});
+        }
+        fx.host_cache->apply(fill);
+        REQUIRE(fx.host_cache->commit_loads().size() == static_cast<std::size_t>(kResident));
+
+        // 24 unique cold experts: 23 offline misses (0..22) > reserve_floor (3) plus 1 resident hit (24).
+        std::vector<std::int32_t> picks(static_cast<std::size_t>(kRows * kTopK));
+        for (int i = 0; i < 23; ++i) {
+            picks[static_cast<std::size_t>(i)] = i;
+        }
+        picks[23] = 24;
+        const std::vector<float> weights = fx.default_weights();
+
+        const amiom::Tensor ref =
+            fx_full.dispatch_mode(DispatchMode::hybrid, picks, weights, false, amiom::placement::Phase::prefill, kRows);
+        const amiom::Tensor out =
+            fx.dispatch_mode(DispatchMode::hybrid, picks, weights, false, amiom::placement::Phase::prefill, kRows);
+        CHECK(rec_policy.has_isolate_query);
+        CHECK_FALSE(rec_policy.last_isolates);
+        CHECK(fx.hook->telemetry().stream_slots == 0u);
+        fx.check_parity(out, ref, true);
+        for (int e = 0; e < kExperts; ++e) {
+            if (const auto slot = fx.host_cache->find(0, e); slot.has_value()) {
+                CHECK((fx.host_cache->flags(*slot) & amiom::hostcache::HostCache::Flag::pinned) == 0u);
+            }
+        }
+        fx.hook->end_step();
+        fx_full.hook->end_step();
+    }
+
+    TEST_CASE("multi-row deterministic decode avoids Host Cache slot exhaustion with bit-exact parity") {
+        amiom::Device dev(0);
+        struct Case {
+            int experts;
+            std::uint32_t resident;
+            std::uint32_t reserve;
+            int offline_misses;
+            std::uint64_t seed;
+        };
+        const std::array<Case, 2> cases{{
+            {32, 8u, 13u, 24, 0x5107E101ULL},  // > 13 unique offline misses with reserve_floor = 13
+            {28, 8u, 3u, 20, 0x5107E102ULL},   // small reserve_floor = 3 with 20 offline misses + 4 resident hits
+        }};
+        constexpr int kTopK = 4;
+        constexpr int kRows = 6;  // DSpark window() size (1 + 5)
+
+        for (const Case& tc : cases) {
+            TinyHookFixture fx_full(
+                dev,
+                amiom::gguf::Type::MXFP4,
+                amiom::DataType::MXFP4,
+                256,
+                256,
+                tc.experts,
+                kTopK,
+                kRows,
+                kRows,
+                tc.seed,
+                /*has_free_slot=*/false,
+                /*custom_writer=*/nullptr,
+                /*host_slots=*/tc.experts + 2,
+                /*prefetch=*/true);
+
+            amiom::placement::HostBudget constrained{};
+            constrained.classes = {
+                amiom::placement::HostClass{fx_full.slot_bytes, tc.resident + tc.reserve, tc.reserve}};
+            constrained.record_class.assign(static_cast<std::size_t>(tc.experts), 0);
+
+            TinyHookFixture fx(
+                dev,
+                amiom::gguf::Type::MXFP4,
+                amiom::DataType::MXFP4,
+                256,
+                256,
+                tc.experts,
+                kTopK,
+                kRows,
+                kRows,
+                tc.seed,
+                /*has_free_slot=*/false,
+                /*custom_writer=*/nullptr,
+                /*host_slots=*/0,
+                /*prefetch=*/false,
+                /*h2d_saturation_queue_us=*/500.0,
+                nullptr,
+                /*hot_expert_zero=*/false,
+                std::nullopt,
+                constrained);
+
+            const int resident_base = tc.experts - static_cast<int>(tc.resident);
+            amiom::placement::Decisions fill{};
+            for (int e = resident_base; e < tc.experts; ++e) {
+                fill.prefetch.push_back(
+                    amiom::placement::Prefetch{
+                        amiom::placement::kFirstPrefetchId + static_cast<std::uint32_t>(e),
+                        0,
+                        static_cast<amiom::placement::Expert>(e)});
+            }
+            fx.host_cache->apply(fill);
+            REQUIRE(fx.host_cache->commit_loads().size() == static_cast<std::size_t>(tc.resident));
+
+            std::vector<std::int32_t> picks(static_cast<std::size_t>(kRows * kTopK));
+            for (int i = 0; i < kRows * kTopK; ++i) {
+                picks[static_cast<std::size_t>(i)] =
+                    (i < tc.offline_misses) ? i : (resident_base + (i - tc.offline_misses));
+            }
+            const std::vector<float> weights = fx.default_weights();
+
+            const amiom::Tensor ref = fx_full.dispatch_mode(DispatchMode::hybrid, picks, weights, true);
+            const amiom::Tensor out = fx.dispatch_mode(DispatchMode::hybrid, picks, weights, true);
+            CHECK(out.to_vector<std::uint16_t>() == ref.to_vector<std::uint16_t>());
+            CHECK(fx.hook->telemetry().stream_slots == 0u);
+            for (int e = 0; e < tc.experts; ++e) {
+                if (const auto slot = fx.host_cache->find(0, e); slot.has_value()) {
+                    CHECK((fx.host_cache->flags(*slot) & amiom::hostcache::HostCache::Flag::pinned) == 0u);
+                }
+            }
+            fx.hook->end_step();
+            fx_full.hook->end_step();
+        }
+    }
+
+    TEST_CASE("multi-row fast decode avoids Host Cache slot exhaustion within 1 BF16 ULP") {
+        amiom::Device dev(0);
+        auto bf16_ulp_dist = [](std::uint16_t a, std::uint16_t b) -> std::uint32_t {
+            auto to_ordered = [](std::uint16_t bits) -> std::int32_t {
+                return (bits & 0x8000u) != 0u ? -static_cast<std::int32_t>(bits & 0x7FFFu)
+                                              : static_cast<std::int32_t>(bits);
+            };
+            const std::int32_t d = to_ordered(a) - to_ordered(b);
+            return static_cast<std::uint32_t>(d < 0 ? -d : d);
+        };
+        struct Case {
+            int experts;
+            std::uint32_t resident;
+            std::uint32_t reserve;
+            int offline_misses;
+            std::uint64_t seed;
+        };
+        const std::array<Case, 2> cases{{
+            {32, 8u, 13u, 24, 0x5107E201ULL},  // > 13 unique offline misses with reserve_floor = 13
+            {28, 8u, 3u, 20, 0x5107E202ULL},   // small reserve_floor = 3 with 20 offline misses + 4 resident hits
+        }};
+        constexpr int kTopK = 4;
+        constexpr int kRows = 6;  // DSpark window() size (1 + 5)
+
+        for (const Case& tc : cases) {
+            TinyHookFixture fx_full(
+                dev,
+                amiom::gguf::Type::MXFP4,
+                amiom::DataType::MXFP4,
+                256,
+                256,
+                tc.experts,
+                kTopK,
+                kRows,
+                kRows,
+                tc.seed,
+                /*has_free_slot=*/false,
+                /*custom_writer=*/nullptr,
+                /*host_slots=*/tc.experts + 2,
+                /*prefetch=*/true);
+
+            amiom::placement::HostBudget constrained{};
+            constrained.classes = {
+                amiom::placement::HostClass{fx_full.slot_bytes, tc.resident + tc.reserve, tc.reserve}};
+            constrained.record_class.assign(static_cast<std::size_t>(tc.experts), 0);
+
+            TinyHookFixture fx(
+                dev,
+                amiom::gguf::Type::MXFP4,
+                amiom::DataType::MXFP4,
+                256,
+                256,
+                tc.experts,
+                kTopK,
+                kRows,
+                kRows,
+                tc.seed,
+                /*has_free_slot=*/false,
+                /*custom_writer=*/nullptr,
+                /*host_slots=*/0,
+                /*prefetch=*/false,
+                /*h2d_saturation_queue_us=*/500.0,
+                nullptr,
+                /*hot_expert_zero=*/false,
+                std::nullopt,
+                constrained);
+
+            const int resident_base = tc.experts - static_cast<int>(tc.resident);
+            amiom::placement::Decisions fill{};
+            for (int e = resident_base; e < tc.experts; ++e) {
+                fill.prefetch.push_back(
+                    amiom::placement::Prefetch{
+                        amiom::placement::kFirstPrefetchId + static_cast<std::uint32_t>(e),
+                        0,
+                        static_cast<amiom::placement::Expert>(e)});
+            }
+            fx.host_cache->apply(fill);
+            REQUIRE(fx.host_cache->commit_loads().size() == static_cast<std::size_t>(tc.resident));
+
+            std::vector<std::int32_t> picks(static_cast<std::size_t>(kRows * kTopK));
+            for (int i = 0; i < kRows * kTopK; ++i) {
+                picks[static_cast<std::size_t>(i)] =
+                    (i < tc.offline_misses) ? i : (resident_base + (i - tc.offline_misses));
+            }
+            const std::vector<float> weights = fx.default_weights();
+
+            const amiom::Tensor ref = fx_full.dispatch_mode(DispatchMode::hybrid, picks, weights, false);
+            const amiom::Tensor out = fx.dispatch_mode(DispatchMode::hybrid, picks, weights, false);
+            const std::vector<std::uint16_t> got_bits = out.to_vector<std::uint16_t>();
+            const std::vector<std::uint16_t> ref_bits = ref.to_vector<std::uint16_t>();
+            REQUIRE(got_bits.size() == ref_bits.size());
+            std::uint32_t max_ulp = 0;
+            for (std::size_t i = 0; i < got_bits.size(); ++i) {
+                max_ulp = std::max(max_ulp, bf16_ulp_dist(got_bits[i], ref_bits[i]));
+            }
+            CHECK(max_ulp <= 1u);
+            CHECK(fx.hook->telemetry().stream_slots == 0u);
+            for (int e = 0; e < tc.experts; ++e) {
+                if (const auto slot = fx.host_cache->find(0, e); slot.has_value()) {
+                    CHECK((fx.host_cache->flags(*slot) & amiom::hostcache::HostCache::Flag::pinned) == 0u);
+                }
+            }
+            fx.hook->end_step();
+            fx_full.hook->end_step();
+        }
+    }
+
+    TEST_CASE("bounded transient waves do not stall on active Host Cache fill while 0-pinned still falls back") {
+        amiom::Device dev(0);
+
+        // (a) Active fill held while multi-wave fast decode needs > reserve_floor offline misses:
+        // waves execute immediately when >= 1 transient slot is pinned, without calling wait_fill().
+        {
+            constexpr int kExperts = 12;
+            constexpr int kTopK = 4;
+            constexpr int kRows = 2;
+            constexpr std::uint32_t kFillSlots = 4;
+            constexpr std::uint32_t kReserve = 3;
+            constexpr std::uint64_t kSeed = 0x5107E301ULL;
+
+            TinyHookFixture fx_probe(
+                dev, amiom::gguf::Type::MXFP4, amiom::DataType::MXFP4, 256, 256, kExperts, kTopK, kRows, kRows, kSeed);
+            amiom::placement::HostBudget constrained{};
+            constrained.classes = {amiom::placement::HostClass{fx_probe.slot_bytes, kFillSlots + kReserve, kReserve}};
+            constrained.record_class.assign(static_cast<std::size_t>(kExperts), 0);
+
+            TinyHookFixture fx(
+                dev,
+                amiom::gguf::Type::MXFP4,
+                amiom::DataType::MXFP4,
+                256,
+                256,
+                kExperts,
+                kTopK,
+                kRows,
+                kRows,
+                kSeed,
+                /*has_free_slot=*/false,
+                /*custom_writer=*/nullptr,
+                /*host_slots=*/0,
+                /*prefetch=*/false,
+                /*h2d_saturation_queue_us=*/500.0,
+                nullptr,
+                /*hot_expert_zero=*/false,
+                std::nullopt,
+                constrained);
+
+            fx.reads->set_lanes(4);
+            fx.reads->set_hold_fill(true);
+            std::vector<amiom::placement::Prefetch> loads;
+            for (int e = 8; e < kExperts; ++e) {
+                loads.push_back(
+                    amiom::placement::Prefetch{
+                        amiom::placement::kFirstPrefetchId + static_cast<std::uint32_t>(e),
+                        0,
+                        static_cast<amiom::placement::Expert>(e)});
+            }
+            std::atomic<bool> fill_done{false};
+            fx.host_cache->start_fill(loads, [&](const amiom::hostcache::HostCacheLoadReport&) {
+                fill_done.store(true, std::memory_order_release);
+            });
+            REQUIRE(fx.reads->wait_pending(static_cast<std::size_t>(kFillSlots) * 3u, std::chrono::milliseconds(5000)));
+
+            // 8 unique offline misses (0..7) > reserve_floor (3) while fill for 8..11 stays held.
+            const std::vector<std::int32_t> picks{0, 1, 2, 3, 4, 5, 6, 7};
+            const std::vector<float> weights = fx.default_weights();
+            const amiom::Tensor ref = fx.reference_output(picks, weights);
+            const amiom::Tensor out = fx.dispatch_mode(DispatchMode::hybrid, picks, weights, false);
+            CHECK_FALSE(fill_done.load(std::memory_order_acquire));
+            CHECK(fx.reads->pending_count() == static_cast<std::size_t>(kFillSlots) * 3u);
+            CHECK(fx.hook->telemetry().stream_slots == 0u);
+            fx.check_parity(out, ref, false);
+            for (int e = 0; e < 8; ++e) {
+                if (const auto slot = fx.host_cache->find(0, e); slot.has_value()) {
+                    CHECK((fx.host_cache->flags(*slot) & amiom::hostcache::HostCache::Flag::pinned) == 0u);
+                }
+            }
+            fx.hook->end_step();
+        }
+
+        // (b) With 0 pinned slots in the wave: first reclaims unpinned prior transients via end_waves({})
+        // without stalling on active fill; when no slot is reusable even after end_waves({}), falls back to
+        // wait_fill() before throwing.
+        {
+            constexpr int kExperts = 6;
+            constexpr int kTopK = 2;
+            constexpr int kRows = 1;
+            constexpr std::uint32_t kFillSlots = 2;
+            constexpr std::uint32_t kReserve = 2;
+            constexpr std::uint64_t kSeed = 0x5107E302ULL;
+
+            TinyHookFixture fx_probe(
+                dev, amiom::gguf::Type::MXFP4, amiom::DataType::MXFP4, 256, 256, kExperts, kTopK, kRows, kRows, kSeed);
+            amiom::placement::HostBudget constrained{};
+            constrained.classes = {amiom::placement::HostClass{fx_probe.slot_bytes, kFillSlots + kReserve, kReserve}};
+            constrained.record_class.assign(static_cast<std::size_t>(kExperts), 0);
+
+            TinyHookFixture fx(
+                dev,
+                amiom::gguf::Type::MXFP4,
+                amiom::DataType::MXFP4,
+                256,
+                256,
+                kExperts,
+                kTopK,
+                kRows,
+                kRows,
+                kSeed,
+                /*has_free_slot=*/false,
+                /*custom_writer=*/nullptr,
+                /*host_slots=*/0,
+                /*prefetch=*/false,
+                /*h2d_saturation_queue_us=*/500.0,
+                nullptr,
+                /*hot_expert_zero=*/false,
+                std::nullopt,
+                constrained);
+
+            fx.reads->set_lanes(2);
+            fx.reads->set_hold_fill(true);
+            std::vector<amiom::placement::Prefetch> loads{
+                {amiom::placement::kFirstPrefetchId + 4u, 0, 4},
+                {amiom::placement::kFirstPrefetchId + 5u, 0, 5},
+            };
+            std::atomic<bool> fill_done{false};
+            fx.host_cache->start_fill(loads, [&](const amiom::hostcache::HostCacheLoadReport&) {
+                fill_done.store(true, std::memory_order_release);
+            });
+            REQUIRE(fx.reads->wait_pending(static_cast<std::size_t>(kFillSlots) * 3u, std::chrono::milliseconds(5000)));
+
+            // Occupy both reserve slots with unpinned prior-step transients (not yet end_waves'd).
+            const auto t0 = fx.host_cache->lease(0, 0);
+            const auto t1 = fx.host_cache->lease(0, 1);
+            REQUIRE(t0.has_value());
+            REQUIRE(t1.has_value());
+            fx.host_cache->demand(*t0);
+            fx.host_cache->demand(*t1);
+            REQUIRE(fx.host_cache->landed(*t0).load(std::memory_order_acquire));
+            REQUIRE(fx.host_cache->landed(*t1).load(std::memory_order_acquire));
+
+            // 0 pinned slots: end_waves({}) reclaims t0/t1 without waiting on the held fill.
+            const std::vector<std::int32_t> picks{2, 3};
+            const std::vector<float> weights = fx.default_weights();
+            const amiom::Tensor ref = fx.reference_output(picks, weights);
+            const amiom::Tensor out = fx.dispatch_mode(DispatchMode::hybrid, picks, weights, false);
+            CHECK_FALSE(fill_done.load(std::memory_order_acquire));
+            fx.check_parity(out, ref, false);
+
+            // Now externally pin both reserve slots so end_waves({}) cannot free any slot:
+            // with 0 wave-pinned slots, fallback must invoke wait_fill() before throwing.
+            const auto s2 = fx.host_cache->find(0, 2);
+            const auto s3 = fx.host_cache->find(0, 3);
+            REQUIRE(s2.has_value());
+            REQUIRE(s3.has_value());
+            fx.host_cache->pin(*s2);
+            fx.host_cache->pin(*s3);
+            std::thread releaser([&]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                fx.reads->release_pending();
+            });
+            const std::vector<std::int32_t> miss_picks{0, -1};
+            CHECK_THROWS_WITH(
+                (void)fx.dispatch_mode(DispatchMode::hybrid, miss_picks, weights, false),
+                doctest::Contains("no reusable Host Cache slot"));
+            releaser.join();
+            CHECK(fill_done.load(std::memory_order_acquire));
+            fx.host_cache->unpin(*s2);
+            fx.host_cache->unpin(*s3);
+            fx.hook->end_step();
+        }
     }
 
     TEST_CASE("prefill uses double-buffered async H2D with separate Event fences and direct per-rank output") {
