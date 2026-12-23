@@ -20,6 +20,7 @@
 
 #include "amiom/device.hpp"
 #include "amiom/dtype.hpp"
+#include "amiom/error.hpp"
 #include "amiom/graph.hpp"
 #include "amiom/layout.hpp"
 #include "amiom/ops/linear.hpp"
@@ -1254,6 +1255,49 @@ TEST_SUITE("device") {
                 }
             }
         }
+    }
+
+    TEST_CASE("amiom::ops::linear surfaces invalidated capture stream directly instead of falling through to kernel") {
+        amiom::Device dev(0);
+        amiom::Stream stream(dev);
+        (void)dev.hipblaslt_handle();
+
+        constexpr std::size_t kM = 19;
+        constexpr std::size_t kN = 23;
+        constexpr std::size_t kK = 35;
+        amiom::Tensor d_a = amiom::create_device_tensor(Shape{kM, kK}, DataType::BF16, dev);
+        amiom::Tensor d_w = amiom::create_device_tensor(Shape{kN, kK}, DataType::BF16, dev);
+        amiom::Tensor d_out = amiom::create_device_tensor(Shape{kM, kN}, DataType::BF16, dev);
+        amiom::Tensor d_ws =
+            amiom::create_device_tensor(Shape{linear_workspace_bytes(kM, kN, kK, DataType::BF16)}, DataType::U8, dev);
+        stream.synchronize();
+
+        amiom::Graph graph(dev);
+        graph.begin_capture(stream);
+        // Trigger a capture-invalidating API call on the capturing stream.
+        const hipError_t sync_err = hipStreamSynchronize(stream.raw());
+        CHECK(sync_err != hipSuccess);
+        (void)hipGetLastError();
+
+        bool threw = false;
+        std::string msg;
+        try {
+            amiom::ops::linear(d_a, d_w, d_out, &stream, &d_ws);
+        } catch (const amiom::HipError& e) {
+            threw = true;
+            msg = e.what();
+        }
+        // Terminate the invalidated capture cleanly through Graph so the stream is usable again.
+        graph.release();
+        (void)hipGetLastError();
+
+        REQUIRE(threw);
+        // Must report capture invalidation directly with shape/op context, not mask it in linear.hip.
+        CHECK(msg.find("linear.hip") == std::string::npos);
+        CHECK(msg.find("execute_dense_gemm") != std::string::npos);
+        CHECK(msg.find("m=19") != std::string::npos);
+        CHECK(msg.find("n=23") != std::string::npos);
+        CHECK(msg.find("k=35") != std::string::npos);
     }
 
     TEST_CASE("amiom::ops::linear skinny-M decode matches fp64 ref across M in {1,2,7,16} and unaligned views") {

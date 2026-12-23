@@ -161,6 +161,44 @@ private:
     }
 }
 
+[[nodiscard]] std::string format_capture_gemm_context(
+    std::string_view reason,
+    int hipblas_status,
+    hipError_t last_err,
+    bool post_invalidated,
+    std::size_t m,
+    std::size_t n,
+    std::size_t k,
+    std::size_t batch,
+    DataType dtype,
+    std::size_t workspace_bytes) {
+    const char* err_name = hipGetErrorName(last_err);
+    std::string msg = "amiom::ops::detail::execute_dense_gemm: ";
+    msg += reason;
+    msg += " (hipblasStatus=";
+    msg += std::to_string(hipblas_status);
+    msg += ", last_hip_err=";
+    msg += (err_name != nullptr) ? err_name : "unknown";
+    msg += "(";
+    msg += std::to_string(static_cast<int>(last_err));
+    msg += "), post_invalidated=";
+    msg += post_invalidated ? "true" : "false";
+    msg += ", m=";
+    msg += std::to_string(m);
+    msg += ", n=";
+    msg += std::to_string(n);
+    msg += ", k=";
+    msg += std::to_string(k);
+    msg += ", batch=";
+    msg += std::to_string(batch);
+    msg += ", dtype=";
+    msg += dtype_name(dtype);
+    msg += ", workspace_bytes=";
+    msg += std::to_string(workspace_bytes);
+    msg += ")";
+    return msg;
+}
+
 struct HipBlasLtPlanKey {
     int device_ordinal = 0;
     std::uintptr_t handle = 0;
@@ -889,6 +927,23 @@ void execute_dense_gemm(
     hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
     const bool is_capturing =
         (hipStreamIsCapturing(stream, &cap_status) == hipSuccess && cap_status != hipStreamCaptureStatusNone);
+    if (cap_status == hipStreamCaptureStatusInvalidated) {
+        const hipError_t last_err = hipGetLastError();
+        const hipError_t report_err = (last_err != hipSuccess) ? last_err : hipErrorStreamCaptureInvalidated;
+        throw HipError(
+            report_err,
+            format_capture_gemm_context(
+                "stream capture already invalidated before dense GEMM",
+                0,
+                last_err,
+                true,
+                m,
+                n,
+                k,
+                batch,
+                dtype,
+                eff_ws_bytes));
+    }
 
     // ROCm 10.2 hipblasLtCreate calls legacy-stream hipMemset, which aborts with
     // hipErrorStreamCaptureImplicit if any stream is capturing. Only use hipBLASLt
@@ -953,7 +1008,26 @@ void execute_dense_gemm(
                 AMIOM_HIP_CHECK(hipGetLastError());
                 return;
             }
-            (void)hipGetLastError();
+            const hipError_t last_err = hipGetLastError();
+            hipStreamCaptureStatus post_cap = hipStreamCaptureStatusNone;
+            const bool post_invalidated = is_capturing && (hipStreamIsCapturing(stream, &post_cap) == hipSuccess &&
+                                                           post_cap == hipStreamCaptureStatusInvalidated);
+            if (is_capturing && (post_invalidated || last_err != hipSuccess)) {
+                const hipError_t report_err = (last_err != hipSuccess) ? last_err : hipErrorStreamCaptureInvalidated;
+                throw HipError(
+                    report_err,
+                    format_capture_gemm_context(
+                        "hipblasLtMatmul failed during stream capture",
+                        static_cast<int>(st),
+                        last_err,
+                        post_invalidated,
+                        m,
+                        n,
+                        k,
+                        batch,
+                        dtype,
+                        eff_ws_bytes));
+            }
         }
     }
 
