@@ -46,8 +46,56 @@ engine::FakeCodec make_fake_codec() {
 }  // namespace
 
 const std::vector<engine::HardwareRow>& hardware_rows() {
-    // Empty placeholder table until SERVING-AND-EVAL measures 4x R9700 rows.
-    static const std::vector<engine::HardwareRow> rows{};
+    // 12-core / 247 GiB OS RAM / 4x R9700 (125 GiB usable VRAM) tuned defaults from EXP-PLACEMENT and EXP-DSPARK.
+    static const std::vector<engine::HardwareRow> rows = {
+        {.cores = 12,
+         .cap_mib = 196608,  // 192 GiB
+         .name = "12c-192-4xr9700",
+         .forms = {
+             {.form = "mxfp4",
+              .values =
+                  {{"placement.policy", "hysteresis"},
+                   {"placement.hysteresis.hysteresis", 2.2},
+                   {"placement.hysteresis.min_gain", 4.5},
+                   {"placement.hysteresis.loaned_hysteresis", 1.35},
+                   {"placement.hysteresis.loaned_min_gain", 1.5},
+                   {"placement.hysteresis.short_prompt_bypass_tokens", 48},
+                   {"vram_loan.enabled", false},
+                   {"vram_loan.hysteresis", 1.35},
+                   {"vram_loan.min_gain", 1.5},
+                   {"hybrid.mode", "hybrid"},
+                   {"hybrid.h2d_saturation_queue_us", 500.0},
+                   {"prefill.short_prompt_bypass_tokens", 48},
+                   {"cache.promotion_chunk_kib", 512},
+                   {"dspark.draft_max_lanes", 6},
+                   {"dspark.dinkelbach_conf_weight", 1.1555},
+                   {"dspark.dinkelbach_margin_weight", 0.6435},
+                   {"dspark.dinkelbach_bias", -0.9446},
+                   {"dspark.modeled_base_ms", 82.0},
+                   {"dspark.modeled_row_ms", 12.8},
+                   {"dspark.sampled_accept_scale", 0.96}}},
+             {.form = "quantized",
+              .values = {
+                  {"placement.policy", "hysteresis"},
+                  {"placement.hysteresis.hysteresis", 2.2},
+                  {"placement.hysteresis.min_gain", 4.5},
+                  {"placement.hysteresis.loaned_hysteresis", 1.35},
+                  {"placement.hysteresis.loaned_min_gain", 1.5},
+                  {"placement.hysteresis.short_prompt_bypass_tokens", 48},
+                  {"vram_loan.enabled", false},
+                  {"vram_loan.hysteresis", 1.35},
+                  {"vram_loan.min_gain", 1.5},
+                  {"hybrid.mode", "all_pcie"},
+                  {"hybrid.h2d_saturation_queue_us", 500.0},
+                  {"prefill.short_prompt_bypass_tokens", 48},
+                  {"cache.promotion_chunk_kib", 512},
+                  {"dspark.draft_max_lanes", 6},
+                  {"dspark.dinkelbach_conf_weight", 1.1555},
+                  {"dspark.dinkelbach_margin_weight", 0.6435},
+                  {"dspark.dinkelbach_bias", -0.9446},
+                  {"dspark.modeled_base_ms", 82.0},
+                  {"dspark.modeled_row_ms", 12.8},
+                  {"dspark.sampled_accept_scale", 0.96}}}}}};
     return rows;
 }
 

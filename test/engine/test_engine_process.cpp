@@ -992,8 +992,7 @@ TEST_SUITE("process") {
         CHECK(o.err[1].value("code", "") == "startup_failed");
         const std::string msg = o.err[1].value("message", "");
         CAPTURE(msg);
-        CHECK(msg.find("DeviceBackend") != std::string::npos);
-        CHECK(msg.find("--fake-backend") != std::string::npos);
+        CHECK(msg.starts_with("model: "));
     }
 
     TEST_CASE(
@@ -1222,5 +1221,92 @@ TEST_SUITE("process") {
         const auto finals = of_type(o.out, "final");
         REQUIRE(finals.size() == 1);
         CHECK(finals[0].at("cached_tokens") == end_point);
+    }
+
+    TEST_CASE("docs/ENGINE-JSONL.md documents every additive Protocol 6 telemetry field") {
+        std::ifstream f(AMIOM_SOURCE_DIR "/docs/ENGINE-JSONL.md");
+        REQUIRE(f.good());
+        std::stringstream doc;
+        doc << f.rdbuf();
+        const std::string text = doc.str();
+        for (const char* field :
+             {"kv_format",
+              "device_ids",
+              "drafter_mode",
+              "prefill_keep_tokens",
+              "vram_mib",
+              "host_cpu_picks",
+              "host_pcie_picks",
+              "loaned_picks",
+              "ssd_expert_bytes",
+              "engram_nvme_bytes",
+              "dspark",
+              "accepted_tokens",
+              "draft_len",
+              "gate_reason"}) {
+            CAPTURE(field);
+            CHECK(text.find(std::string("`") + field + "`") != std::string::npos);
+        }
+    }
+
+    TEST_CASE("zero-Python runtime audit: PATH-stripped --version, --print-config, and --fake-backend session") {
+        namespace fs = std::filesystem;
+        std::string tmpl = (fs::temp_directory_path() / "amiom-nopython-XXXXXX").string();
+        REQUIRE(mkdtemp(tmpl.data()) != nullptr);
+        const struct Remove {
+            fs::path path;
+            ~Remove() {
+                std::error_code ec;
+                fs::remove_all(path, ec);
+            }
+        } empty_path{tmpl};
+
+        const std::vector<std::string> env{"PATH=" + empty_path.path.string()};
+        const auto deadline = Clock::now() + Subprocess::default_timeout();
+
+        // --version
+        {
+            Subprocess p({AMIOM_BIN, "--version"}, env);
+            p.close_stdin();
+            const Subprocess::Finished f = p.finish(deadline);
+            CHECK(f.exit_code == 0);
+            REQUIRE(f.out.size() == 1);
+            CHECK(f.out[0].text.starts_with("amiom "));
+        }
+        // --fake-backend --print-config
+        {
+            Subprocess p({AMIOM_BIN, "--fake-backend", "--print-config"}, env);
+            p.close_stdin();
+            const Outcome o = collect(p, deadline);
+            CHECK(o.f.exit_code == 0);
+            CHECK(o.parse_error.empty());
+            CHECK(o.strict_error.empty());
+            REQUIRE(o.out.size() == 1);
+            CHECK(o.out[0].at("protocol") == 6);
+        }
+        // Protocol 6 --fake-backend count/generate/score/cache.stats session
+        {
+            Subprocess p({AMIOM_BIN, "--fake-backend", "--set", "fake.eos_after=2"}, env);
+            REQUIRE(p.wait_line(
+                Subprocess::Stream::err, [](const std::string& l) { return is_type(l, "ready"); }, deadline));
+            p.write(
+                R"({"type":"count","id":"c1","text":"hello"})"
+                "\n");
+            p.write(
+                R"({"type":"generate","id":"g1","text":"hello","max_tokens":3,"temperature":0})"
+                "\n");
+            p.write(
+                R"({"type":"score","id":"s1","tokens":[0,10,11,12]})"
+                "\n");
+            p.write(
+                R"({"type":"cache.stats","id":"k1"})"
+                "\n");
+            p.close_stdin();
+            const Outcome o = collect(p, deadline);
+            CHECK(o.f.exit_code == 0);
+            CHECK(o.parse_error.empty());
+            CHECK(o.strict_error.empty());
+            CHECK(of_type(o.out, "final").size() == 4);
+        }
     }
 }

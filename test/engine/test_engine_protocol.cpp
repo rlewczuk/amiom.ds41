@@ -949,4 +949,52 @@ TEST_SUITE("protocol") {
         REQUIRE(ready.size() == 1);
         CHECK(!ready[0].contains("prompt_cache"));
     }
+
+    TEST_CASE("protocol 6 rejects unknown generate field min_p and emits additive ready/stats/diag telemetry") {
+        EngineHarness h({"drafter=off", "prefill.keep_tokens=140", "device.ids=[0]"});
+        json bad = gen("bad-min-p", {{"text", "hello"}, {"max_tokens", 2}});
+        bad["min_p"] = 0.1;
+        serve(h, {bad, gen("ok", {{"text", "hello"}, {"max_tokens", 2}, {"temperature", 0}})});
+
+        // Strict Protocol 6 rejects min_p on request line with bad_request.
+        const Lines bad_finals = of(h.out().lines(), "final", "bad-min-p");
+        REQUIRE(bad_finals.size() == 1);
+        CHECK(bad_finals[0].at("finish_reason") == "error");
+        CHECK(bad_finals[0].at("error").at("code") == "bad_request");
+
+        // Additive ready fields.
+        const Lines ready = of(h.err().lines(), "ready");
+        REQUIRE(ready.size() == 1);
+        CHECK(ready[0].at("protocol") == 6);
+        CHECK(ready[0].at("kv_format") == "compact_fp4_fp8");
+        CHECK(ready[0].at("device_ids") == json::array({0}));
+        CHECK(ready[0].at("drafter_mode") == "off");
+        CHECK(ready[0].at("prefill_keep_tokens") == 140);
+        CHECK(ready[0].at("vram_mib") == json{{"usable", 0.0}, {"allocated", 0.0}});
+
+        // Additive final.stats and diag fields.
+        const Lines ok_finals = of(h.out().lines(), "final", "ok");
+        REQUIRE(ok_finals.size() == 1);
+        const json& st = ok_finals[0].at("stats");
+        CHECK(st.at("host_cpu_picks") == 0);
+        CHECK(st.at("host_pcie_picks") == 0);
+        CHECK(st.at("loaned_picks") == 0);
+        CHECK(st.at("ssd_expert_bytes") == 0);
+        CHECK(st.at("engram_nvme_bytes") == 0);
+        CHECK(st.at("dspark").at("accepted_tokens") == 0);
+        CHECK(st.at("dspark").at("draft_len") == 0);
+        CHECK(st.at("dspark").at("gate_reason") == "DisabledByConfig");
+
+        const Lines diags = of(h.err().lines(), "diag", "ok");
+        REQUIRE(!diags.empty());
+        const json& d = diags[0];
+        CHECK(d.at("host_cpu_picks") == 0);
+        CHECK(d.at("host_pcie_picks") == 0);
+        CHECK(d.at("loaned_picks") == 0);
+        CHECK(d.at("ssd_expert_bytes") == 0);
+        CHECK(d.at("engram_nvme_bytes") == 0);
+        CHECK(d.at("dspark").at("accepted_tokens") == 0);
+        CHECK(d.at("dspark").at("draft_len") == 0);
+        CHECK(d.at("dspark").at("gate_reason") == "DisabledByConfig");
+    }
 }

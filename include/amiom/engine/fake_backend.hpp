@@ -195,6 +195,10 @@ private:
     FakeLogitLayout layout_;
     std::string model_;  // served name: ModelInfo::model
     std::int32_t restore_ids_;
+    std::string kv_format_;
+    std::vector<std::int32_t> device_ids_;
+    std::string drafter_mode_;
+    std::int64_t prefill_keep_tokens_ = 2560;
     std::unique_ptr<models::deepseek::FakeFormat1Policy> kv_policy_;
     std::uint64_t salt_;
     std::int64_t eos_after_;

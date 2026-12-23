@@ -940,14 +940,18 @@ struct ExpertCache::State {
                 }
                 if (host_cache != nullptr) {
                     host_cache->set_hot(p.layer, p.expert, true);
-                    const placement::ExpertRef ref{
-                        static_cast<std::uint16_t>(p.layer), static_cast<placement::Expert>(p.expert)};
-                    (void)host_cache->gc_duplicates(std::span<const placement::ExpertRef>(&ref, 1u), 0, 0);
+                    if (config.gc_duplicates_on_commit) {
+                        const placement::ExpertRef ref{
+                            static_cast<std::uint16_t>(p.layer), static_cast<placement::Expert>(p.expert)};
+                        (void)host_cache->gc_duplicates(std::span<const placement::ExpertRef>(&ref, 1u), 0, 0);
+                    }
                 }
 
                 ++stats.done;
                 stats.h2d_promotion_bytes += f.h2d_bytes;
-                stats.ssd_promotion_bytes += f.ssd_bytes;
+                if (!p.is_load) {
+                    stats.ssd_promotion_bytes += f.ssd_bytes;
+                }
                 stats.from_host += f.from_host ? 1u : 0u;
                 stats.read_ms += f.read_ms;
                 stats.upload_ms += f.upload_ms;

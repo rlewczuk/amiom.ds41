@@ -87,15 +87,18 @@ public:
     void apply_model(const std::filesystem::path&);        // model, source set
     void apply_host_model(const std::filesystem::path&);   // host_model, source set
     void apply_engram_file(const std::filesystem::path&);  // engram_file, source set
+    void apply_drafter(std::string_view);                  // drafter, source set
+    void apply_prefill_keep_tokens(std::int64_t);          // prefill.keep_tokens, source set
     // Model check, hardware row's values, range checks, Reproducible Mode's forced values, then cross-key checks.
     void finish();
 
     bool fake() const { return fake_; }
     bool get_bool(std::string_view key) const;
     std::int64_t get_int(std::string_view key) const;
-    double get_number(std::string_view key) const;          // a number key (moe.skip.threshold, mass_budget)
-    std::string get_string(std::string_view key) const;     // strings, paths, enums, cpulists as written
-    std::vector<int> get_cpus(std::string_view key) const;  // a cpulist key, parsed
+    double get_number(std::string_view key) const;              // a number key (moe.skip.threshold, mass_budget)
+    std::string get_string(std::string_view key) const;         // strings, paths, enums, cpulists as written
+    std::vector<int> get_cpus(std::string_view key) const;      // a cpulist key, parsed
+    std::vector<int> get_int_list(std::string_view key) const;  // an int_list key (device.ids)
     std::vector<std::filesystem::path> get_paths(std::string_view key) const;  // a path_list key, as given
     std::optional<std::uint64_t> cache_budget_mib() const;                     // nullopt: "auto"
     std::optional<std::uint64_t> memory_cap_mib() const;                       // nullopt: "auto"

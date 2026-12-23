@@ -63,7 +63,7 @@ struct Args {
     std::optional<double> calibrate_seconds;
     std::optional<std::string> config_file;
     struct Setting {
-        enum class Kind : std::uint8_t { model, host_model, engram_file, set };
+        enum class Kind : std::uint8_t { model, host_model, engram_file, drafter, prefill_keep_tokens, set };
         Kind kind;
         std::string value;
     };
@@ -110,6 +110,10 @@ Args parse_args(int argc, char** argv) {
             a.settings.push_back({Args::Setting::Kind::host_model, value()});
         } else if (opt == "--engram-file") {
             a.settings.push_back({Args::Setting::Kind::engram_file, value()});
+        } else if (opt == "--drafter") {
+            a.settings.push_back({Args::Setting::Kind::drafter, value()});
+        } else if (opt == "--prefill-keep-tokens") {
+            a.settings.push_back({Args::Setting::Kind::prefill_keep_tokens, value()});
         } else if (opt == "--model-dir") {
             throw BadCommandLine("--model-dir: retired; use --model");
         } else if (opt == "--set") {
@@ -147,6 +151,8 @@ Config build_config(const Args& a) {
             case Args::Setting::Kind::model: c.apply_model(s.value); break;
             case Args::Setting::Kind::host_model: c.apply_host_model(s.value); break;
             case Args::Setting::Kind::engram_file: c.apply_engram_file(s.value); break;
+            case Args::Setting::Kind::drafter: c.apply_drafter(s.value); break;
+            case Args::Setting::Kind::prefill_keep_tokens: c.apply_set("prefill.keep_tokens=" + s.value); break;
             case Args::Setting::Kind::set: c.apply_set(s.value); break;
         }
     }
@@ -174,25 +180,28 @@ int fatal(Clock::time_point start, int exit_code, std::string_view code, std::st
 int bad_config(Clock::time_point start, std::string_view message) { return fatal(start, 2, "bad_config", message); }
 
 void print_help() {
-    std::cout << "Usage: amiom [--model FILE] [--host-model FILE] [--engram-file FILE] [--config FILE]\n"
-                 "             [--set KEY=VALUE]... [--print-config] [--fake-backend] [--version] [--help]\n"
+    std::cout << "Usage: amiom [--model FILE] [--host-model FILE] [--engram-file FILE] [--drafter ARG]\n"
+                 "             [--prefill-keep-tokens N] [--config FILE] [--set KEY=VALUE]... [--print-config]\n"
+                 "             [--fake-backend] [--version] [--help]\n"
                  "       amiom --calibrate-reader [--calibrate-seconds S] [--model FILE] [--host-model FILE]\n"
                  "             [--engram-file FILE] [--config FILE] [--set ...]\n"
                  "\n"
                  "The amiom engine: generate and score requests as JSON lines on stdin, tokens and results on\n"
                  "stdout, events on stderr.\n"
                  "\n"
-                 "  --model FILE        portable GGUF file or any shard (default: $AMIOM_MODEL)\n"
-                 "  --host-model FILE   optional upstream quantized GGUF overlay (default: $AMIOM_HOST_MODEL)\n"
-                 "  --engram-file FILE  optional standalone Engram GGUF file (default: $AMIOM_ENGRAM_FILE)\n"
-                 "  --config FILE       a JSON object of config keys (prefixes as nested objects)\n"
-                 "  --set KEY=VALUE     one config key; VALUE is JSON, else a string; applied in order\n"
-                 "  --print-config      write the config event to stdout and exit\n"
-                 "  --fake-backend      FakeBackend and ByteCodec: no device, no GGUF files\n"
-                 "  --calibrate-reader  sweep each drive holding a shard, update reader.calibration_file, exit\n"
-                 "  --calibrate-seconds S  seconds per sweep point (default 5)\n"
-                 "  --version           the version and build metadata\n"
-                 "  --help              this text\n"
+                 "  --model FILE               portable GGUF file or any shard (default: $AMIOM_MODEL)\n"
+                 "  --host-model FILE          optional upstream quantized GGUF overlay (default: $AMIOM_HOST_MODEL)\n"
+                 "  --engram-file FILE         optional standalone Engram GGUF file (default: $AMIOM_ENGRAM_FILE)\n"
+                 "  --drafter ARG              DSpark drafter: embedded, off, or GGUF file path (default: embedded)\n"
+                 "  --prefill-keep-tokens N    CED prefill keep-tokens tail >= 1 (default: 2560)\n"
+                 "  --config FILE              a JSON object of config keys (prefixes as nested objects)\n"
+                 "  --set KEY=VALUE            one config key; VALUE is JSON, else a string; applied in order\n"
+                 "  --print-config             write the config event to stdout and exit\n"
+                 "  --fake-backend             FakeBackend and ByteCodec: no device, no GGUF files\n"
+                 "  --calibrate-reader         sweep each drive holding a shard, update reader.calibration_file, exit\n"
+                 "  --calibrate-seconds S      seconds per sweep point (default 5)\n"
+                 "  --version                  the version and build metadata\n"
+                 "  --help                     this text\n"
                  "\n"
                  "Protocol and exit codes: docs/ENGINE-JSONL.md; config keys: docs/engine.md.\n";
 }

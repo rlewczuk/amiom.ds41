@@ -936,9 +936,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
             }
         }
 
-        // The splitter sees only Host misses. Restore its round-robin order over *all*
-        // GPU experts for fast decode. Rank sums are rounded before the forward all-reduce.
-        if (args.phase != placement::Phase::prefill && !args.deterministic_reduce) {
+        if (args.phase != placement::Phase::prefill && !(args.deterministic_reduce || config.deterministic_reduce)) {
             std::vector<Resolved*> gpu;
             for (auto& item : resolved) {
                 if (!item.cpu) {
@@ -1187,7 +1185,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
         return;
     }
 
-    if (args.deterministic_reduce) {
+    if (args.deterministic_reduce || config.deterministic_reduce) {
         const std::size_t layer_slice_sum =
             fmt.matrix_slice_bytes[0] + fmt.matrix_slice_bytes[1] + fmt.matrix_slice_bytes[2];
         struct RowContribution {
@@ -1911,6 +1909,7 @@ HybridColdExpertHook::~HybridColdExpertHook() = default;
 
 void HybridColdExpertHook::set_mode(DispatchMode mode) noexcept { impl_->mode = mode; }
 DispatchMode HybridColdExpertHook::mode() const noexcept { return impl_->mode; }
+bool HybridColdExpertHook::deterministic_reduce() const noexcept { return impl_->config.deterministic_reduce; }
 const PlacementTelemetry& HybridColdExpertHook::telemetry() const noexcept { return impl_->telemetry; }
 void HybridColdExpertHook::reset_telemetry() noexcept { impl_->telemetry = PlacementTelemetry{}; }
 const PrefillH2dStats& HybridColdExpertHook::prefill_stats() const noexcept { return impl_->prefill->stats(); }

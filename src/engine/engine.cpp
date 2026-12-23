@@ -1045,9 +1045,17 @@ void Running::final(
         stats.routed_picks = own.routed_picks;
         stats.hot_picks = own.hot_picks;
         stats.host_picks = own.host_picks;
+        stats.host_cpu_picks = own.host_cpu_picks;
+        stats.host_pcie_picks = own.host_pcie_picks;
+        stats.loaned_picks = own.loaned_picks;
         stats.offline_picks = own.offline_picks;
         stats.skipped_picks = own.skipped_picks;
         stats.substituted_picks = own.substituted_picks;
+        stats.dspark_accepted_tokens = own.dspark_accepted_tokens;
+        stats.dspark_draft_len = own.dspark_draft_len;
+        if (!own.dspark_gate_reason.empty()) {
+            stats.dspark_gate_reason = own.dspark_gate_reason;
+        }
         own_stall_ms = own.stall_ms;
     }
     protocol::FinalEvent f = final_event(
@@ -1084,11 +1092,21 @@ void Running::final(
         const double hot_share = stats.routed_picks > 0
                                      ? static_cast<double>(stats.hot_picks) / static_cast<double>(stats.routed_picks)
                                      : 0.0;
+        const json dspark_json{
+            {"accepted_tokens", stats.dspark_accepted_tokens},
+            {"draft_len", stats.dspark_draft_len},
+            {"gate_reason", stats.dspark_gate_reason.empty() ? "DisabledByConfig" : stats.dspark_gate_reason}};
         if (positions) {
             diag(
                 {{"positions", *positions},
                  {"score_rows_s", per_second(*positions, timings.score_ms)},
-                 {"hot_share", hot_share}});
+                 {"hot_share", hot_share},
+                 {"host_cpu_picks", stats.host_cpu_picks},
+                 {"host_pcie_picks", stats.host_pcie_picks},
+                 {"loaned_picks", stats.loaned_picks},
+                 {"ssd_expert_bytes", stats.ssd_expert_bytes},
+                 {"engram_nvme_bytes", stats.engram_nvme_bytes},
+                 {"dspark", dspark_json}});
         } else {
             json body{
                 {"prompt_tokens", prompt_tokens},
@@ -1096,7 +1114,13 @@ void Running::final(
                 {"prefill_skipped_rows", prefill_skipped_rows},
                 {"prefill_tok_s", per_second(prompt_tokens - cached_tokens.value_or(0), timings.prefill_ms)},
                 {"decode_tok_s", per_second(completion_tokens, timings.decode_ms)},
-                {"hot_share", hot_share}};
+                {"hot_share", hot_share},
+                {"host_cpu_picks", stats.host_cpu_picks},
+                {"host_pcie_picks", stats.host_pcie_picks},
+                {"loaned_picks", stats.loaned_picks},
+                {"ssd_expert_bytes", stats.ssd_expert_bytes},
+                {"engram_nvme_bytes", stats.engram_nvme_bytes},
+                {"dspark", dspark_json}};
             if (saved) {
                 body["cache"] = std::move(saved->diag);
             }
@@ -1780,6 +1804,10 @@ int Engine::run(Backend& backend, const Codec& codec) {
                 s.commands = s.prompt_cache.get();
                 s.arrival = s.prompt_cache && s.prompt_cache->ssd_open() ? s.prompt_cache.get() : nullptr;
             }
+            std::optional<json> vram_mib;
+            if (info.vram_mib) {
+                vram_mib = json{{"usable", info.vram_mib->first}, {"allocated", info.vram_mib->second}};
+            }
             s.emit(
                 s.err,
                 protocol::ReadyEvent{
@@ -1791,7 +1819,16 @@ int Engine::run(Backend& backend, const Codec& codec) {
                     .sessions = std::min<std::int64_t>(s.sessions, info.sessions),
                     .context_length = context_length,
                     .prompt_cache = prompt_cache_ready,
-                    .model = info.model.empty() ? std::nullopt : std::optional<std::string>(info.model)});
+                    .model = info.model.empty() ? std::nullopt : std::optional<std::string>(info.model),
+                    .kv_format = info.kv_format.empty() ? std::nullopt : std::optional<std::string>(info.kv_format),
+                    .device_ids = info.device_ids.empty() ? std::nullopt
+                                                          : std::optional<std::vector<std::int32_t>>(info.device_ids),
+                    .drafter_mode =
+                        info.drafter_mode.empty() ? std::nullopt : std::optional<std::string>(info.drafter_mode),
+                    .prefill_keep_tokens = info.prefill_keep_tokens > 0
+                                               ? std::optional<std::int64_t>(info.prefill_keep_tokens)
+                                               : std::nullopt,
+                    .vram_mib = std::move(vram_mib)});
         };
         if (s.reproducible) {
             backend.load_initial_experts(true);

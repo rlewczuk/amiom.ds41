@@ -128,6 +128,12 @@ struct ReadyEvent {
     std::int64_t context_length = 0;
     std::optional<json> prompt_cache{};  // absent: the Prompt Cache is off
     std::optional<std::string> model{};  // the Model's served name; absent when not written
+    // Protocol 6 additive AMD/DSpark telemetry fields (optional for backwards compatibility).
+    std::optional<std::string> kv_format{};
+    std::optional<std::vector<std::int32_t>> device_ids{};
+    std::optional<std::string> drafter_mode{};
+    std::optional<std::int64_t> prefill_keep_tokens{};
+    std::optional<json> vram_mib{};  // {"usable": double, "allocated": double}
     bool operator==(const ReadyEvent&) const = default;
 };
 struct CacheLoadedEvent {

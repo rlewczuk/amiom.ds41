@@ -214,18 +214,24 @@ const std::set<std::string> engine_keys = {
     "model",
     "host_model",
     "engram_file",
+    "drafter",
     "context_length",
     "sessions",
     "reproducible",
     "step_timeout_ms",
     "input.max_line_bytes",
     "device.id",
+    "device.ids",
     "device.trace_region_mib",
+    "kv.format",
+    "sampling.min_p",
     "prefill.chunk_tokens",
     "prefill.shared_chunk_tokens",
     "prefill.stream_slots",
     "prefill.sweep_tokens",
     "prefill.layer_skip",
+    "prefill.keep_tokens",
+    "prefill.short_prompt_bypass_tokens",
     "threads.step_cpu",
     "threads.aux_cpus",
     "host.cpus",
@@ -250,6 +256,19 @@ const std::set<std::string> engine_keys = {
     "cache.reserve_mib",
     "cache.verify_checksums",
     "cache.write_kib",
+    "cache.promotion_chunk_kib",
+    "vram_loan.enabled",
+    "vram_loan.hysteresis",
+    "vram_loan.min_gain",
+    "hybrid.mode",
+    "hybrid.h2d_saturation_queue_us",
+    "dspark.draft_max_lanes",
+    "dspark.dinkelbach_conf_weight",
+    "dspark.dinkelbach_margin_weight",
+    "dspark.dinkelbach_bias",
+    "dspark.modeled_base_ms",
+    "dspark.modeled_row_ms",
+    "dspark.sampled_accept_scale",
     "reader.calibration_file",
     "reader.cpus",
     "reader.depth",
@@ -1001,7 +1020,7 @@ TEST_SUITE("config") {
         CHECK(event_of(two)["source"]["prompt_cache.device.sessions"] == "set");
         CHECK(kv_sets(two) == 3);
         CHECK(kv_sets(with_sets({"sessions=4", "prompt_cache.device.sessions=2"})) == 6);
-        CHECK(kv_sets(with_sets({"sessions=29", "prompt_cache.device.sessions=3"})) == 32);
+        CHECK(kv_sets(with_sets({"sessions=16", "prompt_cache.device.sessions=16"})) == 32);
         for (const char* bad :
              {"prompt_cache.device.sessions=-1",
               "prompt_cache.device.sessions=32",
@@ -1011,12 +1030,12 @@ TEST_SUITE("config") {
             check_names(set_error(bad), "prompt_cache.device.sessions");
         }
         // The sum is a static config error, cache on or off (Reproducible Mode without prompt_cache.reproducible).
-        for (const char* also : {"sessions=30", "reproducible=true", "prompt_cache.host.mib=0"}) {
+        for (const char* also : {"sessions=16", "reproducible=true", "prompt_cache.host.mib=0"}) {
             CAPTURE(also);
             const ConfigError e =
-                error_of([&] { (void)with_sets({"sessions=30", "prompt_cache.device.sessions=3", also}); });
+                error_of([&] { (void)with_sets({"sessions=16", "prompt_cache.device.sessions=17", also}); });
             check_names(e, "prompt_cache.device.sessions");
-            CHECK(std::string(e.what()).find("sessions 30") != std::string::npos);
+            CHECK(std::string(e.what()).find("sessions 16") != std::string::npos);
             CHECK(std::string(e.what()).find("sessions + prompt_cache.device.sessions") != std::string::npos);
         }
         // The Prompt Cache off: no extra sets.
@@ -1045,14 +1064,14 @@ TEST_SUITE("config") {
         }
     }
 
-    TEST_CASE("sessions: default 1; 1 and 32 accepted; 0, 33 and 2.0 are bad_config; the config event's sources") {
+    TEST_CASE("sessions: default 1; 1 and 16 accepted; 0, 17 and 2.0 are bad_config; the config event's sources") {
         const Config d = with_sets({});
         CHECK(d.get_int("sessions") == 1);
         CHECK(d.source("sessions") == Source::default_value);
         CHECK(with_sets({"sessions=1"}).get_int("sessions") == 1);
-        const Config c = with_sets({"sessions=32", "context_length=4096"});
-        CHECK(c.get_int("sessions") == 32);
-        for (const char* bad : {"sessions=0", "sessions=33", "sessions=2.0"}) {
+        const Config c = with_sets({"sessions=16", "context_length=4096"});
+        CHECK(c.get_int("sessions") == 16);
+        for (const char* bad : {"sessions=0", "sessions=17", "sessions=2.0"}) {
             CAPTURE(bad);
             check_names(set_error(bad), "sessions");  // ConfigError: bad_config, exit 2 (app/main.cpp)
         }
@@ -1060,7 +1079,7 @@ TEST_SUITE("config") {
             with_sets({"sessions=8", "reproducible=true"}).get_int("sessions") ==
             8);  // any value with Reproducible Mode
         const json e = event_of(c);
-        CHECK(e["config"]["sessions"] == 32);
+        CHECK(e["config"]["sessions"] == 16);
         CHECK(e["source"]["sessions"] == "set");
         CHECK(e["config"]["context_length"] == 4096);
         CHECK(e["source"]["context_length"] == "set");
@@ -1300,7 +1319,7 @@ TEST_SUITE("config") {
               Case{{"prefill.chunk_tokens=16384"}, 16384},       // below the chunk
               Case{{"prefill.chunk_tokens=32"}, 32},             // a sweep needs a chunk over 32
               Case{{"context_length=4096"}, 2048},               // above context_length
-              Case{{"reproducible=true", "sessions=32"}, 2048},  // no sweep in Reproducible Mode
+              Case{{"reproducible=true", "sessions=16"}, 2048},  // no sweep in Reproducible Mode
               Case{{"context_length=64"}, "auto"}}) {            // even the chunk: the built-in
             std::vector<std::string> sets = c.sets;
             sets.insert(sets.begin(), "memory.cap_mib=65536");
@@ -1352,19 +1371,104 @@ TEST_SUITE("config") {
         CHECK(by_set.source("engram_file") == Source::set);
     }
 
-    TEST_CASE("the measured table: empty AMD placeholder until SERVING-AND-EVAL measures 4x R9700 rows") {
-        CHECK(amiom::models::deepseek::hardware_rows().empty());
+    TEST_CASE("the measured table: 4x R9700 HardwareRow seeds EXP-PLACEMENT and EXP-DSPARK defaults") {
+        REQUIRE_FALSE(amiom::models::deepseek::hardware_rows().empty());
         ConfigOptions o = options();
         o.topology = smt16();
-        o.hardware_rows = nullptr;  // DeepSeek's placeholder table
-        Config c(o);
-        c.finish();
-        CHECK(event_of(c)["hardware"] == json{{"cores", 16}, {"cap", 163840}, {"model", "deepseek"}, {"row", nullptr}});
-        CHECK(c.get_int("prefill.chunk_tokens") == 2048);
-        CHECK(c.value("prefill.sweep_tokens") == "auto");
-        CHECK_FALSE(c.get_bool("prefill.layer_skip"));
-        CHECK(c.source("prefill.chunk_tokens") == Source::default_value);
-        CHECK(c.placement().policy == "tiered");
+        o.memory_limits = MemoryLimits{.rlimit_memlock_soft = 247 * kGiB, .mem_available = 247 * kGiB};
+        o.hardware_rows = nullptr;  // DeepSeek's 4x R9700 table
+        Config mx(o);
+        mx.finish();
+        CHECK(event_of(mx)["hardware"]["row"] == "12c-192-4xr9700");
+        CHECK(mx.placement().policy == "hysteresis");
+        CHECK(mx.source("placement.policy") == Source::hardware);
+        CHECK(mx.get_bool("vram_loan.enabled") == false);
+        CHECK(mx.get_number("vram_loan.hysteresis") == doctest::Approx(1.35));
+        CHECK(mx.get_number("vram_loan.min_gain") == doctest::Approx(1.5));
+        CHECK(mx.get_string("hybrid.mode") == "hybrid");
+        CHECK(mx.get_number("hybrid.h2d_saturation_queue_us") == doctest::Approx(500.0));
+        CHECK(mx.get_int("prefill.short_prompt_bypass_tokens") == 48);
+        CHECK(mx.get_int("cache.promotion_chunk_kib") == 512);
+        CHECK(mx.get_int("dspark.draft_max_lanes") == 6);
+        CHECK(mx.get_number("dspark.dinkelbach_conf_weight") == doctest::Approx(1.1555));
+        CHECK(mx.get_number("dspark.dinkelbach_margin_weight") == doctest::Approx(0.6435));
+        CHECK(mx.get_number("dspark.dinkelbach_bias") == doctest::Approx(-0.9446));
+        CHECK(mx.get_number("dspark.modeled_base_ms") == doctest::Approx(82.0));
+        CHECK(mx.get_number("dspark.modeled_row_ms") == doctest::Approx(12.8));
+        CHECK(mx.get_number("dspark.sampled_accept_scale") == doctest::Approx(0.96));
+        CHECK(mx.source("dspark.modeled_base_ms") == Source::hardware);
+
+        // Quantized overlay selects all_pcie hybrid mode.
+        Config q(o);
+        q.apply_host_model("/models/iq3.gguf");
+        q.finish();
+        CHECK(q.get_string("hybrid.mode") == "all_pcie");
+        CHECK(q.source("hybrid.mode") == Source::hardware);
+
+        // Explicit --set overrides hardware row defaults.
+        Config ov(o);
+        ov.apply_set("dspark.modeled_base_ms=50.0");
+        ov.apply_set("vram_loan.enabled=true");
+        ov.finish();
+        CHECK(ov.get_number("dspark.modeled_base_ms") == doctest::Approx(50.0));
+        CHECK(ov.source("dspark.modeled_base_ms") == Source::set);
+        CHECK(ov.get_bool("vram_loan.enabled") == true);
+        CHECK(ov.source("vram_loan.enabled") == Source::set);
+    }
+
+    TEST_CASE("AMD 4x R9700 CLI and config extensions: drafter, prefill.keep_tokens, device.ids, kv.format, min_p") {
+        const Config d = with_sets({});
+        CHECK(d.get_string("drafter") == "embedded");
+        CHECK(d.get_int("prefill.keep_tokens") == 2560);
+        CHECK(d.get_int_list("device.ids") == std::vector<int>{0, 1, 2, 3});
+        CHECK(d.get_string("kv.format") == "compact_fp4_fp8");
+        CHECK(d.get_number("sampling.min_p") == doctest::Approx(0.0));
+        CHECK(with_sets({"context_length=1048576"}).get_int("context_length") == 1048576);
+        CHECK(with_sets({"device.ids=[0]"}).get_int_list("device.ids") == std::vector<int>{0});
+        CHECK(with_sets({"kv.format=bf16_debug"}).get_string("kv.format") == "bf16_debug");
+        CHECK(with_sets({"sampling.min_p=0.05"}).get_number("sampling.min_p") == doctest::Approx(0.05));
+        CHECK(with_sets({"drafter=off"}).get_string("drafter") == "off");
+        CHECK(with_sets({"drafter=/models/dspark.gguf"}).get_string("drafter") == "/models/dspark.gguf");
+        CHECK(with_sets({"prefill.keep_tokens=140"}).get_int("prefill.keep_tokens") == 140);
+
+        check_names(set_error("context_length=1048577"), "context_length");
+        check_names(set_error("prefill.keep_tokens=0"), "prefill.keep_tokens");
+        check_names(set_error("sampling.min_p=1.5"), "sampling.min_p");
+        check_names(set_error("sampling.min_p=-0.1"), "sampling.min_p");
+        check_names(set_error("kv.format=fp16"), "kv.format");
+        check_names(set_error("drafter="), "drafter");
+        check_names(set_error("drafter=--bad"), "drafter");
+        check_names(set_error("device.ids=[0,1]"), "device.ids");
+        check_names(set_error("device.ids=[0,0,1,2]"), "device.ids");
+        check_names(set_error("device.ids=[-1]"), "device.ids");
+
+        // CLI --print-config with --drafter, --prefill-keep-tokens, --engram-file
+        const RunResult ok =
+            run("'" AMIOM_BIN
+                "' --fake-backend --engram-file /tmp/e.gguf --drafter off --prefill-keep-tokens 140 --print-config");
+        REQUIRE(ok.status == 0);
+        const json cfg = json::parse(ok.out);
+        CHECK(cfg["protocol"] == 6);
+        CHECK(cfg["config"]["engram_file"] == "/tmp/e.gguf");
+        CHECK(cfg["config"]["drafter"] == "off");
+        CHECK(cfg["config"]["prefill.keep_tokens"] == 140);
+        CHECK(cfg["hardware"]["row"] == "12c-192-4xr9700");
+
+        // Invalid CLI values fail fast with bad_config and exit 2.
+        for (const std::string& args :
+             {std::string("--fake-backend --prefill-keep-tokens 0 --print-config"),
+              std::string("--fake-backend --drafter '' --print-config"),
+              std::string("--fake-backend --set sessions=17 --print-config"),
+              std::string("--fake-backend --set context_length=1048577 --print-config"),
+              std::string("--fake-backend --set sampling.min_p=1.5 --print-config"),
+              std::string("--fake-backend --set kv.format=unknown --print-config")}) {
+            CAPTURE(args);
+            const RunResult bad = run("'" AMIOM_BIN "' " + args);
+            CHECK(bad.status == 2);
+            const json err = json::parse(bad.err);
+            CHECK(err["type"] == "fatal");
+            CHECK(err["code"] == "bad_config");
+        }
     }
 
     TEST_CASE("hardware defaults: no row without a table; the key still in the config event") {

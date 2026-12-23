@@ -27,6 +27,10 @@ struct WeightLoadConfig {
     std::optional<std::filesystem::path> engram_file{};  // optional external --engram-file
     std::size_t vram_expert_budget_bytes = 0;            // per-rank Hot Expert cap (0 = auto fit)
     bool enable_fp8_repack = true;                       // lossless BF16 -> F8_E4M3 + UE8M0 (32x32)
+    // When true, allocate empty RankLayerPools sized by expert_pool_slots ([world_size][n_layers])
+    // without uploading experts so ExpertCache::start_initial_load() owns initial Placement.
+    bool skip_expert_upload = false;
+    std::vector<std::vector<std::uint16_t>> expert_pool_slots{};
 };
 
 struct Fp8Weight {

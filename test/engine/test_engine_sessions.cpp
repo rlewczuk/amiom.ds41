@@ -630,18 +630,18 @@ TEST_SUITE("sessions") {
     }
 
     TEST_CASE(
-        "32 concurrent: ids equal alone at sessions=32 and =1; shared windows of <= 32 rows; the path invariant") {
-        const std::vector<std::string> sets32{"sessions=32", "prefill.chunk_tokens=256", "fake.eos_after=-1"};
+        "16 concurrent: ids equal alone at sessions=16 and =1; shared windows of <= 32 rows; the path invariant") {
+        const std::vector<std::string> sets16{"sessions=16", "prefill.chunk_tokens=256", "fake.eos_after=-1"};
         const std::vector<std::string> sets1{"prefill.chunk_tokens=256", "fake.eos_after=-1"};
         std::vector<json> requests;
-        for (std::size_t k = 0; k < 32; ++k) {
+        for (std::size_t k = 0; k < 16; ++k) {
             const std::size_t n = k % 4 == 0 ? 1 + k : k % 4 == 1 ? 40 + 6 * k : k % 4 == 2 ? 257 + 23 * k : 1000 - k;
             requests.push_back(numbered(k, n, 20));
         }
-        EngineHarness h(sets32);
+        EngineHarness h(sets16);
         const Lines out = serve(h, requests);
         const auto rec = h.fake().record();
-        for (std::size_t k = 0; k < 32; ++k) {
+        for (std::size_t k = 0; k < 16; ++k) {
             const std::string id = id_of(k);
             CAPTURE(id);
             Lines mine;
@@ -651,11 +651,11 @@ TEST_SUITE("sessions") {
             REQUIRE(mine.size() == 21);
             CHECK(mine.back().at("type") == "final");
             CHECK(mine.back().at("finish_reason") == "length");
-            const Alone a32 = alone(sets32, requests[k]);
-            CHECK(token_ids(out, id) == token_ids(a32.out, id));
+            const Alone a16 = alone(sets16, requests[k]);
+            CHECK(token_ids(out, id) == token_ids(a16.out, id));
             CHECK(token_ids(out, id) == token_ids(alone(sets1, requests[k]).out, id));
             // Path invariant: the same calls as alone (session k here, session 0 alone).
-            CHECK(path(rec, static_cast<std::int32_t>(k)) == path(a32.record, 0));
+            CHECK(path(rec, static_cast<std::int32_t>(k)) == path(a16.record, 0));
         }
         std::map<std::uint64_t, std::size_t> rows;
         std::map<std::uint64_t, std::set<std::int32_t>> sessions;
@@ -672,11 +672,11 @@ TEST_SUITE("sessions") {
         }
         std::set<std::int32_t> slots;
         for (const auto& r : rec.reset_log) {
-            CHECK(r.session < 32);
+            CHECK(r.session < 16);
             slots.insert(r.session);
         }
-        CHECK(rec.reset_log.size() == 32);
-        CHECK(slots.size() == 32);  // the 32 ran at once, one session each
+        CHECK(rec.reset_log.size() == 16);
+        CHECK(slots.size() == 16);  // the 16 ran at once, one session each
     }
 
     TEST_CASE("chunk growth at sessions=2: shared-size chunks while another request decodes, whole ones after") {
@@ -779,11 +779,11 @@ TEST_SUITE("sessions") {
         }));
     }
 
-    TEST_CASE("the 33rd request queues until another's final, then completes as alone") {
-        const std::vector<std::string> sets{"sessions=32", "fake.eos_after=-1"};
+    TEST_CASE("the 17th request queues until another's final, then completes as alone") {
+        const std::vector<std::string> sets{"sessions=16", "fake.eos_after=-1"};
         std::vector<json> requests;
-        requests.reserve(33);
-        for (std::size_t k = 0; k < 33; ++k) {
+        requests.reserve(17);
+        for (std::size_t k = 0; k < 17; ++k) {
             requests.push_back(numbered(k, 3, k == 5 ? 4 : 12));  // r5 ends first
         }
         EngineHarness h(sets);
@@ -792,30 +792,30 @@ TEST_SUITE("sessions") {
             std::find_if(out.begin(), out.end(), [](const json& l) { return l.at("type") == "final"; });
         REQUIRE(first_final != out.end());
         CHECK(first_final->at("id") == "r5");
-        const auto first_33rd = std::find_if(out.begin(), out.end(), [](const json& l) { return l.at("id") == "r32"; });
-        CHECK(first_final < first_33rd);
+        const auto first_17th = std::find_if(out.begin(), out.end(), [](const json& l) { return l.at("id") == "r16"; });
+        CHECK(first_final < first_17th);
         const auto rec = h.fake().record();
-        REQUIRE(rec.reset_log.size() == 33);
-        CHECK(rec.reset_log[32].session == 5);  // r5's freed slot, the lowest free
+        REQUIRE(rec.reset_log.size() == 17);
+        CHECK(rec.reset_log[16].session == 5);  // r5's freed slot, the lowest free
         std::uint64_t last_sample = 0;
         for (const auto& x : rec.samples) {
-            if (x.session == 5 && rec.reset_log[32].after_step > x.step) {
+            if (x.session == 5 && rec.reset_log[16].after_step > x.step) {
                 last_sample = std::max(last_sample, x.step);
             }
         }
-        CHECK(rec.reset_log[32].after_step > last_sample);  // after r5's final's step
-        CHECK(token_ids(out, "r32") == token_ids(alone(sets, requests[32]).out, "r32"));
-        CHECK(of(out, "final", "r32").at(0).at("timings").at("queue_ms").get<double>() > 0);
+        CHECK(rec.reset_log[16].after_step > last_sample);  // after r5's final's step
+        CHECK(token_ids(out, "r16") == token_ids(alone(sets, requests[16]).out, "r16"));
+        CHECK(of(out, "final", "r16").at(0).at("timings").at("queue_ms").get<double>() > 0);
     }
 
-    TEST_CASE("cancel one of 32: it ends within 2 more tokens, the others as alone; a cancel in a prefill") {
+    TEST_CASE("cancel one of 16: it ends within 2 more tokens, the others as alone; a cancel in a prefill") {
         // The counts at the cancel are taken once the reader has handled it (the unknown cancel's warning), with
         // the backend hung at a later step, so the bound does not depend on how soon the threads run. r7 has 3
         // tokens after step 3.
-        const std::vector<std::string> sets{"sessions=32", "fake.eos_after=-1", "fake.step_ms=5"};
+        const std::vector<std::string> sets{"sessions=16", "fake.eos_after=-1", "fake.step_ms=5"};
         std::vector<json> requests;
-        requests.reserve(32);
-        for (std::size_t k = 0; k < 32; ++k) {
+        requests.reserve(16);
+        for (std::size_t k = 0; k < 16; ++k) {
             requests.push_back(numbered(k, 1 + k % 3, 20));
         }
         std::vector<std::string> hang = sets;
@@ -837,8 +837,8 @@ TEST_SUITE("sessions") {
         CHECK(f.at("finish_reason") == "cancel");
         CHECK(of(out, "token", "r7").size() <= seen + 2);
         CHECK(f.at("completion_tokens") == of(out, "token", "r7").size());
-        const std::vector<std::string> quick{"sessions=32", "fake.eos_after=-1"};
-        for (std::size_t k = 0; k < 32; ++k) {
+        const std::vector<std::string> quick{"sessions=16", "fake.eos_after=-1"};
+        for (std::size_t k = 0; k < 16; ++k) {
             if (k == 7) {
                 continue;
             }
@@ -881,17 +881,17 @@ TEST_SUITE("sessions") {
         CHECK(of(p.out().lines(), "token", "r1").empty());
     }
 
-    TEST_CASE("request_stop with 32 running and 4 queued: queued finals first, all cancel, the exit save, 0") {
-        EngineHarness h({"sessions=32", "fake.eos_after=-1", "fake.step_ms=5"});
+    TEST_CASE("request_stop with 16 running and 4 queued: queued finals first, all cancel, the exit save, 0") {
+        EngineHarness h({"sessions=16", "fake.eos_after=-1", "fake.step_ms=5"});
         std::vector<json> requests;
-        requests.reserve(36);
-        for (std::size_t k = 0; k < 36; ++k) {
+        requests.reserve(20);
+        for (std::size_t k = 0; k < 20; ++k) {
             requests.push_back(numbered(k, 2, 1000));
         }
         queue_all(h, requests);
         h.start();
         REQUIRE(h.out().wait_for([](const Lines& l) {
-            for (std::size_t k = 0; k < 32; ++k) {
+            for (std::size_t k = 0; k < 16; ++k) {
                 if (of(l, "token", id_of(k)).empty()) {
                     return false;
                 }
@@ -901,20 +901,20 @@ TEST_SUITE("sessions") {
         h.engine().request_stop();
         CHECK(h.join() == 0);  // stdin still open
         const Lines finals = of(h.out().lines(), "final");
-        REQUIRE(finals.size() == 36);
+        REQUIRE(finals.size() == 20);
         for (std::size_t i = 0; i < 4; ++i) {
-            CHECK(finals[i].at("id") == id_of(32 + i));
+            CHECK(finals[i].at("id") == id_of(16 + i));
         }
         for (const json& f : finals) {
             CHECK(f.at("finish_reason") == "cancel");
         }
-        // The stopping boundary's save (the 32 reached the backend) and the exit save.
+        // The stopping boundary's save (the 16 reached the backend) and the exit save.
         CHECK(h.fake().record().saves == 2);
     }
 
     TEST_CASE("request_stop during a boundary's cancels: the running requests all end at the next boundary") {
-        // r15's cancel ends it at a boundary; its final calls request_stop() from inside that boundary's scan. The
-        // stop takes effect whole at the next boundary, not for the requests scanned after r15 only.
+        // r7's cancel ends it at a boundary; its final calls request_stop() from inside that boundary's scan. The
+        // stop takes effect whole at the next boundary, not for the requests scanned after r7 only.
         class StopOnFinal final : public Forwarding {
         public:
             using Forwarding::Forwarding;
@@ -926,32 +926,32 @@ TEST_SUITE("sessions") {
                 return Forwarding::counters();
             }
             // Running::final reads counters(), then its own session_picks(). Every backend call reads them too
-            // (session_picks before and after it, counters() after), but session 15 is never the first of a
-            // 32-request decode window, so its read right after counters() is its final's once armed.
+            // (session_picks before and after it, counters() after), but session 7 is never the first of a
+            // 16-request decode window, so its read right after counters() is its final's once armed.
             amiom::engine::Picks session_picks(std::int32_t session) const override {
                 const bool first = std::exchange(after_counters_, false);
-                if (session == 15 && first && armed.load() && !stopped_) {
+                if (session == 7 && first && armed.load() && !stopped_) {
                     stopped_ = true;  // the Step Thread, inside Running::final, no lock held
                     h_.engine().request_stop();
                 }
                 return Forwarding::session_picks(session);
             }
-            std::atomic<bool> armed{false};  // set before r15's cancel is sent
+            std::atomic<bool> armed{false};  // set before r7's cancel is sent
 
         private:
             mutable bool stopped_ = false, after_counters_ = false;
         };
-        EngineHarness h({"sessions=32", "fake.eos_after=-1", "fake.step_ms=5"});
+        EngineHarness h({"sessions=16", "fake.eos_after=-1", "fake.step_ms=5"});
         StopOnFinal backend(h);
         std::vector<json> requests;
-        requests.reserve(36);
-        for (std::size_t k = 0; k < 36; ++k) {
+        requests.reserve(20);
+        for (std::size_t k = 0; k < 20; ++k) {
             requests.push_back(numbered(k, 2, 1000));
         }
         queue_all(h, requests);
         h.start(&backend);
         REQUIRE(h.out().wait_for([](const Lines& l) {
-            for (std::size_t k = 0; k < 32; ++k) {
+            for (std::size_t k = 0; k < 16; ++k) {
                 if (of(l, "token", id_of(k)).empty()) {
                     return false;
                 }
@@ -959,17 +959,17 @@ TEST_SUITE("sessions") {
             return true;
         }));
         backend.armed = true;
-        h.send(cancel(id_of(15)));
+        h.send(cancel(id_of(7)));
         CHECK(h.join() == 0);  // stdin still open
         const Lines finals = of(h.out().lines(), "final");
-        REQUIRE(finals.size() == 36);
+        REQUIRE(finals.size() == 20);
         std::vector<std::string> expected;
-        for (std::size_t k = 32; k < 36; ++k) {
-            expected.push_back(id_of(k));  // the queued finals, written by request_stop() before r15's final
+        for (std::size_t k = 16; k < 20; ++k) {
+            expected.push_back(id_of(k));  // the queued finals, written by request_stop() before r7's final
         }
-        expected.push_back(id_of(15));
-        for (std::size_t k = 0; k < 32; ++k) {
-            if (k != 15) {
+        expected.push_back(id_of(7));
+        for (std::size_t k = 0; k < 16; ++k) {
+            if (k != 7) {
                 expected.push_back(id_of(k));
             }
         }
@@ -984,15 +984,15 @@ TEST_SUITE("sessions") {
         }
         INFO("finals: ", order);
         CHECK(ids == expected);
-        // r15's boundary, the stop's boundary and the exit.
+        // r7's boundary, the stop's boundary and the exit.
         CHECK(h.fake().record().saves == 3);
     }
 
-    TEST_CASE("fail with 32 running and 2 queued: finals error in admission order, then the queue, then fatal") {
+    TEST_CASE("fail with 16 running and 2 queued: finals error in admission order, then the queue, then fatal") {
         const auto check_finals = [](const Lines& out, const Lines& err, const std::string& code) {
             const Lines finals = of(out, "final");
-            REQUIRE(finals.size() == 34);
-            for (std::size_t k = 0; k < 34; ++k) {
+            REQUIRE(finals.size() == 18);
+            for (std::size_t k = 0; k < 18; ++k) {
                 CHECK(finals[k].at("id") == id_of(k));
                 CHECK(finals[k].at("finish_reason") == "error");
                 CHECK(finals[k].at("error").at("code") == code);
@@ -1003,15 +1003,15 @@ TEST_SUITE("sessions") {
             CHECK(err.back().at("code") == code);
         };
         std::vector<json> requests;
-        requests.reserve(34);
-        for (std::size_t k = 0; k < 34; ++k) {
+        requests.reserve(18);
+        for (std::size_t k = 0; k < 18; ++k) {
             requests.push_back(numbered(k, 2, 1000));
         }
         {
-            EngineHarness h({"sessions=32", "fake.eos_after=-1", "fake.step_ms=5"});
+            EngineHarness h({"sessions=16", "fake.eos_after=-1", "fake.step_ms=5"});
             queue_all(h, requests);
             h.start();
-            REQUIRE(h.out().wait_for([](const Lines& l) { return of(l, "token").size() >= 64; }));
+            REQUIRE(h.out().wait_for([](const Lines& l) { return of(l, "token").size() >= 32; }));
             h.engine().fail(5, "step_timeout", "a step made no progress");
             CHECK(h.join() == 5);
             const Lines out = h.out().lines(), err = h.err().lines();
@@ -1021,8 +1021,8 @@ TEST_SUITE("sessions") {
             CHECK(h.err().lines().size() == err.size());
         }
         {
-            // Step 0 is the 32 prompts' shared window, step 2 a shared decode window.
-            EngineHarness h({"sessions=32", "fake.eos_after=-1", "fake.throw_at_step=2"});
+            // Step 0 is the 16 prompts' shared window, step 2 a shared decode window.
+            EngineHarness h({"sessions=16", "fake.eos_after=-1", "fake.throw_at_step=2"});
             queue_all(h, requests);
             h.close();
             h.start();

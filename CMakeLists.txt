@@ -171,6 +171,7 @@ target_include_directories(amiom
 target_link_libraries(amiom
     PRIVATE
         amiom_engine
+        amiom_engine_device
         Threads::Threads
 )
 

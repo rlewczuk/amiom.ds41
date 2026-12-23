@@ -148,6 +148,11 @@ void fields(V& v, ReadyEvent& e) {
     v("context_length", e.context_length);
     v("prompt_cache", e.prompt_cache);
     v("model", e.model);
+    v("kv_format", e.kv_format);
+    v("device_ids", e.device_ids);
+    v("drafter_mode", e.drafter_mode);
+    v("prefill_keep_tokens", e.prefill_keep_tokens);
+    v("vram_mib", e.vram_mib);
 }
 
 template <class V>
@@ -427,6 +432,21 @@ private:
             return fault(field, "not an object");
         }
         x = v;
+    }
+
+    void read(const json& v, const std::string& field, std::vector<std::int32_t>& x) {
+        if (!v.is_array()) {
+            return fault(field, "not an array");
+        }
+        x.clear();
+        x.reserve(v.size());
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            const auto id = detail::integer_in(v[i], int32_min, int32_max);
+            if (!id) {
+                return fault(field + "[" + std::to_string(i) + "]", "not an integer");
+            }
+            x.push_back(static_cast<std::int32_t>(*id));
+        }
     }
 
     void read(const json& v, const std::string& field, std::vector<std::pair<std::int32_t, double>>& x) {

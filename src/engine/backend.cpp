@@ -73,8 +73,4 @@ std::int32_t Backend::sample(const Sampling& s, std::uint64_t step) {
     return id;
 }
 
-std::unique_ptr<Backend> make_device_backend(const Config&, Notices&) {
-    throw DeviceError("DeviceBackend is not yet implemented; run with --fake-backend");
-}
-
 }  // namespace amiom::engine

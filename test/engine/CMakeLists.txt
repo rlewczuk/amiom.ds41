@@ -51,6 +51,7 @@ target_link_libraries(test_engine
     PRIVATE
         amiom_test_main
         amiom_engine
+        amiom_engine_no_device
         amiom_grammar
         amiom_prompt_cache
 )
@@ -241,3 +242,40 @@ target_link_libraries(test_dspark_gating_device
         amiom_grammar
 )
 amiom_add_test(NAME device_dspark_gating COMMAND test_dspark_gating_device --test-suite=device LABEL device GPUS 1)
+
+# 1-GPU DeviceBackend end-to-end test (links amiom_engine_device).
+add_executable(test_device_backend test_device_backend.cpp)
+target_include_directories(test_device_backend
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/loader
+        ${PROJECT_SOURCE_DIR}/test/support
+)
+target_link_libraries(test_device_backend
+    PRIVATE
+        amiom_test_main
+        amiom_engine_device
+)
+target_compile_definitions(test_device_backend PRIVATE AMIOM_BIN="$<TARGET_FILE:amiom>")
+add_dependencies(test_device_backend amiom)
+amiom_add_test(NAME device_engine_backend COMMAND test_device_backend --test-suite=device LABEL device GPUS 1)
+
+# 4-GPU full-model DeviceBackend & build/amiom test against staged 1214 MXFP4 + --engram-file.
+# Run: scripts/device-run --all-gpus --ram -- ctest --test-dir build -R '^model_engine_4gpu$' --output-on-failure
+add_executable(test_engine_model_4gpu test_engine_model_4gpu.cpp)
+target_include_directories(test_engine_model_4gpu
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+)
+target_link_libraries(test_engine_model_4gpu
+    PRIVATE
+        amiom_test_main
+        amiom_engine_device
+)
+target_compile_definitions(test_engine_model_4gpu PRIVATE AMIOM_BIN="$<TARGET_FILE:amiom>")
+add_dependencies(test_engine_model_4gpu amiom)
+amiom_add_test(NAME model_engine_4gpu
+               COMMAND test_engine_model_4gpu --test-suite=model
+               LABEL model GPUS 4 LOCKS ram
+               NEEDS AMIOM_MODEL AMIOM_DATA_DIR)

@@ -1008,7 +1008,16 @@ Placement HysteresisPolicy::initial_warm(
     const Budgets& budgets, const UsageProfile& profile, const WarmStartConfig& warm) {
     Placement out;
     m_->reset(budgets, profile, &warm, out);
-    out.host_loads = expert_major_fill_order(budgets.host, m_->heat, {}, budgets.layers, budgets.experts);
+    std::vector<std::uint8_t> skip;
+    if (m_->cfg.exclusive_gc) {
+        skip.assign(std::size_t{budgets.layers} * budgets.experts, 0);
+        for (const CardPlacement& cp : out.cards) {
+            for (const Promotion& load : cp.loads) {
+                skip[std::size_t{load.layer} * budgets.experts + static_cast<std::size_t>(load.expert)] = 1;
+            }
+        }
+    }
+    out.host_loads = expert_major_fill_order(budgets.host, m_->heat, skip, budgets.layers, budgets.experts);
     m_->start_host_fill(out.host_loads);
     m_->started = true;
     return out;

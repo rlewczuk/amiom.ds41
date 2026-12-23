@@ -17,6 +17,7 @@
 #include <utility>
 
 #include "amiom/amiom.hpp"
+#include "amiom/engine/dspark_gating.hpp"
 #include "dense/cpu_mask.hpp"
 #include "engine/memory_ledger.hpp"
 #include "models/deepseek/model.hpp"
@@ -43,6 +44,8 @@ enum class Kind : std::uint8_t {
     path,
     path_list,
     enumeration,
+    drafter,
+    int_list,
     cpulist,
     budget,
     depth_list,
@@ -84,8 +87,9 @@ const std::vector<KeyDef>& engine_keys() {
         {"model", Kind::path, nullptr},
         {"host_model", Kind::path, nullptr},
         {"engram_file", Kind::path, nullptr},
+        {"drafter", Kind::drafter, "embedded"},
         {"context_length", Kind::integer, 131072, 1},  // at most ModelLimits::max_context (Config::finish)
-        {"sessions", Kind::integer, 1, 1, 32},
+        {"sessions", Kind::integer, 1, 1, 16},
         {"reproducible", Kind::boolean, false},
         {"step_timeout_ms", Kind::integer, 120000, 1000},
         {"input.max_line_bytes",
@@ -93,7 +97,10 @@ const std::vector<KeyDef>& engine_keys() {
          static_cast<std::int64_t>(protocol::default_max_line_bytes),
          4096},  // the doc's bound (docs/ENGINE-JSONL.md § Requests)
         {"device.id", Kind::integer, 0},
+        {"device.ids", Kind::int_list, json::array({0, 1, 2, 3})},
         {"device.trace_region_mib", Kind::integer, 160, 16},
+        {"kv.format", Kind::enumeration, "compact_fp4_fp8", 0, 0, {"compact_fp4_fp8", "bf16_debug"}},
+        {"sampling.min_p", Kind::number, 0.0, 0, int32_max, {}, false, nullptr, 0.0, 1.0},
         // Both a multiple of the Model's chunk granule (Config::finish).
         {"prefill.chunk_tokens", Kind::integer, 2048, 32, 131072},
         {"prefill.shared_chunk_tokens", Kind::integer, 2048, 32, 131072},
@@ -101,6 +108,8 @@ const std::vector<KeyDef>& engine_keys() {
         {"prefill.sweep_tokens", Kind::budget, "auto", 32},
         // 005-SSD-STREAMING/LAYER-SKIP; docs/engine.md. Needs DeepSeek's ratio-1 KV source.
         {"prefill.layer_skip", Kind::boolean, false},
+        {"prefill.keep_tokens", Kind::integer, 2560, 1, 1048576},
+        {"prefill.short_prompt_bypass_tokens", Kind::integer, 48, 0, 1048576},
         {"threads.step_cpu", Kind::integer, nullptr, 0, 1023},
         {"threads.aux_cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
         {"host.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
@@ -127,6 +136,19 @@ const std::vector<KeyDef>& engine_keys() {
         {"cache.reserve_mib", Kind::integer, 600},
         {"cache.verify_checksums", Kind::boolean, false},
         {"cache.write_kib", Kind::integer, 256, 1},
+        {"cache.promotion_chunk_kib", Kind::integer, 512, 1, 65536},
+        {"vram_loan.enabled", Kind::boolean, false},
+        {"vram_loan.hysteresis", Kind::number, 1.35, 0, int32_max, {}, false, nullptr, 1.0, 100.0},
+        {"vram_loan.min_gain", Kind::number, 1.5, 0, int32_max, {}, false, nullptr, 0.0, 1000.0},
+        {"hybrid.mode", Kind::enumeration, "hybrid", 0, 0, {"hybrid", "all_cpu", "all_pcie"}},
+        {"hybrid.h2d_saturation_queue_us", Kind::number, 500.0, 0, int32_max, {}, false, nullptr, 0.0, 1000000.0},
+        {"dspark.draft_max_lanes", Kind::integer, 6, 1, 16},
+        {"dspark.dinkelbach_conf_weight", Kind::number, 0.75, 0, int32_max, {}, false, nullptr, -100.0, 100.0},
+        {"dspark.dinkelbach_margin_weight", Kind::number, 0.55, 0, int32_max, {}, false, nullptr, -100.0, 100.0},
+        {"dspark.dinkelbach_bias", Kind::number, -0.93, 0, int32_max, {}, false, nullptr, -100.0, 100.0},
+        {"dspark.modeled_base_ms", Kind::number, 12.0, 0, int32_max, {}, false, nullptr, 0.001, 100000.0},
+        {"dspark.modeled_row_ms", Kind::number, 1.2, 0, int32_max, {}, false, nullptr, 0.001, 100000.0},
+        {"dspark.sampled_accept_scale", Kind::number, 0.93, 0, int32_max, {}, false, nullptr, 0.0, 2.0},
         {"reader.calibration_file", Kind::path, nullptr},
         {"reader.cpus", Kind::cpulist, nullptr},
         {"reader.depth", Kind::depth_list, "auto"},
@@ -372,6 +394,48 @@ std::string check_value(const KeyDef& def, json& raw) {
                 list += (list.empty() ? "" : ", ") + std::string(c);
             }
             return "must be one of " + list;
+        }
+        case Kind::drafter: {
+            if (!raw.is_string()) {
+                return "must be \"embedded\", \"off\", or a GGUF file path";
+            }
+            const std::string& s = raw.get_ref<const std::string&>();
+            if (s.empty() || std::isspace(static_cast<unsigned char>(s.front())) ||
+                std::isspace(static_cast<unsigned char>(s.back())) || s.front() == '-') {
+                return "must be \"embedded\", \"off\", or a valid GGUF file path";
+            }
+            for (const unsigned char ch : s) {
+                if (ch < 0x20U) {
+                    return "must not contain control characters";
+                }
+            }
+            try {
+                (void)parse_drafter_option(s);
+            } catch (const std::invalid_argument& e) {
+                return e.what();
+            }
+            return "";
+        }
+        case Kind::int_list: {
+            const char* why = "must be a JSON array of 1 or 4 distinct non-negative integers";
+            if (!raw.is_array() || (raw.size() != 1 && raw.size() != 4)) {
+                return why;
+            }
+            std::set<int> seen;
+            for (const auto& item : raw) {
+                if (!item.is_number_integer()) {
+                    return why;
+                }
+                const std::int64_t v =
+                    item.is_number_unsigned() && item.get<std::uint64_t>() > 64ULL ? -1 : item.get<std::int64_t>();
+                if (v < 0 || v > 64) {
+                    return why;
+                }
+                if (!seen.insert(static_cast<int>(v)).second) {
+                    return "device ordinals must be distinct";
+                }
+            }
+            return "";
         }
         case Kind::cpulist: {
             if (raw.is_number_integer() && !(raw.is_number_unsigned() || raw.get<std::int64_t>() >= 0)) {
@@ -807,6 +871,20 @@ void Config::apply_engram_file(const std::filesystem::path& path) {
     state_ = State::setting;
 }
 
+void Config::apply_drafter(std::string_view arg) {
+    check_mutable("apply_drafter");
+    state_ = State::broken;
+    assign("drafter", std::string(arg), Source::set);
+    state_ = State::setting;
+}
+
+void Config::apply_prefill_keep_tokens(std::int64_t tokens) {
+    check_mutable("apply_prefill_keep_tokens");
+    state_ = State::broken;
+    assign("prefill.keep_tokens", tokens, Source::set);
+    state_ = State::setting;
+}
+
 namespace {
 
 // Why an int prefill.sweep_tokens n is a config error at these values, or nothing (docs/engine.md
@@ -1019,6 +1097,19 @@ std::vector<int> Config::get_cpus(std::string_view key) const {
         wrong_getter("get_cpus", key);
     }
     return dense::parse_cpu_list(e.value.get<std::string>());
+}
+
+std::vector<int> Config::get_int_list(std::string_view key) const {
+    const Entry& e = entry(key, "get_int_list");
+    if (e.def->kind != Kind::int_list) {
+        wrong_getter("get_int_list", key);
+    }
+    std::vector<int> out;
+    out.reserve(e.value.size());
+    for (const auto& item : e.value) {
+        out.push_back(item.get<int>());
+    }
+    return out;
 }
 
 std::vector<std::filesystem::path> Config::get_paths(std::string_view key) const {

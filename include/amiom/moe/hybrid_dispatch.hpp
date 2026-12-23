@@ -180,6 +180,7 @@ struct HybridDispatchConfig {
     int decode_reserve_cpus = 2;             // passed to ccx_spread_cpus() when worker_cpus is empty
     std::vector<int> worker_cpus{};          // optional explicit CPU order (must be within affinity)
     double h2d_saturation_queue_us = 500.0;  // queue predictor threshold for IQ3 CPU overflow
+    bool deterministic_reduce = false;       // force ascending-expert-ID F32 Cold Expert reduction (Reproducible Mode)
     CostModelSeeds seeds{};
     // Diagnostic control over actual Host misses only. Receives layer and expert ID.
     std::function<bool(int, int)> decode_cpu_override{};
@@ -219,6 +220,7 @@ public:
 
     void set_mode(DispatchMode mode) noexcept;
     [[nodiscard]] DispatchMode mode() const noexcept;
+    [[nodiscard]] bool deterministic_reduce() const noexcept;
 
     [[nodiscard]] const PlacementTelemetry& telemetry() const noexcept;
     void reset_telemetry() noexcept;

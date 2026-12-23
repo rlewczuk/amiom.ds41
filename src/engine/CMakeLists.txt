@@ -119,13 +119,33 @@ function(_amiom_assert_hip_free root_target)
 endfunction()
 _amiom_assert_hip_free(amiom_engine)
 
-# Device-aware continuous-batching runner linking amiom_engine + amiom_deepseek_model.
+# Pure-host make_device_backend() stub for HIP-free host engine tests.
+add_library(amiom_engine_no_device STATIC
+    no_device_backend.cpp
+)
+
+target_include_directories(amiom_engine_no_device
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/include
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(amiom_engine_no_device
+    PUBLIC
+        amiom_engine
+)
+_amiom_assert_hip_free(amiom_engine_no_device)
+
+# Device-aware continuous-batching runner and DeviceBackend linking amiom_engine + amiom_deepseek_model.
 # Kept separate from amiom_engine so amiom_engine remains strictly HIP-free.
 add_library(amiom_engine_device STATIC
+    device_backend.cpp
     device_prompt_cache.cpp
     dspark_runner.cpp
     multi_session_runner.cpp
     multi_session_runner.hpp
+    ${PROJECT_SOURCE_DIR}/include/amiom/engine/device_backend.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/device_prompt_cache.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/dspark_runner.hpp
     ${PROJECT_SOURCE_DIR}/include/amiom/engine/multi_session_runner.hpp
@@ -142,4 +162,8 @@ target_link_libraries(amiom_engine_device
     PUBLIC
         amiom_engine
         amiom_deepseek_model
+        amiom_moe
+        amiom_cache
+        amiom_hostcache
+        amiom_host_moe
 )

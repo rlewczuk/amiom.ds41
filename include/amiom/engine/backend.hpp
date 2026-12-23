@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -65,6 +66,12 @@ struct ModelInfo {
     std::string model{};  // the Model's served name, ready.model; empty: not written (test backends)
     // restore()'s tail: the Engram hash history (ModelConstants::restore_ids); 0 for a backend without KV I/O.
     std::int32_t restore_ids = 0;
+    // Protocol 6 additive ready telemetry fields (empty/nullopt: omitted on minimal test backends).
+    std::string kv_format{};
+    std::vector<std::int32_t> device_ids{};
+    std::string drafter_mode{};
+    std::int64_t prefill_keep_tokens = 0;
+    std::optional<std::pair<double, double>> vram_mib{};  // (usable, allocated)
 };
 
 // A one-session prefill call's limit: max(chunk_tokens, sweep_tokens).
@@ -96,6 +103,11 @@ struct Counters {  // totals since construction
     double promotion_upload_ms = 0;
     // The skip rule's router picks not computed, and its stand-ins (MoeCounters); 0 on the fake backend.
     std::uint64_t skipped_picks = 0, substituted_picks = 0;
+    // Hybrid cold-expert dispatch, loaned-VRAM picks, strictly separated SSD expert vs Engram NVMe bytes, and DSpark.
+    std::uint64_t host_cpu_picks = 0, host_pcie_picks = 0, loaned_picks = 0;
+    std::uint64_t ssd_expert_bytes = 0, engram_nvme_bytes = 0;
+    std::uint64_t dspark_accepted_tokens = 0, dspark_draft_len = 0;
+    std::string dspark_gate_reason{};
     std::vector<DriveCounters> drives{};  // per drive, summing to the ssd_* bytes; none without a reader
 };
 
@@ -138,6 +150,9 @@ struct Picks {  // one session's, since its reset
     std::uint64_t routed_picks, hot_picks;
     std::uint64_t host_picks = 0, offline_picks = 0;
     std::uint64_t skipped_picks = 0, substituted_picks = 0;
+    std::uint64_t host_cpu_picks = 0, host_pcie_picks = 0, loaned_picks = 0;
+    std::uint64_t dspark_accepted_tokens = 0, dspark_draft_len = 0;
+    std::string dspark_gate_reason{};
     double stall_ms = 0;  // its share of its steps' stall (MoeCounters::stall_ms); 0 without a breakdown
 };
 

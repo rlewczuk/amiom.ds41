@@ -106,6 +106,12 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     layout_(fake_logit_layout()),
     model_(models::deepseek::kServedName),
     restore_ids_(models::deepseek::kConstants.restore_ids),
+    kv_format_(config.get_string("kv.format")),
+    drafter_mode_(
+        config.get_string("drafter") == "off"        ? "off"
+        : config.get_string("drafter") == "embedded" ? "embedded"
+                                                     : "standalone"),
+    prefill_keep_tokens_(config.get_int("prefill.keep_tokens")),
     kv_policy_(models::deepseek::fake_kv_policy()),
     salt_(static_cast<std::uint64_t>(config.get_int("fake.salt"))),
     eos_after_(config.get_int("fake.eos_after")),
@@ -144,6 +150,9 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
             .layer_events = config.get_bool("perf.layer_events"),
             .layers = models::deepseek::kConstants.layers}),
     picks_(static_cast<std::size_t>(sessions_)) {
+    for (const int id : config.get_int_list("device.ids")) {
+        device_ids_.push_back(static_cast<std::int32_t>(id));
+    }
     for (Sequence& s : seqs_) {
         s.last_row.resize(static_cast<std::size_t>(layout_.vocab));
     }
@@ -230,7 +239,12 @@ ModelInfo FakeBackend::info() const {
         .kv_sets = sessions_,
         .prompt_cache_ssd_dirs = prompt_cache_dirs_,
         .model = model_,
-        .restore_ids = restore_ids_};
+        .restore_ids = restore_ids_,
+        .kv_format = kv_format_,
+        .device_ids = device_ids_,
+        .drafter_mode = drafter_mode_,
+        .prefill_keep_tokens = prefill_keep_tokens_,
+        .vram_mib = std::make_pair(0.0, 0.0)};
 }
 
 void FakeBackend::load_initial_experts(bool wait) {

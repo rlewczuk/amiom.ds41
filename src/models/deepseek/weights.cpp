@@ -950,55 +950,90 @@ BackboneWeights load_backbone_weights(const GgufSet& gguf, std::vector<Device*> 
         }
     }
 
-    // 4. Plan whole-expert EP4 local ownership budgets and upload Hot Expert pools.
-    std::vector<std::size_t> rank_budgets(ws, cfg.vram_expert_budget_bytes);
-    if (cfg.vram_expert_budget_bytes == 0u) {
-        for (std::size_t r = 0; r < ws; ++r) {
-            const std::size_t free = devices[r]->free_bytes();
-            const std::size_t reserve = std::min(free / 4u, kAutoReserveMaxBytes);
-            rank_budgets[r] = (free > reserve) ? (free - reserve) : 0u;
+    // 4. Plan whole-expert EP4 local ownership budgets and allocate (or upload) Hot Expert pools.
+    if (cfg.skip_expert_upload) {
+        if (cfg.expert_pool_slots.size() != ws) {
+            throw std::invalid_argument(
+                "load_backbone_weights: expert_pool_slots rank count does not match world_size");
         }
-    }
-
-    bw.expert_slots =
-        detail::plan_expert_slots(args.n_layers, args.n_routed_experts, cfg.world_size, layer_formats, rank_budgets);
-
-    std::vector<std::byte> stage;
-    for (int l = 0; l < args.n_layers; ++l) {
-        const auto lu = static_cast<std::size_t>(l);
-        const auto& fmt = bw.expert_slots.layer_formats[lu];
+        bw.expert_slots.num_layers = args.n_layers;
+        bw.expert_slots.num_experts = args.n_routed_experts;
+        bw.expert_slots.world_size = cfg.world_size;
+        bw.expert_slots.layer_formats = layer_formats;
+        bw.expert_slots.map.assign(
+            detail::checked_mul(
+                static_cast<std::size_t>(args.n_layers),
+                static_cast<std::size_t>(args.n_routed_experts),
+                "expert slot map"),
+            ExpertSlot{-1, -1});
+        bw.expert_slots.pools.resize(ws);
         for (std::size_t r = 0; r < ws; ++r) {
-            auto& pool = bw.expert_slots.pools[r][lu];
-            const std::size_t e_local = pool.expert_ids.size();
-            pool.w1 = create_device_tensor(Shape{e_local, moe_inter, geom.dim}, fmt.matrix_dtypes[0], *devices[r]);
-            pool.w3 = create_device_tensor(Shape{e_local, moe_inter, geom.dim}, fmt.matrix_dtypes[1], *devices[r]);
-            pool.w2 = create_device_tensor(Shape{e_local, geom.dim, moe_inter}, fmt.matrix_dtypes[2], *devices[r]);
-            if (e_local == 0u) {
-                continue;
+            if (cfg.expert_pool_slots[r].size() != static_cast<std::size_t>(args.n_layers)) {
+                throw std::invalid_argument(
+                    "load_backbone_weights: expert_pool_slots layer count does not match n_layers");
             }
-            const std::array<Tensor*, 3> targets{&pool.w1, &pool.w3, &pool.w2};
-            for (std::size_t m = 0; m < 3u; ++m) {
-                const std::size_t slice_bytes = fmt.matrix_slice_bytes[m];
-                const bool check_ue8m0 = (gguf.expert_type(l, mats[m]) == gguf::Type::MXFP4);
-                stage.resize(checked_mul(e_local, slice_bytes, "expert staging"));
-                for (std::size_t slot = 0; slot < e_local; ++slot) {
-                    const int e = pool.expert_ids[slot];
-                    const FileRange range = gguf.expert_slice(l, mats[m], e);
-                    const std::span<const std::byte> raw = gguf.read(range, io_buf);
-                    if (check_ue8m0) {
-                        const auto scan = scan_mxfp4_blocks_ue8m0(raw, kMaxSafeUe8m0);
-                        if (!scan.ok()) {
-                            throw LoadError(
-                                gguf.shard_paths()[range.file],
-                                "blk." + std::to_string(l) + ".ffn_" + mnames[m] + "_exps.weight expert " +
-                                    std::to_string(e) + ": UE8M0 scale " + std::to_string(scan.first_bad_scale) +
-                                    " exceeds max safe " + std::to_string(kMaxSafeUe8m0));
-                        }
-                    }
-                    std::memcpy(stage.data() + slot * slice_bytes, raw.data(), slice_bytes);
+            bw.expert_slots.pools[r].resize(static_cast<std::size_t>(args.n_layers));
+            for (int l = 0; l < args.n_layers; ++l) {
+                const auto lu = static_cast<std::size_t>(l);
+                const auto& fmt = bw.expert_slots.layer_formats[lu];
+                const std::size_t e_local = cfg.expert_pool_slots[r][lu];
+                auto& pool = bw.expert_slots.pools[r][lu];
+                pool.expert_ids.assign(e_local, -1);
+                pool.w1 = create_device_tensor(Shape{e_local, moe_inter, geom.dim}, fmt.matrix_dtypes[0], *devices[r]);
+                pool.w3 = create_device_tensor(Shape{e_local, moe_inter, geom.dim}, fmt.matrix_dtypes[1], *devices[r]);
+                pool.w2 = create_device_tensor(Shape{e_local, geom.dim, moe_inter}, fmt.matrix_dtypes[2], *devices[r]);
+            }
+        }
+    } else {
+        std::vector<std::size_t> rank_budgets(ws, cfg.vram_expert_budget_bytes);
+        if (cfg.vram_expert_budget_bytes == 0u) {
+            for (std::size_t r = 0; r < ws; ++r) {
+                const std::size_t free = devices[r]->free_bytes();
+                const std::size_t reserve = std::min(free / 4u, kAutoReserveMaxBytes);
+                rank_budgets[r] = (free > reserve) ? (free - reserve) : 0u;
+            }
+        }
+
+        bw.expert_slots = detail::plan_expert_slots(
+            args.n_layers, args.n_routed_experts, cfg.world_size, layer_formats, rank_budgets);
+
+        std::vector<std::byte> stage;
+        for (int l = 0; l < args.n_layers; ++l) {
+            const auto lu = static_cast<std::size_t>(l);
+            const auto& fmt = bw.expert_slots.layer_formats[lu];
+            for (std::size_t r = 0; r < ws; ++r) {
+                auto& pool = bw.expert_slots.pools[r][lu];
+                const std::size_t e_local = pool.expert_ids.size();
+                pool.w1 = create_device_tensor(Shape{e_local, moe_inter, geom.dim}, fmt.matrix_dtypes[0], *devices[r]);
+                pool.w3 = create_device_tensor(Shape{e_local, moe_inter, geom.dim}, fmt.matrix_dtypes[1], *devices[r]);
+                pool.w2 = create_device_tensor(Shape{e_local, geom.dim, moe_inter}, fmt.matrix_dtypes[2], *devices[r]);
+                if (e_local == 0u) {
+                    continue;
                 }
-                copy_to_device(devices[r]->transfer_stream(), stage, *targets[m], 0);
-                devices[r]->transfer_stream().synchronize();
+                const std::array<Tensor*, 3> targets{&pool.w1, &pool.w3, &pool.w2};
+                for (std::size_t m = 0; m < 3u; ++m) {
+                    const std::size_t slice_bytes = fmt.matrix_slice_bytes[m];
+                    const bool check_ue8m0 = (gguf.expert_type(l, mats[m]) == gguf::Type::MXFP4);
+                    stage.resize(checked_mul(e_local, slice_bytes, "expert staging"));
+                    for (std::size_t slot = 0; slot < e_local; ++slot) {
+                        const int e = pool.expert_ids[slot];
+                        const FileRange range = gguf.expert_slice(l, mats[m], e);
+                        const std::span<const std::byte> raw = gguf.read(range, io_buf);
+                        if (check_ue8m0) {
+                            const auto scan = scan_mxfp4_blocks_ue8m0(raw, kMaxSafeUe8m0);
+                            if (!scan.ok()) {
+                                throw LoadError(
+                                    gguf.shard_paths()[range.file],
+                                    "blk." + std::to_string(l) + ".ffn_" + mnames[m] + "_exps.weight expert " +
+                                        std::to_string(e) + ": UE8M0 scale " + std::to_string(scan.first_bad_scale) +
+                                        " exceeds max safe " + std::to_string(kMaxSafeUe8m0));
+                            }
+                        }
+                        std::memcpy(stage.data() + slot * slice_bytes, raw.data(), slice_bytes);
+                    }
+                    copy_to_device(devices[r]->transfer_stream(), stage, *targets[m], 0);
+                    devices[r]->transfer_stream().synchronize();
+                }
             }
         }
     }
