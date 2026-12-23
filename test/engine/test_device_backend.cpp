@@ -466,6 +466,12 @@ std::filesystem::path write_tiny_dflash_gguf(const std::filesystem::path& path) 
     return path;
 }
 
+const std::filesystem::path& shared_tiny_ds41_gguf() {
+    static const TempDir dir;
+    static const std::filesystem::path path = write_tiny_ds41_gguf(dir.root() / "tiny_ds41.gguf");
+    return path;
+}
+
 Config make_1gpu_config(const std::filesystem::path& model_path, std::initializer_list<const char*> extra_sets = {}) {
     ConfigOptions opts;
     opts.fake = false;
@@ -571,8 +577,7 @@ private:
 TEST_SUITE("device") {
     TEST_CASE(
         "DeviceBackend 1-GPU lifecycle: Engine generate/score/count/cache/reproducible and 0 B decode replay growth") {
-        TempDir dir;
-        const auto model_path = write_tiny_ds41_gguf(dir.root() / "tiny_ds41.gguf");
+        const auto& model_path = shared_tiny_ds41_gguf();
 
         // 1. Direct DeviceBackend steady-state 0 B decode replay growth check.
         {
@@ -1052,8 +1057,8 @@ TEST_SUITE("device") {
     TEST_CASE(
         "DeviceBackend 1-GPU DSpark parity: deterministic_exec + graph.min_decode_bucket=8 bit-identical greedy and "
         "seeded stochastic") {
+        const auto& model_path = shared_tiny_ds41_gguf();
         TempDir dir;
-        const auto model_path = write_tiny_ds41_gguf(dir.root() / "tiny_ds41.gguf");
         const auto dflash_path = write_tiny_dflash_gguf(dir.root() / "tiny_dflash.gguf");
 
         auto run_parity = [&](const std::vector<std::string>& extra_sets) {
@@ -1252,5 +1257,142 @@ TEST_SUITE("device") {
         backend.sample(std::array<SampleRow, 1>{SampleRow{.session = 0, .sampling = {}, .step = 0}}, sampled_split);
 
         CHECK(sampled_sweep[0] == sampled_split[0]);
+    }
+
+    TEST_CASE("DeviceBackend 1-GPU short-prompt Prompt Cache parity") {
+        const auto& model_path = shared_tiny_ds41_gguf();
+
+        auto make_short_prompt_config = [&](std::initializer_list<const char*> extra_sets) {
+            ConfigOptions opts;
+            opts.fake = false;
+            opts.model_env = model_path.string();
+            opts.host_model_env = "";
+            opts.engram_file_env = "";
+            Config cfg(opts);
+            cfg.apply_set("device.ids=[0]");
+            cfg.apply_set("context_length=512");
+            cfg.apply_set("prefill.chunk_tokens=64");
+            cfg.apply_set("prefill.shared_chunk_tokens=64");
+            cfg.apply_set("memory.cap_mib=4096");
+            cfg.apply_set("moe.host_fill=true");
+            cfg.apply_set("drafter=off");
+            cfg.apply_set("reproducible=true");
+            for (const char* s : extra_sets) {
+                cfg.apply_set(s);
+            }
+            cfg.finish();
+            return cfg;
+        };
+
+        auto extract_tokens = [](const std::vector<json>& lines, const std::string& id) {
+            std::vector<std::int32_t> ids;
+            for (const json& l : lines) {
+                if (l.at("type") == "token" && l.at("id") == id) {
+                    ids.push_back(l.at("token").get<std::int32_t>());
+                }
+            }
+            return ids;
+        };
+
+        auto find_final = [](const std::vector<json>& lines, const std::string& id) -> json {
+            for (const json& l : lines) {
+                if (l.at("type") == "final" && l.at("id") == id) {
+                    return l;
+                }
+            }
+            return json{};
+        };
+
+        auto run_pair = [&](const Config& cfg, const std::vector<std::int32_t>& prompt, bool two_requests) {
+            const json req1{
+                {"type", "generate"},
+                {"id", "g1"},
+                {"tokens", prompt},
+                {"max_tokens", 8},
+                {"temperature", 0},
+                {"seed", 0},
+            };
+            const json req2{
+                {"type", "generate"},
+                {"id", "g2"},
+                {"tokens", prompt},
+                {"max_tokens", 8},
+                {"temperature", 0},
+                {"seed", 0},
+            };
+
+            PipeInBuf in_buf;
+            std::istream in(&in_buf);
+            bool sent_g1 = false;
+            bool sent_g2 = false;
+            LineTriggerBuf out_buf([&](std::string_view line) {
+                if (line.find("\"type\":\"final\"") != std::string_view::npos &&
+                    line.find("\"id\":\"g1\"") != std::string_view::npos) {
+                    if (two_requests && !sent_g2) {
+                        sent_g2 = true;
+                        in_buf.push(req2.dump() + "\n");
+                    } else {
+                        in_buf.close();
+                    }
+                } else if (
+                    two_requests && line.find("\"type\":\"final\"") != std::string_view::npos &&
+                    line.find("\"id\":\"g2\"") != std::string_view::npos) {
+                    in_buf.close();
+                }
+            });
+            LineTriggerBuf err_buf([&](std::string_view line) {
+                if (!sent_g1 && line.find("\"type\":\"ready\"") != std::string_view::npos) {
+                    sent_g1 = true;
+                    in_buf.push(req1.dump() + "\n");
+                }
+            });
+            std::ostream out(&out_buf);
+            std::ostream err(&err_buf);
+            Engine engine(cfg, in, out, err);
+            DeviceBackend backend(cfg, engine);
+            const int rc = engine.run(backend, backend.codec());
+            REQUIRE(rc == 0);
+            return parse_lines(out_buf.text());
+        };
+
+        // Cover both even (P=10) and odd (P=11) short prompts (P < default prompt_cache.min_tokens=1024).
+        const std::vector<std::vector<std::int32_t>> prompts{
+            {65, 66, 67, 68, 69, 70, 71, 72, 73, 74},
+            {65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75},
+        };
+
+        for (const auto& prompt : prompts) {
+            CAPTURE(prompt.size());
+            const Config cached_cfg =
+                make_short_prompt_config({"prompt_cache.host.mib=auto", "prompt_cache.reproducible=true"});
+            REQUIRE(static_cast<std::int64_t>(prompt.size()) < cached_cfg.get_int("prompt_cache.min_tokens"));
+            const auto cached_out = run_pair(cached_cfg, prompt, true);
+
+            const Config cold_cfg = make_short_prompt_config({"prompt_cache.host.mib=0"});
+            const auto cold_out = run_pair(cold_cfg, prompt, false);
+
+            const json fin_g1 = find_final(cached_out, "g1");
+            const json fin_g2 = find_final(cached_out, "g2");
+            const json fin_cold = find_final(cold_out, "g1");
+            REQUIRE_FALSE(fin_g1.empty());
+            REQUIRE_FALSE(fin_g2.empty());
+            REQUIRE_FALSE(fin_cold.empty());
+
+            CHECK(fin_g1.at("finish_reason") == "length");
+            CHECK(fin_g2.at("finish_reason") == "length");
+            CHECK(fin_cold.at("finish_reason") == "length");
+            CHECK(fin_g1.at("cached_tokens").get<std::int64_t>() == 0);
+            CHECK(fin_g2.at("cached_tokens").get<std::int64_t>() > 0);
+            CHECK(fin_cold.at("cached_tokens").get<std::int64_t>() == 0);
+
+            const auto g1_toks = extract_tokens(cached_out, "g1");
+            const auto g2_toks = extract_tokens(cached_out, "g2");
+            const auto cold_toks = extract_tokens(cold_out, "g1");
+            REQUIRE(g1_toks.size() == 8);
+            REQUIRE(g2_toks.size() == 8);
+            REQUIRE(cold_toks.size() == 8);
+            CHECK(g1_toks == cold_toks);
+            CHECK(g2_toks == cold_toks);
+        }
     }
 }
