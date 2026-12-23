@@ -71,6 +71,7 @@
 #include "engine/cache_reads.hpp"
 #include "engine/memory_ledger.hpp"
 #include "engine/rebar_diag.hpp"
+#include "engine/vram_estimate.hpp"
 #include "models/deepseek/constants.hpp"
 #include "models/deepseek/kv_policy.hpp"
 #include "models/deepseek/model.hpp"
@@ -463,9 +464,19 @@ struct DeviceBackend::Impl {
         }
 
         // Step 2: Exclusive 4x R9700 + 247 GiB OS RAM Memory Ledger (fail fast BEFORE opening any GPU).
+        std::unique_ptr<gguf::Reader> standalone_drafter_reader;
+        if (dspark_cfg.mode == DsparkMode::Standalone) {
+            try {
+                standalone_drafter_reader = std::make_unique<gguf::Reader>(dspark_cfg.drafter_path);
+            } catch (const std::exception& e) {
+                throw DeviceError(std::string("dspark: ") + e.what());
+            }
+        }
+
         std::vector<std::uint64_t> slot_bytes;
         slot_bytes.reserve(static_cast<std::size_t>(args.n_layers) * static_cast<std::size_t>(args.n_routed_experts));
         std::uint64_t routed_expert_bytes = 0;
+        std::uint64_t max_expert_slot_bytes = 0;
         std::vector<std::uint64_t> layer_slot_bytes(static_cast<std::size_t>(args.n_layers), 0);
         for (int l = 0; l < args.n_layers; ++l) {
             for (int e = 0; e < args.n_routed_experts; ++e) {
@@ -474,23 +485,36 @@ struct DeviceBackend::Impl {
                 routed_expert_bytes += sb;
                 layer_slot_bytes[static_cast<std::size_t>(l)] =
                     std::max(layer_slot_bytes[static_cast<std::size_t>(l)], sb);
+                max_expert_slot_bytes = std::max(max_expert_slot_bytes, sb);
             }
         }
 
-        VramModel vm = models::deepseek::vram_ledger();
-        vm.cards = static_cast<std::uint32_t>(device_ids.size());
-        if (is_full_1214 && vm.cards == 4) {
-            if (dspark_cfg.mode == DsparkMode::Off) {
-                vm.drafter = 0;
+        bool has_non_mxfp4_experts = false;
+        constexpr std::array<Matrix, 3> kExpertMats{Matrix::gate, Matrix::up, Matrix::down};
+        for (int l = 0; l < args.n_layers && !has_non_mxfp4_experts; ++l) {
+            for (const Matrix m : kExpertMats) {
+                if (main_gguf->expert_type(l, m) != gguf::Type::MXFP4) {
+                    has_non_mxfp4_experts = true;
+                    break;
+                }
             }
-        } else {
-            // Single-GPU / small fixture scaled estimates so ledger validation succeeds cleanly.
-            vm.dense_shared = 256 * kMiB;
-            vm.drafter = (dspark_cfg.mode == DsparkMode::Off) ? 0 : 128 * kMiB;
-            vm.active_kv = 256 * kMiB;
-            vm.graphs_per_card = 512 * kMiB;
-            vm.runtime_per_card = 512 * kMiB;
         }
+
+        const VramModel vm = estimate_vram_model(
+            VramEstimateInputs{
+                .main_gguf = *main_gguf,
+                .standalone_drafter = standalone_drafter_reader.get(),
+                .args = args,
+                .dspark_cfg = dspark_cfg,
+                .cards = static_cast<std::uint32_t>(device_ids.size()),
+                .total_kv_sets = total_kv_sets,
+                .context_length = context_length,
+                .chunk_tokens = static_cast<int>(chunk_tokens),
+                .decode_max_rows = static_cast<int>(dspark_cfg.decode_buckets.back()),
+                .compact_kv = (kv_format_name != "bf16_debug"),
+                .enable_fp8_repack = true,
+                .has_non_mxfp4_experts = has_non_mxfp4_experts,
+                .max_expert_slot_bytes = max_expert_slot_bytes});
         try {
             vram_ledger = split_vram({.model = vm, .floor_bytes = 0});
         } catch (const LedgerFailure& f) {
@@ -705,9 +729,8 @@ struct DeviceBackend::Impl {
                         model::load_dspark_weights(*main_gguf, weights->args, device_ptrs, dlcfg));
                     drafter_mode_name = "embedded";
                 } else {
-                    const gguf::Reader dreader(dspark_cfg.drafter_path);
                     dspark_weights = std::make_unique<model::DsparkWeights>(
-                        model::load_dspark_weights(dreader, weights->args, device_ptrs, dlcfg));
+                        model::load_dspark_weights(*standalone_drafter_reader, weights->args, device_ptrs, dlcfg));
                     drafter_mode_name = "standalone";
                 }
                 const model::DsparkKvMode dkv =

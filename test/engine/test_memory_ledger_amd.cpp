@@ -13,11 +13,18 @@
 #include <string>
 #include <vector>
 
+#include "amiom/engine/dspark_gating.hpp"
+#include "amiom/loader/gguf.hpp"
+#include "amiom/loader/gguf_set.hpp"
+#include "amiom/model/model_args.hpp"
 #include "amiom/placement/massive_experts.hpp"
 #include "amiom/placement/usage_profile.hpp"
 #include "amiom/placement/warm_start.hpp"
 #include "engine/memory_ledger.hpp"
+#include "engine/vram_estimate.hpp"
+#include "gguf_writer.hpp"
 #include "models/deepseek/model.hpp"
+#include "temp_dir.hpp"
 
 using namespace amiom::engine;
 using amiom::placement::UsageProfile;
@@ -29,11 +36,11 @@ constexpr std::uint64_t kMiB = 1ULL << 20;
 constexpr std::uint64_t kPage = 2 * kMiB;  // the THP huge page
 constexpr std::uint64_t kExperts = 40 * 384;
 
-constexpr std::uint64_t kR9700Usable = 33'554'432'000;  // 31.25 GiB of each card's 32 GiB
-constexpr std::uint64_t kRam = 247 * kGiB;              // gpu3/gpu4 OS RAM, no swap
-constexpr std::uint64_t kOs = 20 * kGiB;                // § 3: OS and agents
-constexpr std::uint64_t kIoScratch = 6 * kGiB;          // § 3: I/O and CPU scratch outside the ledger
-constexpr std::uint64_t kCap = 208 * kGiB;              // memory.cap_mib for the exclusive split
+constexpr std::uint64_t kR9700Usable = 32'624ULL * kMiB;  // 32,624 MiB physical VRAM per R9700 card
+constexpr std::uint64_t kRam = 247 * kGiB;                // gpu3/gpu4 OS RAM, no swap
+constexpr std::uint64_t kOs = 20 * kGiB;                  // § 3: OS and agents
+constexpr std::uint64_t kIoScratch = 6 * kGiB;            // § 3: I/O and CPU scratch outside the ledger
+constexpr std::uint64_t kCap = 208 * kGiB;                // memory.cap_mib for the exclusive split
 
 // Slot bytes per (layer, expert): MXFP4 3 x 6,266,880 B (docs/formats.md); UD-IQ3_XXS its 208.89 GiB of Routed
 // Experts over 15,360 records, rounded up to 4 KiB.
@@ -141,16 +148,16 @@ TEST_SUITE("memory_amd") {
         }
     }
 
-    TEST_CASE("VRAM: 4x R9700 = 125 GiB, fixed rows, an ~81-85 GiB Expert Cache") {
+    TEST_CASE("VRAM: 4x R9700 = 130,496 MiB, fixed rows, an ~86.09 GiB Expert Cache") {
         const VramModel m = amiom::models::deepseek::vram_ledger();
         const VramLedger v = split_vram({.model = m, .floor_bytes = mxfp4_floor_bytes()});
-        CHECK(v.usable == 125 * kGiB);
+        CHECK(v.usable == 4 * 32'624ULL * kMiB);
         const std::vector<std::pair<std::string, std::uint64_t>> want = {
-            {"dense_shared", 9'840'000'000},
-            {"drafter", 7'940'000'000},             // ~7.4 GiB DSpark mtp.0..2
-            {"active_kv", 3'758'096'384},           // 3.5 GiB
-            {"graphs_prefill_staging", 16 * kGiB},  // 4 GiB per card
-            {"runtime", 4 * kGiB},
+            {"dense_shared", 4 * 4'004ULL * kMiB},            // 16,016 MiB measured 1214 MXFP4 dense/shared
+            {"drafter", 4 * 2'408ULL * kMiB},                 // 9,632 MiB measured BF16/embedded DSpark
+            {"active_kv", 4 * 156ULL * kMiB},                 // 624 MiB measured S=1, C=131K compact KV
+            {"graphs_prefill_staging", 4 * 2'632ULL * kMiB},  // 2,632 MiB/card GraphRunner + HybridColdExpertHook
+            {"runtime", 4 * 1'384ULL * kMiB},                 // 232 HIP + 128 granularity + 1,024 free headroom
         };
         REQUIRE(v.entries.size() == want.size());
         for (std::size_t i = 0; i < want.size(); ++i) {
@@ -159,12 +166,12 @@ TEST_SUITE("memory_amd") {
             CHECK(v.entries[i].bytes == want[i].second);
             CHECK(v.entries[i].kind == "vram");
         }
-        CHECK(v.expert_cache == 91'204'795'136);  // 125 GiB - 43,012,932,864 B: 84.94 GiB
-        CHECK(v.expert_cache >= 81 * kGiB);
-        CHECK(v.expert_cache <= 85 * kGiB);
-        CHECK(v.card_expert_cache == 91'204'795'136 / 4);
+        CHECK(v.expert_cache == 4 * 22'040ULL * kMiB);  // 92,442,460,160 B: 86.09 GiB
+        CHECK(v.expert_cache >= 86 * kGiB);
+        CHECK(v.expert_cache <= 87 * kGiB);
+        CHECK(v.card_expert_cache == 22'040ULL * kMiB);
         // The Drafter's row is not Expert Cache: the whole pool and the row together stay within the usable VRAM.
-        CHECK(v.expert_cache + 7'940'000'000 <= v.usable);
+        CHECK(v.expert_cache + 4 * 2'408ULL * kMiB <= v.usable);
     }
 
     TEST_CASE("the Drafter is reserved once: split_vram's card Expert Cache is the allocator's card budget") {
@@ -211,11 +218,11 @@ TEST_SUITE("memory_amd") {
         // spare.
         CHECK(kCap + kOs + kIoScratch + 10 * kGiB <= kRam);
         CHECK(kCap + kOs + kIoScratch + 15 * kGiB >= kRam);
-        // Coexistence: the Engram RowCache, the parked Prompt Cache (with the active VRAM KV, 3x = ~10.5 GiB).
+        // Coexistence: the Engram RowCache, the parked Prompt Cache, and the active VRAM KV.
         const auto e = by_name(host.entries);
         CHECK(e.at("engram_allowance") == 8 * kGiB);
         CHECK(e.at("prompt_cache_host") == 7 * kGiB);
-        CHECK(e.at("prompt_cache_host") + by_name(vram.entries).at("active_kv") == 10 * kGiB + kGiB / 2);
+        CHECK(by_name(vram.entries).at("active_kv") == 4 * 156ULL * kMiB);
         CHECK(e.at("rocm_runtime_sysmem") == kGiB);
         CHECK(e.at("rocm_runtime_libraries") == 81'000'000);
     }
@@ -236,28 +243,29 @@ TEST_SUITE("memory_amd") {
         SUBCASE("fixed VRAM rows above the usable VRAM") {
             VramModel one = m;
             one.cards = 1;
-            one.dense_shared = 20 * kGiB;  // 20 GiB + Drafter + KV + 4 + 1 GiB > 31.25 GiB
+            one.dense_shared = 20 * kGiB;  // 20 GiB + Drafter + KV + graphs + runtime > 32,624 MiB
             try {
                 (void)split_vram({.model = one});
                 FAIL("no LedgerFailure");
             } catch (const LedgerFailure& f) {
                 const std::string s = f.what();
-                CHECK(s.starts_with("memory: vram 33554432000 B (1 cards): "));
+                CHECK(s.starts_with("memory: vram " + std::to_string(kR9700Usable) + " B (1 cards): "));
                 CHECK(s.find("more than the VRAM") != std::string::npos);
             }
         }
         SUBCASE("an Expert Cache below its per-layer floors (pins included)") {
+            constexpr std::uint64_t kDefaultExpertCache = 4 * 22'040ULL * kMiB;
             try {
-                (void)split_vram({.model = m, .floor_bytes = 91'204'795'137});
+                (void)split_vram({.model = m, .floor_bytes = kDefaultExpertCache + 1});
                 FAIL("no LedgerFailure");
             } catch (const LedgerFailure& f) {
                 const std::string s = f.what();
-                CHECK(s.starts_with("memory: vram 134217728000 B (4 cards): "));
-                CHECK(s.find("91204795136 B") != std::string::npos);
-                CHECK(s.find("91204795137 B") != std::string::npos);
+                CHECK(s.starts_with("memory: vram " + std::to_string(4 * kR9700Usable) + " B (4 cards): "));
+                CHECK(s.find(std::to_string(kDefaultExpertCache) + " B") != std::string::npos);
+                CHECK(s.find(std::to_string(kDefaultExpertCache + 1) + " B") != std::string::npos);
                 CHECK(s.find("massive pins") != std::string::npos);
             }
-            CHECK_NOTHROW(split_vram({.model = m, .floor_bytes = 91'204'795'136}));
+            CHECK_NOTHROW(split_vram({.model = m, .floor_bytes = kDefaultExpertCache}));
         }
         SUBCASE("a Host Cache below the reserve floors") {
             const std::uint64_t rest = 100 * kMiB;  // below 17 x 18,800,640 B = 304.8 MiB
@@ -320,7 +328,7 @@ TEST_SUITE("memory_amd") {
         vm_off.drafter = 0;
         const VramLedger vram_off = split_vram({.model = vm_off});
 
-        SUBCASE("1214 MXFP4 with DSpark: ceiling ~186.3 GiB, KFD DMA ~2.9 GiB, Prompt Cache 7 GiB") {
+        SUBCASE("1214 MXFP4 with DSpark: ceiling ~185.2 GiB, KFD DMA ~2.9 GiB, Prompt Cache 2x active_kv") {
             const LedgerInputs in = make_exclusive(kMxfp4Slot, kMxfp4Routed, vram_on.expert_cache);
             const MemoryLedger without = split_memory(in, shipped());
             const std::uint64_t want_host = ceil_2m((kMxfp4Routed - vram_on.expert_cache) + 17 * kMxfp4Slot + 2 * kGiB);
@@ -333,36 +341,36 @@ TEST_SUITE("memory_amd") {
             CHECK_NOTHROW(check_exclusive_residency(vram_on, without, kMxfp4Routed));
 
             const auto [with_pc, pc] = resolve_prompt_cache(std::nullopt, in, shipped(), without, vm_on.active_kv);
-            CHECK(pc.bytes == 2 * vm_on.active_kv);  // 7 GiB
+            CHECK(pc.bytes == 2 * vm_on.active_kv);
             CHECK(pc.source == PromptCacheSource::slack);
             CHECK(with_pc.host.bytes == want_host);
             CHECK_NOTHROW(check_exclusive_residency(vram_on, with_pc, kMxfp4Routed));
         }
 
-        SUBCASE("1214 MXFP4 without DSpark: ceiling ~178.9 GiB, surplus cap stays free") {
+        SUBCASE("1214 MXFP4 without DSpark: ceiling ~175.8 GiB, surplus cap stays free") {
             const LedgerInputs in = make_exclusive(kMxfp4Slot, kMxfp4Routed, vram_off.expert_cache);
             const MemoryLedger without = split_memory(in, shipped());
             const std::uint64_t want_host =
                 ceil_2m((kMxfp4Routed - vram_off.expert_cache) + 17 * kMxfp4Slot + 2 * kGiB);
             CHECK(without.host.bytes == want_host);
-            CHECK(without.host.bytes < 180 * kGiB);
+            CHECK(without.host.bytes < 177 * kGiB);
             const auto [with_pc, pc] = resolve_prompt_cache(std::nullopt, in, shipped(), without, vm_off.active_kv);
-            CHECK(pc.bytes == 7 * kGiB);
+            CHECK(pc.bytes == 2 * vm_off.active_kv);
             CHECK(pc.source == PromptCacheSource::slack);
             CHECK(with_pc.host.bytes == want_host);
         }
 
-        SUBCASE("UD-IQ3_XXS with DSpark: ceiling ~126.2 GiB, Prompt Cache capped at 7 GiB leaving ~61 GiB free") {
+        SUBCASE("UD-IQ3_XXS with DSpark: ceiling ~125.0 GiB, Prompt Cache 2x active_kv") {
             const LedgerInputs in = make_exclusive(kIq3Slot, kIq3Routed, vram_on.expert_cache);
             const MemoryLedger without = split_memory(in, shipped());
             const std::uint64_t want_host = ceil_2m((kIq3Routed - vram_on.expert_cache) + 17 * kIq3Slot + 2 * kGiB);
             CHECK(without.host.bytes == want_host);
-            CHECK(without.host.bytes < 127 * kGiB);
+            CHECK(without.host.bytes < 126 * kGiB);
             CHECK(by_name(without.entries).at("kfd_svm_dma_tables") == 4 * want_host / 256);
             CHECK_NOTHROW(check_exclusive_residency(vram_on, without, kIq3Routed));
 
             const auto [with_pc, pc] = resolve_prompt_cache(std::nullopt, in, shipped(), without, vm_on.active_kv);
-            CHECK(pc.bytes == 7 * kGiB);
+            CHECK(pc.bytes == 2 * vm_on.active_kv);
             CHECK(pc.source == PromptCacheSource::slack);
             CHECK(with_pc.host.bytes == want_host);
             std::uint64_t used = with_pc.host.bytes;
@@ -380,5 +388,489 @@ TEST_SUITE("memory_amd") {
             CHECK(pc.source == PromptCacheSource::host_cache);
             CHECK(by_name(with_pc.entries).at("prompt_cache_host") == kGiB);
         }
+    }
+
+    TEST_CASE("vram_estimate: workspace formulas, 4x replicated KV, and graphs_per_card") {
+        // Pure-host workspace sizes at full 1214 geometry (R=48 decode, R=2048 prefill, num_experts=1).
+        const std::uint64_t mxfp4_dec = estimate_moe_mxfp4_workspace_bytes(48, 6, 5120, 2304, 1);
+        const std::uint64_t mxfp4_pre = estimate_moe_mxfp4_workspace_bytes(2048, 6, 5120, 2304, 1);
+        const std::uint64_t ggml_dec = estimate_moe_ggml_workspace_bytes(48, 6, 5120, 2304, 1);
+        const std::uint64_t ggml_pre = estimate_moe_ggml_workspace_bytes(2048, 6, 5120, 2304, 1);
+        CHECK(mxfp4_dec >= 7 * kMiB);
+        CHECK(mxfp4_dec <= 8 * kMiB);
+        CHECK(mxfp4_pre >= 312 * kMiB);
+        CHECK(mxfp4_pre <= 313 * kMiB);
+        CHECK(ggml_dec >= 20 * kMiB);
+        CHECK(ggml_dec <= 22 * kMiB);
+        CHECK(ggml_pre >= 894 * kMiB);
+        CHECK(ggml_pre <= 895 * kMiB);
+
+        // Full 1214 ModelArgs for KV and graphs estimation.
+        amiom::models::deepseek::ModelArgs a1214{};
+        a1214.dim = 5120;
+        a1214.n_layers = 40;
+        a1214.n_heads = 64;
+        a1214.head_dim = 512;
+        a1214.q_lora_rank = 1536;
+        a1214.o_groups = 16;
+        a1214.o_lora_rank = 256;
+        a1214.window_size = 128;
+        a1214.index_head_dim = 128;
+        a1214.index_topk = 2048;
+        a1214.candidate_block_size = 128;
+        a1214.candidate_topk_blocks = 64;
+        a1214.n_routed_experts = 384;
+        a1214.n_activated_experts = 6;
+        a1214.moe_inter_dim = 2304;
+        a1214.vocab_size = 129280;
+        a1214.hc_mult = 4;
+        a1214.rope_head_dim = 64;
+        a1214.engram_layer_ids = {1, 15};
+        a1214.compress_ratios.assign(40, 0);
+        // 1214 KV layout: 3 ratio-2 sources + 1 ratio-1 source (4 compressed/index groups, 850 B/tok compact).
+        for (int l = 1; l < 10; ++l) {
+            a1214.compress_ratios[static_cast<std::size_t>(l)] = 2;
+        }
+        for (int l = 10; l < 19; ++l) {
+            a1214.compress_ratios[static_cast<std::size_t>(l)] = 2;
+        }
+        for (int l = 19; l < 28; ++l) {
+            a1214.compress_ratios[static_cast<std::size_t>(l)] = 2;
+        }
+        for (int l = 28; l < 40; ++l) {
+            a1214.compress_ratios[static_cast<std::size_t>(l)] = 1;
+        }
+        a1214.kv_source_layers = {1, 10, 19, 28};
+        a1214.index_source_layers = {1, 10, 19, 28};
+
+        // 4x replicated compact KV: S=1, C=131K -> ~156 MiB/card (624 MiB total).
+        const std::uint64_t kv_1x131k = estimate_active_kv_vram_bytes(a1214, 4, 1, 131'072, 2048, true);
+        CHECK(kv_1x131k >= 4 * 154ULL * kMiB);
+        CHECK(kv_1x131k <= 4 * 160ULL * kMiB);
+
+        // Multi-session 4M-token replicated KV: 4x1M, 8x500K, 16x250K -> ~13.4-14.3 GiB total.
+        const std::uint64_t kv_4x1m = estimate_active_kv_vram_bytes(a1214, 4, 4, 1'048'576, 2048, true);
+        const std::uint64_t kv_8x500k = estimate_active_kv_vram_bytes(a1214, 4, 8, 524'288, 2048, true);
+        const std::uint64_t kv_16x250k = estimate_active_kv_vram_bytes(a1214, 4, 16, 262'144, 2048, true);
+        CHECK(kv_4x1m >= 13 * kGiB);
+        CHECK(kv_4x1m <= 15 * kGiB);
+        CHECK(kv_8x500k >= 13 * kGiB);
+        CHECK(kv_8x500k <= 15 * kGiB);
+        CHECK(kv_16x250k >= 13 * kGiB);
+        CHECK(kv_16x250k <= 15 * kGiB);
+
+        // graphs_per_card: MXFP4 (~2,632 MiB/card) vs UD-IQ3_XXS (~4,388 MiB/card, +1,750 MiB/card).
+        const std::uint64_t g_mxfp4 =
+            estimate_graphs_per_card_bytes(a1214, 4, 131'072, 1, 2048, 48, false, kMxfp4Slot, true, 6144);
+        const std::uint64_t g_iq3 =
+            estimate_graphs_per_card_bytes(a1214, 4, 131'072, 1, 2048, 48, true, kIq3Slot, true, 6144);
+        CHECK(g_mxfp4 >= 2'550ULL * kMiB);
+        CHECK(g_mxfp4 <= 2'720ULL * kMiB);
+        CHECK(g_iq3 >= 4'300ULL * kMiB);
+        CHECK(g_iq3 <= 4'500ULL * kMiB);
+        CHECK(g_iq3 - g_mxfp4 >= 1'700ULL * kMiB);
+        CHECK(g_iq3 - g_mxfp4 <= 1'800ULL * kMiB);
+
+        // Multi-session 4x1M exclusive residency: 1214 MXFP4 + DSpark fails fast under 206.5 GiB auto cap,
+        // while 1214 MXFP4 + drafter off and UD-IQ3_XXS + DSpark both fit cleanly.
+        const std::uint64_t auto_cap = 206ULL * kGiB + 512ULL * kMiB;
+        const auto make_4x1m_host = [&](std::uint64_t slot, std::uint64_t routed, std::uint64_t vram_ec) {
+            LedgerInputs in = amd_host(slot, auto_cap);
+            in.sessions = 4;
+            in.context_length = 1'048'576;
+            in.prompt_cache_bytes = 0;
+            in.cards = 4;
+            in.register_with_hip = true;
+            in.engram_heap_cache = true;
+            in.routed_expert_bytes = routed;
+            in.vram_expert_cache = vram_ec;
+            return in;
+        };
+
+        VramModel vm_mxfp4_on = amiom::models::deepseek::vram_ledger();
+        vm_mxfp4_on.active_kv = kv_4x1m;
+        const VramLedger vl_mxfp4_on = split_vram({.model = vm_mxfp4_on});
+        const MemoryLedger hl_mxfp4_on =
+            split_memory(make_4x1m_host(kMxfp4Slot, kMxfp4Routed, vl_mxfp4_on.expert_cache), shipped());
+        CHECK_THROWS_AS(check_exclusive_residency(vl_mxfp4_on, hl_mxfp4_on, kMxfp4Routed), LedgerFailure);
+
+        VramModel vm_mxfp4_off = vm_mxfp4_on;
+        vm_mxfp4_off.drafter = 0;
+        const VramLedger vl_mxfp4_off = split_vram({.model = vm_mxfp4_off});
+        const MemoryLedger hl_mxfp4_off =
+            split_memory(make_4x1m_host(kMxfp4Slot, kMxfp4Routed, vl_mxfp4_off.expert_cache), shipped());
+        CHECK_NOTHROW(check_exclusive_residency(vl_mxfp4_off, hl_mxfp4_off, kMxfp4Routed));
+
+        VramModel vm_iq3_on = vm_mxfp4_on;
+        vm_iq3_on.graphs_per_card = g_iq3;
+        const VramLedger vl_iq3_on = split_vram({.model = vm_iq3_on});
+        const MemoryLedger hl_iq3_on =
+            split_memory(make_4x1m_host(kIq3Slot, kIq3Routed, vl_iq3_on.expert_cache), shipped());
+        CHECK_NOTHROW(check_exclusive_residency(vl_iq3_on, hl_iq3_on, kIq3Routed));
+    }
+
+    TEST_CASE("vram_estimate: synthetic GGUF end-to-end across off, embedded, standalone BF16, and standalone Q8_0") {
+        using amiom::gguf::Type;
+        amiom::test::TempDir tmp;
+
+        constexpr std::size_t kVocab = 256;
+        constexpr std::size_t kDim = 64;
+        constexpr std::size_t kLayers = 2;
+        constexpr std::size_t kHeads = 4;
+        constexpr std::size_t kHeadDim = 512;
+        constexpr std::size_t kQLora = 32;
+        constexpr std::size_t kOGroups = 4;
+        constexpr std::size_t kOLora = 32;
+        constexpr std::size_t kGroupIn = (kHeads / kOGroups) * kHeadDim;
+        constexpr std::size_t kIdxHeads = 32;
+        constexpr std::size_t kIdxHeadDim = 128;
+        constexpr std::size_t kExperts = 4;
+        constexpr std::size_t kInter = 128;
+        constexpr std::size_t kHcMult = 4;
+        constexpr std::size_t kHcMix = kHcMult * (kHcMult + 2u);
+        constexpr std::size_t kMarkovRank = 32;
+
+        auto zero_bytes = [](Type t, std::size_t ne0, std::size_t ne1 = 1, std::size_t ne2 = 1) {
+            const auto tr = amiom::gguf::traits(t);
+            const std::size_t row_bytes = (ne0 / tr.block_elems) * tr.block_bytes;
+            return std::vector<std::byte>(row_bytes * ne1 * ne2, std::byte{0});
+        };
+
+        auto add_dspark_tensors = [&](amiom::test::GgufWriter& w, bool standalone, Type wtype) {
+            const std::string p = standalone ? "dflash." : "mtp.";
+            if (standalone) {
+                w.add_string("general.architecture", "dflash");
+                w.add_u32("dflash.block_count", 3);
+                w.add_u32("dflash.block_size", 5);
+                w.add_u32("dflash.noise_token_id", 0);
+                w.add_u32("dflash.markov_rank", static_cast<std::uint32_t>(kMarkovRank));
+                w.add_u32("dflash.expert_count", static_cast<std::uint32_t>(kExperts));
+                w.add_u32("dflash.expert_used_count", 2);
+                const std::array<std::int32_t, 3> targets{37, 38, 39};
+                w.add_array_i32("dflash.target_layer_ids", targets);
+            } else {
+                w.add_u32("deepseek41.mtp.block_count", 3);
+                w.add_u32("deepseek41.mtp.block_size", 5);
+                w.add_u32("deepseek41.mtp.noise_token_id", 0);
+                w.add_u32("deepseek41.mtp.markov_rank", static_cast<std::uint32_t>(kMarkovRank));
+                w.add_u32("deepseek41.mtp.expert_count", static_cast<std::uint32_t>(kExperts));
+                w.add_u32("deepseek41.mtp.expert_used_count", 2);
+            }
+            w.add_tensor(p + "fc.weight", Type::BF16, {3 * kDim, kDim}, zero_bytes(Type::BF16, 3 * kDim, kDim));
+            w.add_tensor(p + "enc_output_norm.weight", Type::F32, {kDim}, zero_bytes(Type::F32, kDim));
+            w.add_tensor(p + "output_norm.weight", Type::F32, {kDim}, zero_bytes(Type::F32, kDim));
+            w.add_tensor(
+                p + "confidence_head.weight",
+                Type::F32,
+                {kDim + kMarkovRank, 1},
+                zero_bytes(Type::F32, kDim + kMarkovRank, 1));
+            w.add_tensor(
+                p + "markov_w1.weight", Type::BF16, {kMarkovRank, kVocab}, zero_bytes(Type::BF16, kMarkovRank, kVocab));
+            w.add_tensor(p + "markov_w2.weight", wtype, {kMarkovRank, kVocab}, zero_bytes(wtype, kMarkovRank, kVocab));
+            for (int s = 0; s < 3; ++s) {
+                const std::string sp =
+                    standalone ? ("blk." + std::to_string(s) + ".") : ("mtp." + std::to_string(s) + ".");
+                w.add_tensor(sp + "attn_norm.weight", Type::F32, {kDim}, zero_bytes(Type::F32, kDim));
+                w.add_tensor(sp + "attn_q_a_norm.weight", Type::F32, {kQLora}, zero_bytes(Type::F32, kQLora));
+                w.add_tensor(sp + "attn_kv_a_norm.weight", Type::F32, {kHeadDim}, zero_bytes(Type::F32, kHeadDim));
+                w.add_tensor(sp + "attn_sinks.weight", Type::F32, {kHeads}, zero_bytes(Type::F32, kHeads));
+                w.add_tensor(sp + "attn_q_a.weight", Type::BF16, {kDim, kQLora}, zero_bytes(Type::BF16, kDim, kQLora));
+                w.add_tensor(
+                    sp + "attn_q_b.weight",
+                    wtype,
+                    {kQLora, kHeads * kHeadDim},
+                    zero_bytes(wtype, kQLora, kHeads * kHeadDim));
+                w.add_tensor(
+                    sp + "attn_kv.weight", Type::BF16, {kDim, kHeadDim}, zero_bytes(Type::BF16, kDim, kHeadDim));
+                w.add_tensor(
+                    sp + "attn_output_a.weight",
+                    Type::BF16,
+                    {kGroupIn, kOLora, kOGroups},
+                    zero_bytes(Type::BF16, kGroupIn, kOLora, kOGroups));
+                w.add_tensor(
+                    sp + "attn_output_b.weight",
+                    wtype,
+                    {kOGroups * kOLora, kDim},
+                    zero_bytes(wtype, kOGroups * kOLora, kDim));
+                w.add_tensor(sp + "ffn_norm.weight", Type::F32, {kDim}, zero_bytes(Type::F32, kDim));
+                w.add_tensor(
+                    sp + "ffn_gate_inp.weight", Type::F32, {kDim, kExperts}, zero_bytes(Type::F32, kDim, kExperts));
+                w.add_tensor(sp + "exp_probs_b.bias", Type::F32, {kExperts}, zero_bytes(Type::F32, kExperts));
+                w.add_tensor(sp + "ffn_gate_shexp.weight", wtype, {kDim, kInter}, zero_bytes(wtype, kDim, kInter));
+                w.add_tensor(sp + "ffn_up_shexp.weight", wtype, {kDim, kInter}, zero_bytes(wtype, kDim, kInter));
+                w.add_tensor(sp + "ffn_down_shexp.weight", wtype, {kInter, kDim}, zero_bytes(wtype, kInter, kDim));
+                w.add_tensor(
+                    sp + "hc_attn_fn.weight",
+                    Type::F32,
+                    {kHcMult * kDim, kHcMix},
+                    zero_bytes(Type::F32, kHcMult * kDim, kHcMix));
+                w.add_tensor(sp + "hc_attn_base.weight", Type::F32, {kHcMix}, zero_bytes(Type::F32, kHcMix));
+                w.add_tensor(sp + "hc_attn_scale.weight", Type::F32, {3}, zero_bytes(Type::F32, 3));
+                w.add_tensor(
+                    sp + "hc_ffn_fn.weight",
+                    Type::F32,
+                    {kHcMult * kDim, kHcMix},
+                    zero_bytes(Type::F32, kHcMult * kDim, kHcMix));
+                w.add_tensor(sp + "hc_ffn_base.weight", Type::F32, {kHcMix}, zero_bytes(Type::F32, kHcMix));
+                w.add_tensor(sp + "hc_ffn_scale.weight", Type::F32, {3}, zero_bytes(Type::F32, 3));
+                w.add_tensor(
+                    sp + "ffn_gate_exps.weight",
+                    wtype,
+                    {kDim, kInter, kExperts},
+                    zero_bytes(wtype, kDim, kInter, kExperts));
+                w.add_tensor(
+                    sp + "ffn_up_exps.weight",
+                    wtype,
+                    {kDim, kInter, kExperts},
+                    zero_bytes(wtype, kDim, kInter, kExperts));
+                w.add_tensor(
+                    sp + "ffn_down_exps.weight",
+                    wtype,
+                    {kInter, kDim, kExperts},
+                    zero_bytes(wtype, kInter, kDim, kExperts));
+            }
+        };
+
+        auto write_main = [&](const std::filesystem::path& path, Type exp_type, bool with_embedded) {
+            amiom::test::GgufWriter w;
+            w.add_string("general.architecture", "deepseek41");
+            w.add_u32("deepseek41.vocab_size", static_cast<std::uint32_t>(kVocab));
+            w.add_u32("deepseek41.embedding_length", static_cast<std::uint32_t>(kDim));
+            w.add_u32("deepseek41.block_count", static_cast<std::uint32_t>(kLayers));
+            w.add_u32("deepseek41.attention.head_count", static_cast<std::uint32_t>(kHeads));
+            w.add_u32("deepseek41.attention.key_length", static_cast<std::uint32_t>(kHeadDim));
+            w.add_u32("deepseek41.attention.q_lora_rank", static_cast<std::uint32_t>(kQLora));
+            w.add_u32("deepseek41.attention.output_group_count", static_cast<std::uint32_t>(kOGroups));
+            w.add_u32("deepseek41.attention.output_lora_rank", static_cast<std::uint32_t>(kOLora));
+            w.add_u32("deepseek41.attention.sliding_window", 128);
+            w.add_u32("deepseek41.attention.indexer.head_count", static_cast<std::uint32_t>(kIdxHeads));
+            w.add_u32("deepseek41.attention.indexer.key_length", static_cast<std::uint32_t>(kIdxHeadDim));
+            const std::array<std::int32_t, 2> ratios{0, 2};
+            w.add_array_i32("deepseek41.attention.compress_ratios", ratios);
+            const std::array<std::int32_t, 1> src_ids{1};
+            w.add_array_i32("deepseek41.kv_source_layer_ids", src_ids);
+            w.add_array_i32("deepseek41.index_source_layer_ids", src_ids);
+            w.add_u32("deepseek41.attention.candidate_source_layer_id", 1);
+            w.add_u32("deepseek41.expert_count", static_cast<std::uint32_t>(kExperts));
+            w.add_u32("deepseek41.expert_used_count", 2);
+            w.add_f32("deepseek41.expert_weights_scale", 1.5f);
+            w.add_u32("deepseek41.expert_feed_forward_length", static_cast<std::uint32_t>(kInter));
+            const std::array<float, 2> clamps{10.0f, 10.0f};
+            w.add_array_f32("deepseek41.swiglu_clamp_shexp", clamps);
+            w.add_array_i32("deepseek41.engram.layer_ids", {});
+            w.add_f32("deepseek41.attention.layer_norm_rms_epsilon", 1e-20f);
+            w.add_f32("deepseek41.hyper_connection.epsilon", 1e-6f);
+            w.add_u32("deepseek41.hyper_connection.count", static_cast<std::uint32_t>(kHcMult));
+            w.add_u32("deepseek41.hyper_connection.sinkhorn_iterations", 20);
+            w.add_u32("deepseek41.rope.dimension_count", 64);
+            w.add_u32("deepseek41.rope.scaling.original_context_length", 65536);
+            w.add_f32("deepseek41.rope.freq_base", 10000.0f);
+            w.add_f32("deepseek41.attention.compress_rope_freq_base", 160000.0f);
+            w.add_f32("deepseek41.rope.scaling.factor", 16.0f);
+            w.add_f32("deepseek41.rope.scaling.yarn_beta_fast", 32.0f);
+            w.add_f32("deepseek41.rope.scaling.yarn_beta_slow", 1.0f);
+
+            w.add_tensor("token_embd.weight", Type::BF16, {kDim, kVocab}, zero_bytes(Type::BF16, kDim, kVocab));
+            w.add_tensor("output_norm.weight", Type::F32, {kDim}, zero_bytes(Type::F32, kDim));
+            w.add_tensor("output.weight", Type::BF16, {kDim, kVocab}, zero_bytes(Type::BF16, kDim, kVocab));
+            for (std::size_t l = 0; l < kLayers; ++l) {
+                const std::string p = "blk." + std::to_string(l) + ".";
+                w.add_tensor(p + "attn_norm.weight", Type::F32, {kDim}, zero_bytes(Type::F32, kDim));
+                w.add_tensor(p + "attn_q_a_norm.weight", Type::F32, {kQLora}, zero_bytes(Type::F32, kQLora));
+                w.add_tensor(p + "attn_kv_a_norm.weight", Type::F32, {kHeadDim}, zero_bytes(Type::F32, kHeadDim));
+                w.add_tensor(p + "ffn_norm.weight", Type::F32, {kDim}, zero_bytes(Type::F32, kDim));
+                w.add_tensor(p + "attn_sinks.weight", Type::F32, {kHeads}, zero_bytes(Type::F32, kHeads));
+                w.add_tensor(p + "attn_q_a.weight", Type::BF16, {kDim, kQLora}, zero_bytes(Type::BF16, kDim, kQLora));
+                w.add_tensor(
+                    p + "attn_q_b.weight",
+                    Type::BF16,
+                    {kQLora, kHeads * kHeadDim},
+                    zero_bytes(Type::BF16, kQLora, kHeads * kHeadDim));
+                w.add_tensor(
+                    p + "attn_kv.weight", Type::BF16, {kDim, kHeadDim}, zero_bytes(Type::BF16, kDim, kHeadDim));
+                w.add_tensor(
+                    p + "attn_output_a.weight",
+                    Type::BF16,
+                    {kGroupIn, kOLora, kOGroups},
+                    zero_bytes(Type::BF16, kGroupIn, kOLora, kOGroups));
+                w.add_tensor(
+                    p + "attn_output_b.weight",
+                    Type::BF16,
+                    {kOGroups * kOLora, kDim},
+                    zero_bytes(Type::BF16, kOGroups * kOLora, kDim));
+                if (l == 1) {
+                    w.add_tensor(
+                        p + "attn_compressor_norm.weight", Type::F32, {kHeadDim}, zero_bytes(Type::F32, kHeadDim));
+                    w.add_tensor(
+                        p + "attn_compressor_kv.weight",
+                        Type::BF16,
+                        {kDim, kHeadDim},
+                        zero_bytes(Type::BF16, kDim, kHeadDim));
+                    w.add_tensor(
+                        p + "attn_compressor_gate.weight",
+                        Type::BF16,
+                        {kDim, kHeadDim},
+                        zero_bytes(Type::BF16, kDim, kHeadDim));
+                    w.add_tensor(
+                        p + "indexer.attn_k.weight",
+                        Type::BF16,
+                        {kHeadDim, kIdxHeadDim},
+                        zero_bytes(Type::BF16, kHeadDim, kIdxHeadDim));
+                    w.add_tensor(
+                        p + "indexer.k_norm.weight", Type::F32, {kIdxHeadDim}, zero_bytes(Type::F32, kIdxHeadDim));
+                    w.add_tensor(
+                        p + "indexer.attn_q_b.weight",
+                        Type::BF16,
+                        {kQLora, kIdxHeads * kIdxHeadDim},
+                        zero_bytes(Type::BF16, kQLora, kIdxHeads * kIdxHeadDim));
+                    w.add_tensor(
+                        p + "indexer.proj.weight",
+                        Type::BF16,
+                        {kDim, kIdxHeads},
+                        zero_bytes(Type::BF16, kDim, kIdxHeads));
+                }
+                w.add_tensor(
+                    p + "hc_attn_fn.weight",
+                    Type::F32,
+                    {kHcMult * kDim, kHcMix},
+                    zero_bytes(Type::F32, kHcMult * kDim, kHcMix));
+                w.add_tensor(p + "hc_attn_base.weight", Type::F32, {kHcMix}, zero_bytes(Type::F32, kHcMix));
+                w.add_tensor(p + "hc_attn_scale.weight", Type::F32, {3}, zero_bytes(Type::F32, 3));
+                w.add_tensor(
+                    p + "hc_ffn_fn.weight",
+                    Type::F32,
+                    {kHcMult * kDim, kHcMix},
+                    zero_bytes(Type::F32, kHcMult * kDim, kHcMix));
+                w.add_tensor(p + "hc_ffn_base.weight", Type::F32, {kHcMix}, zero_bytes(Type::F32, kHcMix));
+                w.add_tensor(p + "hc_ffn_scale.weight", Type::F32, {3}, zero_bytes(Type::F32, 3));
+                w.add_tensor(
+                    p + "ffn_gate_inp.weight", Type::BF16, {kDim, kExperts}, zero_bytes(Type::BF16, kDim, kExperts));
+                w.add_tensor(p + "exp_probs_b.bias", Type::F32, {kExperts}, zero_bytes(Type::F32, kExperts));
+                w.add_tensor(
+                    p + "ffn_gate_shexp.weight", Type::BF16, {kDim, kInter}, zero_bytes(Type::BF16, kDim, kInter));
+                w.add_tensor(
+                    p + "ffn_up_shexp.weight", Type::BF16, {kDim, kInter}, zero_bytes(Type::BF16, kDim, kInter));
+                w.add_tensor(
+                    p + "ffn_down_shexp.weight", Type::BF16, {kInter, kDim}, zero_bytes(Type::BF16, kInter, kDim));
+                w.add_tensor(
+                    p + "ffn_gate_exps.weight",
+                    exp_type,
+                    {kDim, kInter, kExperts},
+                    zero_bytes(exp_type, kDim, kInter, kExperts));
+                w.add_tensor(
+                    p + "ffn_up_exps.weight",
+                    exp_type,
+                    {kDim, kInter, kExperts},
+                    zero_bytes(exp_type, kDim, kInter, kExperts));
+                w.add_tensor(
+                    p + "ffn_down_exps.weight",
+                    exp_type,
+                    {kInter, kDim, kExperts},
+                    zero_bytes(exp_type, kInter, kDim, kExperts));
+            }
+            if (with_embedded) {
+                add_dspark_tensors(w, false, Type::BF16);
+            }
+            w.write(path);
+        };
+
+        const std::filesystem::path main_emb_path = tmp.path("main_emb.gguf");
+        const std::filesystem::path main_no_emb_path = tmp.path("main_no_emb.gguf");
+        const std::filesystem::path dspark_bf16_path = tmp.path("dspark_bf16.gguf");
+        const std::filesystem::path dspark_q8_path = tmp.path("dspark_q8.gguf");
+        write_main(main_emb_path, Type::MXFP4, true);
+        write_main(main_no_emb_path, Type::Q8_0, false);
+        {
+            amiom::test::GgufWriter w;
+            add_dspark_tensors(w, true, Type::BF16);
+            w.write(dspark_bf16_path);
+        }
+        {
+            amiom::test::GgufWriter w;
+            add_dspark_tensors(w, true, Type::Q8_0);
+            w.write(dspark_q8_path);
+        }
+
+        const amiom::GgufSet set_emb(main_emb_path);
+        const amiom::GgufSet set_q8(main_no_emb_path);
+        const amiom::gguf::Reader r_bf16(dspark_bf16_path);
+        const amiom::gguf::Reader r_q8(dspark_q8_path);
+        const amiom::models::deepseek::ModelArgs args =
+            amiom::models::deepseek::ModelArgs::from_gguf(set_emb.metadata());
+
+        DsparkGatingConfig cfg_off{.mode = DsparkMode::Off};
+        DsparkGatingConfig cfg_emb{.mode = DsparkMode::Embedded};
+        DsparkGatingConfig cfg_sa{.mode = DsparkMode::Standalone, .drafter_path = dspark_bf16_path.string()};
+
+        const VramModel vm_off = estimate_vram_model(
+            {.main_gguf = set_emb,
+             .args = args,
+             .dspark_cfg = cfg_off,
+             .cards = 4,
+             .total_kv_sets = 1,
+             .context_length = 4096,
+             .chunk_tokens = 256,
+             .decode_max_rows = 48,
+             .has_non_mxfp4_experts = false,
+             .max_expert_slot_bytes = 65536});
+        const VramModel vm_emb = estimate_vram_model(
+            {.main_gguf = set_emb,
+             .args = args,
+             .dspark_cfg = cfg_emb,
+             .cards = 4,
+             .total_kv_sets = 1,
+             .context_length = 4096,
+             .chunk_tokens = 256,
+             .decode_max_rows = 48,
+             .has_non_mxfp4_experts = false,
+             .max_expert_slot_bytes = 65536});
+        const VramModel vm_emb_absent = estimate_vram_model(
+            {.main_gguf = set_q8,
+             .args = args,
+             .dspark_cfg = cfg_emb,
+             .cards = 4,
+             .total_kv_sets = 1,
+             .context_length = 4096,
+             .chunk_tokens = 256,
+             .decode_max_rows = 48,
+             .has_non_mxfp4_experts = true,
+             .max_expert_slot_bytes = 65536});
+        const VramModel vm_sa_bf16 = estimate_vram_model(
+            {.main_gguf = set_q8,
+             .standalone_drafter = &r_bf16,
+             .args = args,
+             .dspark_cfg = cfg_sa,
+             .cards = 4,
+             .total_kv_sets = 1,
+             .context_length = 4096,
+             .chunk_tokens = 256,
+             .decode_max_rows = 48,
+             .has_non_mxfp4_experts = true,
+             .max_expert_slot_bytes = 65536});
+        const VramModel vm_sa_q8 = estimate_vram_model(
+            {.main_gguf = set_q8,
+             .standalone_drafter = &r_q8,
+             .args = args,
+             .dspark_cfg = cfg_sa,
+             .cards = 4,
+             .total_kv_sets = 1,
+             .context_length = 4096,
+             .chunk_tokens = 256,
+             .decode_max_rows = 48,
+             .has_non_mxfp4_experts = true,
+             .max_expert_slot_bytes = 65536});
+
+        CHECK(vm_off.card_usable == kR9700PhysicalVramBytes);
+        CHECK(vm_off.runtime_per_card == kVramRuntimePerCardBytes);
+        CHECK(vm_off.dense_shared > 0);
+        CHECK(vm_off.active_kv > 0);
+        CHECK(vm_off.drafter == 0);
+        CHECK(vm_emb_absent.drafter == 0);
+        CHECK(vm_emb.drafter > 0);
+        CHECK(vm_emb.drafter == vm_sa_bf16.drafter);
+        CHECK(vm_sa_q8.drafter > 0);
+        CHECK(vm_sa_q8.drafter < vm_sa_bf16.drafter);
+        CHECK(vm_sa_bf16.graphs_per_card > vm_emb.graphs_per_card);
+        CHECK_NOTHROW(split_vram({.model = vm_sa_bf16}));
     }
 }

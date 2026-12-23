@@ -100,8 +100,8 @@ const std::vector<engine::HardwareRow>& hardware_rows() {
 }
 
 engine::VramModel vram_ledger() {
-    // 4x R9700 (31.25 GiB usable each) with DeepSeek-V4.1-Flash-1214 (research/hardware-and-capacity.md §§ 2-3): the
-    // VramModel defaults are its figures.
+    // 4x R9700 (32,624 MiB physical each) measured 1214 MXFP4 defaults (S=1, C=131K, chunk=2048, BF16/embedded DSpark):
+    // VramModel's defaults carry these exact figures.
     return {};
 }
 

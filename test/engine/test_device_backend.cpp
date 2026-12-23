@@ -39,7 +39,10 @@
 #include "amiom/engine/engine.hpp"
 #include "amiom/engine/watchdog.hpp"
 #include "amiom/loader/gguf.hpp"
+#include "amiom/ops/moe_ggml_quants.hpp"
+#include "amiom/ops/moe_mxfp4.hpp"
 #include "amiom/protocol/event.hpp"
+#include "engine/vram_estimate.hpp"
 #include "gguf_writer.hpp"
 #include "models/deepseek/kv_policy.hpp"
 #include "temp_dir.hpp"
@@ -772,6 +775,20 @@ TEST_SUITE("device") {
                     }
                 }
                 CHECK(saw_kfd_dma);
+                const auto& vram = e.at("vram");
+                CHECK(vram.at("usable").get<std::uint64_t>() == amiom::engine::kR9700PhysicalVramBytes);
+                std::map<std::string, std::uint64_t> vram_rows;
+                for (const json& ve : vram.at("entries")) {
+                    vram_rows[ve.at("name").get<std::string>()] = ve.at("bytes").get<std::uint64_t>();
+                }
+                constexpr std::uint64_t kMiB = 1ULL << 20;
+                CHECK(vram_rows.at("dense_shared") > 0);
+                CHECK(vram_rows.at("dense_shared") != 256 * kMiB);
+                CHECK(vram_rows.at("active_kv") > 0);
+                CHECK(vram_rows.at("active_kv") != 256 * kMiB);
+                CHECK(vram_rows.at("graphs_prefill_staging") > 0);
+                CHECK(vram_rows.at("graphs_prefill_staging") != 512 * kMiB);
+                CHECK(vram_rows.at("runtime") == amiom::engine::kVramRuntimePerCardBytes);
             } else if (e.at("type") == "warning" && e.at("code") == "unknown_cancel") {
                 saw_unknown_cancel = true;
             } else if (e.at("type") == "diag" && e.value("id", "") == "g1") {
@@ -999,6 +1016,25 @@ TEST_SUITE("device") {
             }
             CHECK(busy_count >= 1);
             CHECK(final_ok == 1);
+        }
+
+        // 6. Verify pure-host moe_* workspace estimators match libamiom ops exactly at R=48 and R=2048.
+        amiom::ops::register_builtin_gpu_quant_kernels();
+        for (const std::size_t rows : {std::size_t{48}, std::size_t{2048}}) {
+            CHECK(
+                amiom::engine::estimate_moe_mxfp4_workspace_bytes(rows, 6, 5120, 2304, 1) ==
+                amiom::ops::moe_mxfp4_workspace_bytes(rows, 6, 5120, 2304, 1));
+            CHECK(
+                amiom::engine::estimate_moe_ggml_workspace_bytes(rows, 6, 5120, 2304, 1) ==
+                amiom::ops::moe_ggml_workspace_bytes(
+                    amiom::DataType::IQ3_XXS,
+                    amiom::DataType::IQ3_XXS,
+                    amiom::DataType::IQ3_XXS,
+                    rows,
+                    6,
+                    5120,
+                    2304,
+                    1));
         }
     }
 

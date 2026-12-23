@@ -46,6 +46,8 @@ add_library(amiom_engine STATIC
     score.cpp
     score.hpp
     smart_points.cpp
+    vram_estimate.cpp
+    vram_estimate.hpp
     watchdog.cpp
     ${PROJECT_SOURCE_DIR}/src/models/deepseek/model.cpp
     ${PROJECT_SOURCE_DIR}/src/models/deepseek/model.hpp

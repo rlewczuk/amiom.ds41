@@ -137,17 +137,18 @@ PromptCacheLedger resolve_prompt_cache(
 
 const char* cap_source_name(CapSource);
 
-// The VRAM ledger (017-AMD-DS41/PLACEMENT-AND-STREAMING/WARM-START), beside the host one: the cards' usable VRAM split
-// once at startup into fixed rows and the Expert Cache, the remainder. Its constants (research/hardware-and-capacity.md
-// §§ 2-3; DeepSeek's in src/models/deepseek/model.cpp vram_ledger()), in bytes:
+// The VRAM ledger (017-AMD-DS41/SERVING-AND-EVAL/UD-IQ3-VRAM-OOM), beside the host one: the cards' physical VRAM split
+// once at startup into fixed rows and the Expert Cache, the remainder. Defaults match measured 4x R9700 (32,624 MiB
+// physical per card) 1214 MXFP4 (S=1, C=131K, chunk=2048, BF16/embedded DSpark); DeviceBackend overrides them per run
+// via vram_estimate.hpp:
 struct VramModel {
-    std::uint32_t cards = 4;                      // R9700s, EP4 inside TP4
-    std::uint64_t card_usable = 33'554'432'000;   // 31.25 GiB of each card's 32 GiB
-    std::uint64_t dense_shared = 9'840'000'000;   // dense, shared experts, router, mHC, embed, LM head (TP4-split)
-    std::uint64_t drafter = 7'940'000'000;        // DSpark mtp.0..2: the Drafter reserve's one owner (not Expert Cache)
-    std::uint64_t active_kv = 3'758'096'384;      // 3.5 GiB: the active sets of the 3x Prompt Cache KV
-    std::uint64_t graphs_per_card = 4ULL << 30;   // graphs, prefill scratch and Promotion staging
-    std::uint64_t runtime_per_card = 1ULL << 30;  // HIP context, code objects, library workspaces
+    std::uint32_t cards = 4;                               // R9700s, EP4 inside TP4
+    std::uint64_t card_usable = 32'624ULL << 20;           // 32,624 MiB (34,208,743,424 B) physical R9700 VRAM
+    std::uint64_t dense_shared = 4ULL * (4'004ULL << 20);  // 16,016 MiB: dense/shared + backbone + engram staging
+    std::uint64_t drafter = 4ULL * (2'408ULL << 20);       // 9,632 MiB: BF16/embedded DSpark (worst-rank r0 x 4)
+    std::uint64_t active_kv = 4ULL * (156ULL << 20);       // 624 MiB: S=1, C=131K compact KV (4x replicated)
+    std::uint64_t graphs_per_card = 2'632ULL << 20;        // GraphRunner + HybridColdExpertHook (MXFP4, chunk=2048)
+    std::uint64_t runtime_per_card = 1'384ULL << 20;       // 232 HIP baseline + 128 granularity + 1,024 headroom
 };
 struct VramLedgerInputs {
     VramModel model{};
