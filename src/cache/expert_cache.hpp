@@ -7,12 +7,11 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string_view>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 #include "amiom/cache/expert_cache.hpp"
@@ -49,15 +48,16 @@ public:
 
 private:
     struct RankState {
+        explicit RankState(Device& dev) : compute_free_event(dev, /*enable_timing=*/false) {}
+
         std::mutex mu;
-        std::map<std::pair<int, std::int32_t>, std::shared_ptr<Event>> free_events;
-        std::map<std::pair<int, std::int32_t>, std::shared_ptr<Event>> loaned_free_events;
-        std::shared_ptr<Event> step_free_event;
+        Event compute_free_event;
         std::unordered_map<std::uint32_t, std::shared_ptr<Event>> ready_events;
         std::shared_ptr<Event> latest_ready_event;
     };
 
     void check_rank(int rank) const;
+    void fence_transfer_behind_compute(int rank, std::string_view caller);
     [[nodiscard]] Tensor& matrix_tensor(int rank, int layer, int matrix);
     [[nodiscard]] const Tensor& matrix_tensor(int rank, int layer, int matrix) const;
 

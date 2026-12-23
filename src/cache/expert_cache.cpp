@@ -8,11 +8,13 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "amiom/graph.hpp"
 #include "cache/expert_cache.hpp"
 #include "cache/promotion_pipeline.hpp"
 #include "cache/residency.hpp"
@@ -34,7 +36,7 @@ DeviceSlotWriter::DeviceSlotWriter(
         if (devices_[r] == nullptr) {
             throw std::invalid_argument("DeviceSlotWriter: null Device* at rank " + std::to_string(r));
         }
-        ranks_.push_back(std::make_unique<RankState>());
+        ranks_.push_back(std::make_unique<RankState>(*devices_[r]));
     }
 
     for (int r = 0; r < table_.world_size; ++r) {
@@ -76,6 +78,23 @@ void DeviceSlotWriter::check_rank(int rank) const {
     }
 }
 
+void DeviceSlotWriter::fence_transfer_behind_compute(int rank, std::string_view caller) {
+    check_rank(rank);
+    Device& dev = *devices_[static_cast<std::size_t>(rank)];
+    if (Graph::is_capturing(dev.compute_stream())) {
+        throw std::logic_error(
+            "DeviceSlotWriter::" + std::string(caller) +
+            ": cannot fence transfer_stream behind compute_stream while compute_stream is capturing a Graph");
+    }
+    // Record on compute_stream() and immediately fence transfer_stream() on the Step Thread before any
+    // subsequent Graph::begin_capture(compute_stream()) so background workers never call hipStreamWaitEvent
+    // during capture (FIFO ordering on transfer_stream() preserves slot-reuse safety).
+    RankState& rs = *ranks_[static_cast<std::size_t>(rank)];
+    const std::lock_guard lock(rs.mu);
+    rs.compute_free_event.record(dev.compute_stream());
+    rs.compute_free_event.wait(dev.transfer_stream());
+}
+
 Tensor& DeviceSlotWriter::matrix_tensor(int rank, int layer, int matrix) {
     auto& pool = table_.pools[static_cast<std::size_t>(rank)][static_cast<std::size_t>(layer)];
     return matrix == 0 ? pool.w1 : (matrix == 1 ? pool.w3 : pool.w2);
@@ -86,26 +105,7 @@ const Tensor& DeviceSlotWriter::matrix_tensor(int rank, int layer, int matrix) c
     return matrix == 0 ? pool.w1 : (matrix == 1 ? pool.w3 : pool.w2);
 }
 
-void DeviceSlotWriter::wait_free(int rank, int layer, std::int32_t slot) {
-    check_rank(rank);
-    std::shared_ptr<Event> slot_ev;
-    std::shared_ptr<Event> step_ev;
-    {
-        RankState& rs = *ranks_[static_cast<std::size_t>(rank)];
-        const std::lock_guard lock(rs.mu);
-        if (auto it = rs.free_events.find({layer, slot}); it != rs.free_events.end()) {
-            slot_ev = it->second;
-        }
-        step_ev = rs.step_free_event;
-    }
-    Stream& transfer = devices_[static_cast<std::size_t>(rank)]->transfer_stream();
-    if (slot_ev) {
-        slot_ev->wait(transfer);
-    }
-    if (step_ev) {
-        step_ev->wait(transfer);
-    }
-}
+void DeviceSlotWriter::wait_free(int rank, int /*layer*/, std::int32_t /*slot*/) { check_rank(rank); }
 
 void DeviceSlotWriter::write_h2d(
     int rank, int layer, int matrix, std::int32_t slot, std::size_t byte_offset, std::span<const std::byte> src) {
@@ -152,30 +152,11 @@ bool DeviceSlotWriter::is_ready(int rank, std::uint32_t id) {
     return ev->query();
 }
 
-void DeviceSlotWriter::record_free(int rank, int layer, std::int32_t slot) {
-    check_rank(rank);
-    Device& dev = *devices_[static_cast<std::size_t>(rank)];
-    auto ev = std::make_shared<Event>(dev, /*enable_timing=*/false);
-    ev->record(dev.compute_stream());
-    RankState& rs = *ranks_[static_cast<std::size_t>(rank)];
-    const std::lock_guard lock(rs.mu);
-    rs.free_events.insert_or_assign({layer, slot}, std::move(ev));
+void DeviceSlotWriter::record_free(int rank, int /*layer*/, std::int32_t /*slot*/) {
+    fence_transfer_behind_compute(rank, "record_free");
 }
 
-void DeviceSlotWriter::wait_free_loaned(int rank, int layer, std::int32_t slot) {
-    check_rank(rank);
-    std::shared_ptr<Event> slot_ev;
-    {
-        RankState& rs = *ranks_[static_cast<std::size_t>(rank)];
-        const std::lock_guard lock(rs.mu);
-        if (auto it = rs.loaned_free_events.find({layer, slot}); it != rs.loaned_free_events.end()) {
-            slot_ev = it->second;
-        }
-    }
-    if (slot_ev) {
-        slot_ev->wait(devices_[static_cast<std::size_t>(rank)]->transfer_stream());
-    }
-}
+void DeviceSlotWriter::wait_free_loaned(int rank, int /*layer*/, std::int32_t /*slot*/) { check_rank(rank); }
 
 void DeviceSlotWriter::write_h2d_loaned(
     int rank, int layer, int matrix, std::int32_t slot, std::size_t byte_offset, std::span<const std::byte> src) {
@@ -199,24 +180,12 @@ void DeviceSlotWriter::write_h2d_loaned(
     copy_to_device(devices_[static_cast<std::size_t>(rank)]->transfer_stream(), src, *dst, dst_offset);
 }
 
-void DeviceSlotWriter::record_free_loaned(int rank, int layer, std::int32_t slot) {
-    check_rank(rank);
-    Device& dev = *devices_[static_cast<std::size_t>(rank)];
-    auto ev = std::make_shared<Event>(dev, /*enable_timing=*/false);
-    ev->record(dev.compute_stream());
-    RankState& rs = *ranks_[static_cast<std::size_t>(rank)];
-    const std::lock_guard lock(rs.mu);
-    rs.loaned_free_events.insert_or_assign({layer, slot}, std::move(ev));
+void DeviceSlotWriter::record_free_loaned(int rank, int /*layer*/, std::int32_t /*slot*/) {
+    fence_transfer_behind_compute(rank, "record_free_loaned");
 }
 
 void DeviceSlotWriter::mark_compute_step_complete(int rank) {
-    check_rank(rank);
-    Device& dev = *devices_[static_cast<std::size_t>(rank)];
-    auto ev = std::make_shared<Event>(dev, /*enable_timing=*/false);
-    ev->record(dev.compute_stream());
-    RankState& rs = *ranks_[static_cast<std::size_t>(rank)];
-    const std::lock_guard lock(rs.mu);
-    rs.step_free_event = std::move(ev);
+    fence_transfer_behind_compute(rank, "mark_compute_step_complete");
 }
 
 void DeviceSlotWriter::wait_ready_on_compute(int rank, std::uint32_t id) {

@@ -29,6 +29,8 @@
 #include "amiom/cache/loaned_slot_pool.hpp"
 #include "amiom/device.hpp"
 #include "amiom/dtype.hpp"
+#include "amiom/error.hpp"
+#include "amiom/graph.hpp"
 #include "amiom/hostcache/host_cache.hpp"
 #include "amiom/model/weights.hpp"
 #include "amiom/placement/hysteresis_policy.hpp"
@@ -37,6 +39,7 @@
 #include "amiom/reader/reader.hpp"
 #include "amiom/shape.hpp"
 #include "amiom/tensor.hpp"
+#include "cache/expert_cache.hpp"
 #include "cache/promotion_pipeline.hpp"
 #include "cache/residency.hpp"
 #include "temp_dir.hpp"
@@ -2685,6 +2688,249 @@ TEST_SUITE("device") {
         CHECK(cache.slot_generation(0, 0, 0) == 3);
         const auto gpu_e0 = read_vram_slot_on_compute(dev, pool, table.layer_formats[0], 0);
         CHECK(verify_expert_pattern(gpu_e0, kUniqueTag, 0));
+    }
+
+    TEST_CASE("device_expert_cache: concurrent promotion and demotion during compute_stream graph capture") {
+        REQUIRE(Device::device_count() >= 1);
+        Device dev(0);
+
+        constexpr int kLayers = 2;
+        constexpr int kExperts = 4;
+        const std::array<Shape, 3> shapes{Shape{256, 512}, Shape{256, 512}, Shape{512, 256}};
+        const std::array<DataType, 3> dtypes{DataType::MXFP4, DataType::MXFP4, DataType::MXFP4};
+        const std::array<std::size_t, 3> slices{
+            byte_size(dtypes[0], shapes[0]),
+            byte_size(dtypes[1], shapes[1]),
+            byte_size(dtypes[2], shapes[2]),
+        };
+        const std::size_t expert_bytes = slices[0] + slices[1] + slices[2];
+        const std::uint64_t slot_bytes = ((expert_bytes + 4095u) / 4096u) * 4096u;
+
+        std::vector<std::array<FileRange, 3>> records(kLayers * kExperts);
+        const std::uint32_t fid = reader::file_id(reader::Pack::coded, 0);
+        for (int l = 0; l < kLayers; ++l) {
+            for (int e = 0; e < kExperts; ++e) {
+                const std::size_t idx = static_cast<std::size_t>(l * kExperts + e);
+                const std::uint64_t base = static_cast<std::uint64_t>(idx) * slot_bytes;
+                records[idx] = {
+                    FileRange{fid, base, slices[0]},
+                    FileRange{fid, base + slices[0], slices[1]},
+                    FileRange{fid, base + slices[0] + slices[1], slices[2]},
+                };
+            }
+        }
+
+        SyncHostReads reads([slot_bytes](const FileRange& fr, std::span<std::byte> dst) {
+            const std::uint32_t tag = static_cast<std::uint32_t>(fr.offset / slot_bytes) + 50u;
+            const std::size_t rel = static_cast<std::size_t>(fr.offset % slot_bytes);
+            fill_expert_pattern(dst, tag, rel);
+        });
+
+        placement::HostBudget budget{};
+        budget.copies_feed_promotions = true;
+        budget.classes = {placement::HostClass{slot_bytes, /*slots=*/6, /*reserve_floor=*/1}};
+        budget.bytes = 6 * slot_bytes;
+        budget.record_class.assign(kLayers * kExperts, 0);
+
+        hostcache::HostCacheConfig hcfg{};
+        hcfg.layers = kLayers;
+        hcfg.experts = kExperts;
+        hcfg.register_with_hip = true;
+        hcfg.touch_threads = 2;
+        hostcache::HostCache host_cache(budget, records, reads, hcfg);
+
+        // Prefetch (0, 1) for permanent promotion and (1, 1), (1, 2) for loaned promotions.
+        {
+            placement::Decisions hd{};
+            hd.prefetch.push_back(placement::Prefetch{placement::kFirstPrefetchId + 1, 0, 1});
+            hd.prefetch.push_back(placement::Prefetch{placement::kFirstPrefetchId + 2, 1, 1});
+            hd.prefetch.push_back(placement::Prefetch{placement::kFirstPrefetchId + 3, 1, 2});
+            host_cache.apply(hd);
+            const auto res = host_cache.commit_loads();
+            REQUIRE(res.size() == 3);
+            for (const auto& r : res) {
+                REQUIRE(r.status == placement::Result::Status::done);
+            }
+        }
+
+        model::ExpertSlotTable table;
+        table.world_size = 1;
+        table.num_layers = kLayers;
+        table.num_experts = kExperts;
+        table.layer_formats = {
+            model::LayerExpertFormat{dtypes, slices},
+            model::LayerExpertFormat{dtypes, slices},
+        };
+        table.map.assign(kLayers * kExperts, model::ExpertSlot{-1, -1});
+        table.pools.resize(1);
+        table.pools[0].resize(kLayers);
+        for (int l = 0; l < kLayers; ++l) {
+            auto& pool = table.pools[0][static_cast<std::size_t>(l)];
+            pool.w1 = create_device_tensor(Shape{2, shapes[0][0], shapes[0][1]}, dtypes[0], dev);
+            pool.w3 = create_device_tensor(Shape{2, shapes[1][0], shapes[1][1]}, dtypes[1], dev);
+            pool.w2 = create_device_tensor(Shape{2, shapes[2][0], shapes[2][1]}, dtypes[2], dev);
+            pool.expert_ids.assign(2, -1);
+        }
+
+        // Seed unique VRAM victim (0, 0) in layer 0 slot 0.
+        std::vector<std::byte> unique_v0(expert_bytes);
+        constexpr std::uint32_t kUniqueTag = 211;
+        fill_expert_pattern(unique_v0, kUniqueTag, 0);
+        copy_to_device(dev.compute_stream(), {unique_v0.data(), slices[0]}, table.pools[0][0].w1, 0);
+        copy_to_device(dev.compute_stream(), {unique_v0.data() + slices[0], slices[1]}, table.pools[0][0].w3, 0);
+        copy_to_device(
+            dev.compute_stream(), {unique_v0.data() + slices[0] + slices[1], slices[2]}, table.pools[0][0].w2, 0);
+        table.map[0] = model::ExpertSlot{0, 0};
+        table.pools[0][0].expert_ids[0] = 0;
+
+        std::mutex sync_mu;
+        std::condition_variable sync_cv;
+        int uploads_finished = 0;
+        std::vector<std::string> warnings;
+
+        PromotionPacingGate gate;
+        ExpertCacheConfig cfg{};
+        cfg.promotion_chunk_bytes = 64 * 1024;
+        cfg.enable_d2h_demotion = true;
+        cfg.copies_feed_promotions = true;
+        cfg.upload = [&](int, bool active) {
+            if (!active) {
+                {
+                    const std::lock_guard lock(sync_mu);
+                    ++uploads_finished;
+                }
+                sync_cv.notify_all();
+            }
+        };
+        cfg.warn = [&](std::string_view code, std::string_view msg) {
+            const std::lock_guard lock(sync_mu);
+            warnings.push_back(std::string(code) + ": " + std::string(msg));
+        };
+
+        ExpertCache cache({&dev}, table, &host_cache, nullptr, gate, cfg);
+
+        // Attach a 1-slot loaned pool on layer 1 and seed (1, 1) into loaned slot 0 so we can replace it during
+        // capture (exercising record_free_loaned + wait_free_loaned).
+        const std::size_t loan_bytes = LoanedSlotPool::required_bytes(1, table.layer_formats[1], shapes);
+        auto loan_backing = DeviceBuffer::allocate(dev, loan_bytes);
+        cache.loaned_pool().attach(0, 1, loan_backing, 0, 1, table.layer_formats[1], shapes);
+        {
+            placement::Decisions d{};
+            placement::Promotion p{1, 1, 1, /*replaces=*/-1, /*card=*/0};
+            p.loaned = true;
+            d.promote.push_back(p);
+            cache.apply(d);
+            const auto res = wait_commit_results(cache, 1);
+            REQUIRE(res[0].status == placement::Result::Status::done);
+        }
+        cache.wait_ready_on_compute(0);
+        {
+            const std::lock_guard lock(sync_mu);
+            uploads_finished = 0;
+        }
+
+        // Record compute step completion on compute_stream(), then pause writes so both jobs are held right before
+        // wait_free / wait_free_loaned until compute_stream() is actively capturing a HIP graph.
+        cache.mark_compute_step_complete(0);
+        cache.pause_writes();
+
+        {
+            placement::Decisions d{};
+            d.promote.push_back(placement::Promotion{2, 0, 1, /*replaces=*/0, /*card=*/0});
+            placement::Promotion pl{3, 1, 2, /*replaces=*/1, /*card=*/0};
+            pl.loaned = true;
+            d.promote.push_back(pl);
+            cache.apply(d);
+        }
+
+        constexpr std::size_t kGraphElems = 32;
+        Tensor g_src = zeros(Shape{kGraphElems}, DataType::F32, dev, &dev.compute_stream());
+        Tensor g_dst = zeros(Shape{kGraphElems}, DataType::F32, dev, &dev.compute_stream());
+        dev.compute_stream().synchronize();
+
+        Graph graph(dev);
+        graph.begin_capture(dev.compute_stream());
+        REQUIRE(Graph::is_capturing(dev.compute_stream()));
+        AMIOM_HIP_CHECK(hipMemcpyAsync(
+            g_dst.data(), g_src.data(), g_src.byte_size(), hipMemcpyDeviceToDevice, dev.compute_stream().raw()));
+
+        // Release PromotionPipeline workers while compute_stream() is capturing.
+        cache.resume_writes();
+        {
+            std::unique_lock lock(sync_mu);
+            (void)sync_cv.wait_for(lock, std::chrono::milliseconds(300), [&] { return uploads_finished >= 2; });
+        }
+
+        graph.end_capture(dev.compute_stream());
+        REQUIRE_FALSE(Graph::is_capturing(dev.compute_stream()));
+        REQUIRE(graph.is_captured());
+
+        // Commit strictly after end_capture() so wait_ready_on_compute() runs outside capture.
+        const auto res = wait_commit_results(cache, 2);
+        CHECK(warnings.empty());
+        CHECK(cache.stats().failed == 0);
+        for (const auto& r : res) {
+            INFO("warnings: " << (warnings.empty() ? std::string("<none>") : warnings.front()));
+            CHECK(r.status == placement::Result::Status::done);
+        }
+
+        cache.wait_ready_on_compute(0);
+
+        // Verify byte-exact permanent promotion, D2H demotion, and loaned promotion.
+        const auto s_l0e1 = cache.slot(0, 1);
+        REQUIRE(s_l0e1.rank == 0);
+        const auto gpu_l0e1 = read_vram_slot_on_compute(dev, table.pools[0][0], table.layer_formats[0], s_l0e1.slot);
+        CHECK(verify_expert_pattern(gpu_l0e1, /*tag=*/0 * kExperts + 1 + 50u, 0));
+
+        const auto demoted_v0 = host_cache.find(0, 0);
+        REQUIRE(demoted_v0.has_value());
+        CHECK(host_cache.state(*demoted_v0) == hostcache::HostCache::State::resident);
+        CHECK(verify_expert_pattern({demoted_v0->data, expert_bytes}, kUniqueTag, 0));
+
+        const auto loaned_l1e2 = cache.loaned_pool().lookup(1, 2);
+        REQUIRE(loaned_l1e2.has_value());
+        std::vector<std::byte> loaned_bytes(expert_bytes);
+        copy_to_host(dev.compute_stream(), loaned_l1e2->w1, 0, {loaned_bytes.data(), slices[0]}, /*blocking=*/false);
+        copy_to_host(
+            dev.compute_stream(), loaned_l1e2->w3, 0, {loaned_bytes.data() + slices[0], slices[1]}, /*blocking=*/false);
+        copy_to_host(
+            dev.compute_stream(),
+            loaned_l1e2->w2,
+            0,
+            {loaned_bytes.data() + slices[0] + slices[1], slices[2]},
+            /*blocking=*/true);
+        CHECK(verify_expert_pattern(loaned_bytes, /*tag=*/1 * kExperts + 2 + 50u, 0));
+
+        // Verify captured graph replays cleanly.
+        std::vector<float> pattern(kGraphElems);
+        for (std::size_t i = 0; i < kGraphElems; ++i) {
+            pattern[i] = static_cast<float>(i) * 2.25f - 1.0f;
+        }
+        copy_to_device(dev.compute_stream(), std::as_bytes(std::span<const float>{pattern}), g_src);
+        graph.replay(dev.compute_stream());
+        dev.compute_stream().synchronize();
+        CHECK(g_dst.to_vector<float>(&dev.compute_stream()) == pattern);
+
+        // Direct DeviceSlotWriter checks: capture-time std::logic_error guard and rank validation.
+        detail::DeviceSlotWriter writer({&dev}, table, &cache.loaned_pool());
+        CHECK_NOTHROW(writer.record_free(0, 0, 0));
+        CHECK_NOTHROW(writer.record_free_loaned(0, 1, 0));
+        CHECK_NOTHROW(writer.mark_compute_step_complete(0));
+        CHECK_NOTHROW(writer.wait_free(0, 0, 0));
+        CHECK_NOTHROW(writer.wait_free_loaned(0, 1, 0));
+        CHECK_THROWS_AS(writer.wait_free(-1, 0, 0), std::invalid_argument);
+        CHECK_THROWS_AS(writer.wait_free(1, 0, 0), std::invalid_argument);
+        CHECK_THROWS_AS(writer.wait_free_loaned(-1, 1, 0), std::invalid_argument);
+        CHECK_THROWS_AS(writer.wait_free_loaned(1, 1, 0), std::invalid_argument);
+
+        Graph guard_graph(dev);
+        guard_graph.begin_capture(dev.compute_stream());
+        REQUIRE(Graph::is_capturing(dev.compute_stream()));
+        CHECK_THROWS_AS(writer.record_free(0, 0, 0), std::logic_error);
+        CHECK_THROWS_AS(writer.record_free_loaned(0, 1, 0), std::logic_error);
+        CHECK_THROWS_AS(writer.mark_compute_step_complete(0), std::logic_error);
+        guard_graph.end_capture(dev.compute_stream());
+        CHECK_FALSE(Graph::is_capturing(dev.compute_stream()));
     }
 }
 
