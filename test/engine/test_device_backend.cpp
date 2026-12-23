@@ -60,6 +60,7 @@ using nlohmann::json;
 
 struct QuietNotices final : Notices {
     std::vector<json> ledgers;
+    std::vector<json> diags;
     std::vector<std::string> warnings;
     bool cache_loaded_called = false;
     bool host_loaded_called = false;
@@ -69,7 +70,7 @@ struct QuietNotices final : Notices {
     }
     void cache_loaded(double, std::uint32_t, std::uint32_t) override { cache_loaded_called = true; }
     void host_cache_loaded(const amiom::HostCacheLoadReport&) override { host_loaded_called = true; }
-    void diag(const json&) override {}
+    void diag(const json& fields) override { diags.push_back(fields); }
     void memory_ledger(const json& fields) override { ledgers.push_back(fields); }
 };
 
@@ -428,6 +429,21 @@ TEST_SUITE("device") {
             DeviceBackend backend(cfg, notices);
             REQUIRE(notices.ledgers.size() == 1);
             REQUIRE(backend.device_count() == 1);
+            int rebar_diag_count = 0;
+            for (const json& d : notices.diags) {
+                if (d.contains("rebar")) {
+                    ++rebar_diag_count;
+                    const json& r = d.at("rebar");
+                    CHECK(r.at("world_size") == 1);
+                    CHECK(r.at("p2p_transport") == "none");
+                    CHECK(r.at("all_large_bar") == true);
+                    CHECK(r.at("large_bar") == json::array({true}));
+                }
+            }
+            CHECK(rebar_diag_count == 1);
+            for (const std::string& w : notices.warnings) {
+                CHECK(w.find("rebar_disabled") == std::string::npos);
+            }
             backend.load_initial_experts(true);
             CHECK(notices.cache_loaded_called);
             CHECK(notices.host_loaded_called);

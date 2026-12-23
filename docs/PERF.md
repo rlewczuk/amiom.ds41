@@ -8,6 +8,14 @@ Measuring and profiling `amiom.ds41` GPU ops on `gpu3`/`gpu4`.
 - **Quiet machine (`gpu3`/`gpu4`):** Record performance numbers only when 1-minute load is under `12` (physical cores on Ryzen Threadripper PRO 3945WX) and `/proc/pressure/io` `full avg60 < 5`. `opbench` prints both values at start and end.
 - **GPU locking:** Every GPU benchmark or live profile runs under `scripts/device-run --gpus 1` (via `cswremote` on `gpu3` or `gpu4`).
 
+## Resizable BAR (ReBAR)
+
+Multi-GPU 4× R9700 hosts (`gpu3`, `gpu4`) are expected to have **Resizable BAR / Above 4G Decoding** enabled in BIOS so all 4 GPUs expose their full 32 GiB BAR0 (`hipDeviceAttributeIsLargeBar == 1`, `hipDeviceCanAccessPeer == 1` across all 12 pairs).
+
+- With ReBAR enabled, `P2pTransport::Auto` selects `PeerVramUncached` (`8–22%` faster pipelined decode all-reduce than `CoherentShm`) and `amiom::copy_peer` uses `hipMemcpyPeerAsync` (`27.6 GB/s` unidir, `53.8 GB/s` full-duplex bidir).
+- If ReBAR is disabled on any GPU in a multi-GPU run (or P2P falls back from `PeerVramUncached`), `DeviceBackend` degrades automatically to `CoherentShm` / host-staged peer copies and emits a one-time `rebar_disabled` startup warning alongside the `{"rebar": ...}` diagnostic event.
+- Verified `gpu4`/`gpu3` hardware state, pipelined all-reduce A/B, P2P throughput, 4-stream H2D/D2H parity, and host CPU-load measurements live in `docs/amd/exp/rebar/REPORT.md` (workspace root).
+
 ## `opbench`
 
 `build/test/perf/opbench` microbenchmarks `amiom::ops::` kernels as zero-alloc `amiom::Graph` replays timed with `amiom::Event` pairs.

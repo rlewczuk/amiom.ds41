@@ -36,6 +36,8 @@ add_library(amiom_engine STATIC
     prompt_cache.hpp
     prompt_check.cpp
     prompt_check.hpp
+    rebar_diag.cpp
+    rebar_diag.hpp
     render_check.cpp
     render_check.hpp
     request.hpp

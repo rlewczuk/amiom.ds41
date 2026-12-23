@@ -36,6 +36,10 @@ Device::Device(int ordinal) : ordinal_(ordinal) {
     arch_ = prop.gcnArchName;
     total_bytes_ = prop.totalGlobalMem;
 
+    int large_bar = 0;
+    AMIOM_HIP_CHECK(hipDeviceGetAttribute(&large_bar, hipDeviceAttributeIsLargeBar, ordinal_));
+    is_large_bar_ = (large_bar != 0);
+
     compute_stream_ = std::make_unique<Stream>(*this);
     transfer_stream_ = std::make_unique<Stream>(*this);
 }

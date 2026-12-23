@@ -1067,6 +1067,13 @@ std::size_t BackboneStepBuffers::total_vram_bytes(int rank) const {
     return state->ranks[static_cast<std::size_t>(rank)].total_vram_bytes;
 }
 
+std::optional<ops::P2pTransport> BackboneStepBuffers::active_p2p_transport() const noexcept {
+    if (!state || !state->decode_ar_ctx) {
+        return std::nullopt;
+    }
+    return state->decode_ar_ctx->active_transport();
+}
+
 Tensor BackboneStepBuffers::streams_device(int rank) const {
     if (!state || rank < 0 || static_cast<std::size_t>(rank) >= state->ranks.size()) {
         throw std::out_of_range("BackboneStepBuffers::streams_device: rank out of range");

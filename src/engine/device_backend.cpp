@@ -70,6 +70,7 @@
 #include "dense/sampling.hpp"
 #include "engine/cache_reads.hpp"
 #include "engine/memory_ledger.hpp"
+#include "engine/rebar_diag.hpp"
 #include "models/deepseek/constants.hpp"
 #include "models/deepseek/kv_policy.hpp"
 #include "models/deepseek/model.hpp"
@@ -104,6 +105,18 @@ moe::DispatchMode parse_hybrid_mode(std::string_view mode) noexcept {
         return moe::DispatchMode::all_pcie;
     }
     return moe::DispatchMode::hybrid;
+}
+
+RebarP2pTransport map_rebar_transport(std::optional<ops::P2pTransport> transport) noexcept {
+    if (!transport.has_value()) {
+        return RebarP2pTransport::none;
+    }
+    switch (*transport) {
+        case ops::P2pTransport::PeerVramUncached: return RebarP2pTransport::peer_vram_uncached;
+        case ops::P2pTransport::CoherentShm: return RebarP2pTransport::coherent_shm;
+        case ops::P2pTransport::Auto: return RebarP2pTransport::none;
+    }
+    return RebarP2pTransport::none;
 }
 
 std::string compute_kv_identity(const GgufSet& main, const GgufSet* host) {
@@ -752,6 +765,19 @@ struct DeviceBackend::Impl {
             gcfg.max_decode_logit_rows = static_cast<std::size_t>(gcfg.decode_buckets.back());
             gcfg.max_prefill_logit_rows = 1;
             graph_runner = std::make_unique<model::GraphRunner>(*backbone, *kv, gcfg);
+
+            auto large_bar_flags = std::make_unique<bool[]>(owned_devices.size());
+            for (std::size_t i = 0; i < owned_devices.size(); ++i) {
+                large_bar_flags[i] = owned_devices[i]->is_large_bar();
+            }
+            const RebarStartupReport rebar_report = build_rebar_startup_report(
+                world_size,
+                std::span<const bool>(large_bar_flags.get(), owned_devices.size()),
+                map_rebar_transport(graph_runner->decode_buffers().active_p2p_transport()));
+            notices.diag(rebar_report.diag);
+            if (rebar_report.warning_message.has_value()) {
+                notices.warning("rebar_disabled", *rebar_report.warning_message);
+            }
 
             MultiSessionSchedulerConfig scfg;
             scfg.max_sessions = running_sessions;

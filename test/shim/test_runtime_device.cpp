@@ -47,6 +47,17 @@ TEST_CASE("Device queries, streams, synchronize, and invalid ordinal handling") 
     CHECK_NOTHROW(dev.synchronize());
 }
 
+TEST_CASE("Device::is_large_bar matches hipDeviceAttributeIsLargeBar and is enabled on R9700 hosts") {
+    REQUIRE(amiom::Device::device_count() >= 1);
+
+    amiom::Device dev(0);
+    int attr_large_bar = -1;
+    AMIOM_HIP_CHECK(hipDeviceGetAttribute(&attr_large_bar, hipDeviceAttributeIsLargeBar, 0));
+
+    CHECK(dev.is_large_bar() == (attr_large_bar != 0));
+    CHECK(dev.is_large_bar());
+}
+
 TEST_CASE("Device lazy hipBLASLt and rocBLAS handles are created once and reused") {
     amiom::Device dev(0);
 

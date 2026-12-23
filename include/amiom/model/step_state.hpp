@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -93,6 +94,7 @@ struct BackboneStepBuffers {
     [[nodiscard]] int bucket_rows() const noexcept;
     [[nodiscard]] const LayerTable& layer_table() const;
     [[nodiscard]] std::size_t total_vram_bytes(int rank) const;
+    [[nodiscard]] std::optional<ops::P2pTransport> active_p2p_transport() const noexcept;
 
     // Rank-level tensor views for CED-PREFILL / GRAPH-RUNNER / GOLDEN-GATE inspection:
     [[nodiscard]] Tensor streams_device(int rank) const;

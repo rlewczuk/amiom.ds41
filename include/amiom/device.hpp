@@ -39,6 +39,7 @@ public:
     [[nodiscard]] std::size_t allocated_bytes() const noexcept {
         return allocated_bytes_.load(std::memory_order_relaxed);
     }
+    [[nodiscard]] bool is_large_bar() const noexcept { return is_large_bar_; }
 
     [[nodiscard]] Stream& compute_stream() noexcept { return *compute_stream_; }
     [[nodiscard]] const Stream& compute_stream() const noexcept { return *compute_stream_; }
@@ -67,6 +68,7 @@ private:
     std::string name_;
     std::string arch_;
     std::size_t total_bytes_ = 0;
+    bool is_large_bar_ = false;
     std::atomic<std::size_t> allocated_bytes_{0};
 
     std::unique_ptr<Stream> compute_stream_;

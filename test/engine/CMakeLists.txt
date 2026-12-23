@@ -24,6 +24,7 @@ add_executable(test_engine
     test_fake_backend.cpp
     test_foreign_output.cpp
     test_memory_ledger.cpp
+    test_rebar_diag.cpp
     test_scheduler.cpp
     test_watchdog.cpp
     support/batch_run.hpp
@@ -82,6 +83,7 @@ amiom_add_test(NAME host_engine_cache_break COMMAND test_engine --test-suite=cac
 amiom_add_test(NAME host_engine_render_check COMMAND test_engine --test-suite=render_check LABEL host)
 amiom_add_test(NAME host_engine_cache_dump COMMAND test_engine --test-suite=cache_dump LABEL host)
 amiom_add_test(NAME host_engine_memory COMMAND test_engine --test-suite=memory LABEL host)
+amiom_add_test(NAME host_engine_rebar_diag COMMAND test_engine --test-suite=rebar_diag LABEL host)
 amiom_add_test(NAME host_engine_sessions COMMAND test_engine --test-suite=sessions LABEL host)
 amiom_add_test(NAME host_engine_batch COMMAND test_engine --test-suite=batch LABEL host)
 amiom_add_test(NAME host_engine_process COMMAND test_engine --test-suite=process LABEL host)
