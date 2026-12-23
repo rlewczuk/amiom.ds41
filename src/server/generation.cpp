@@ -353,15 +353,26 @@ std::variant<Prepared, ApiError> Generation::prepare(const Request& r, const cha
         }
     }
 
+    if (r.effort_value && (*r.effort_value < 1 || *r.effort_value > 100)) {
+        return invalid_value(
+            "reasoning_effort", "reasoning effort must be within [1, 100], got " + std::to_string(*r.effort_value));
+    }
+
     // Mode and effort.
     const Effort default_effort = parse_effort(config_.get_string("defaults.effort")).value_or(Effort::high);
     bool thinking = false;
     Effort effort = default_effort;
+    std::optional<int> effort_value;
     if (r.thinking) {
         thinking = *r.thinking;
-        if (r.effort && *r.effort != Effort::none) {
+        if (r.effort_value) {
+            effort_value = *r.effort_value;
+        } else if (r.effort && *r.effort != Effort::none) {
             effort = *r.effort;
         }
+    } else if (r.effort_value) {
+        thinking = true;
+        effort_value = *r.effort_value;
     } else if (r.effort) {
         thinking = *r.effort != Effort::none;
         effort = *r.effort;
@@ -393,6 +404,9 @@ std::variant<Prepared, ApiError> Generation::prepare(const Request& r, const cha
     out.check_model = std::move(check_model);
     out.thinking = thinking;
     out.effort = thinking ? effort : Effort::none;
+    if (thinking && effort_value) {
+        out.effort_value = *effort_value;
+    }
     p::Generate& g = out.generate;
 
     // Sampling: a key the config leaves unset takes the format's default (spec § Server 5).
@@ -439,7 +453,8 @@ std::variant<Prepared, ApiError> Generation::prepare(const Request& r, const cha
     } else if (!thinking) {
         g.max_tokens = config_.get_int("defaults.max_tokens.chat");
     } else {
-        const bool max = out.effort == Effort::max || out.effort == Effort::ultra;
+        const bool max =
+            out.effort_value ? (*out.effort_value >= 100) : (out.effort == Effort::max || out.effort == Effort::ultra);
         g.max_tokens = config_.get_int(max ? "defaults.max_tokens.max" : "defaults.max_tokens.thinking");
     }
     g.stop = std::move(stop);
@@ -449,6 +464,7 @@ std::variant<Prepared, ApiError> Generation::prepare(const Request& r, const cha
     chat::Chat c;
     c.mode = thinking ? chat::Mode::thinking : chat::Mode::chat;
     c.effort = out.effort;
+    c.effort_value = out.effort_value;
     for (const Message& m : r.messages) {
         c.messages.push_back(chat_message(m));
     }

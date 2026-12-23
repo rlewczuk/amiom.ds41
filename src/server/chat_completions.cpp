@@ -272,10 +272,22 @@ WireRequest parse(const ordered_json& b) {
     }
     r.parallel_tool_calls = bool_of(b, "parallel_tool_calls", "");
 
-    if (auto e = string_of(b, "reasoning_effort", "")) {
-        r.effort = gen::parse_effort(*e);
-        if (!r.effort) {
-            invalid("reasoning_effort", "must be none, minimal, low, medium, high, xhigh, max or ultra");
+    if (const ordered_json* e = field(b, "reasoning_effort")) {
+        if (e->is_string()) {
+            r.effort = gen::parse_effort(e->get_ref<const std::string&>());
+            if (!r.effort) {
+                invalid(
+                    "reasoning_effort",
+                    "must be none, minimal, low, medium, high, xhigh, max, ultra or an integer in 1..100");
+            }
+        } else if (e->is_number_integer()) {
+            const auto v = e->get<std::int64_t>();
+            if (v < 1 || v > 100) {
+                invalid("reasoning_effort", "must be within [1, 100]");
+            }
+            r.effort_value = static_cast<int>(v);
+        } else {
+            invalid("reasoning_effort", "must be a string or an integer in 1..100");
         }
     }
     if (const ordered_json* t = object_of(b, "thinking", "")) {

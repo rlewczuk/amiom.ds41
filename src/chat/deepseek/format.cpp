@@ -120,7 +120,7 @@ int effort_value(Effort e) {
 
 }  // namespace
 
-Rendered render(const Chat& c) { return deepseek::render(c, effort_value(c.effort)); }
+Rendered render(const Chat& c) { return deepseek::render(c, c.effort_value.value_or(effort_value(c.effort))); }
 
 // The server's built-in sampling values (docs/SERVER.md § Sampling).
 const FormatDefaults& defaults() {

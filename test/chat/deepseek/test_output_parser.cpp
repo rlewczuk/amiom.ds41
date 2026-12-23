@@ -682,4 +682,59 @@ TEST_SUITE("parser_malformed") {
         CHECK(joined_content(r.events) == "\n\n<｜DSML｜ calls>\nx\n\n<｜DSML｜ calls>\n｜DSML｜");
         CHECK(count_warnings(r.events, "dsml_malformed") == 1);
     }
+    TEST_CASE("incomplete trailing UTF-8 bytes are buffered until complete in reasoning, content, and DSML values") {
+        using amiom::chat::ArgsDelta;
+        using amiom::chat::ContentDelta;
+        using amiom::chat::OutputEvent;
+        using amiom::chat::OutputParser;
+        using amiom::chat::ReasoningDelta;
+        using amiom::protocol::TokenEvent;
+        // Split 3-byte CJK "你好" and 4-byte emoji "🚀" into single-byte tokens.
+        auto split_bytes = [](std::string_view s) {
+            std::vector<TokenEvent> out;
+            for (char c : s) {
+                out.push_back(tok(std::string(1, c)));
+            }
+            return out;
+        };
+        const std::vector<TokenEvent> stream = cat(
+            {split_bytes("思🚀"),
+             {flag("</think>")},
+             split_bytes("你好🌍"),
+             open_calls(),
+             invoke("echo"),
+             {tok("<"), flag(DSML), tok(" parameter name=\"msg\" string=\"true\">")},
+             split_bytes("北京🎉"),
+             {tok("</"), flag(DSML), tok(" parameter>\n")},
+             close_invoke(),
+             close_calls()});
+        OutputParser parser({{amiom::chat::Start::Kind::reasoning, {}}});
+        std::string reasoning, content, args;
+        auto check_valid_utf8 = [](const std::string& s) {
+            CHECK(
+                nlohmann::json(s).dump() ==
+                nlohmann::json(s).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+        };
+        for (const auto& t : stream) {
+            std::vector<OutputEvent> step;
+            parser.push(t, step);
+            for (const auto& ev : step) {
+                if (const auto* d = std::get_if<ReasoningDelta>(&ev)) {
+                    check_valid_utf8(d->text);
+                    reasoning += d->text;
+                } else if (const auto* d = std::get_if<ContentDelta>(&ev)) {
+                    check_valid_utf8(d->text);
+                    content += d->text;
+                } else if (const auto* d = std::get_if<ArgsDelta>(&ev)) {
+                    check_valid_utf8(d->text);
+                    args += d->text;
+                }
+            }
+        }
+        std::vector<OutputEvent> tail;
+        parser.finish(false, tail);
+        CHECK(reasoning == "思🚀");
+        CHECK(content == "你好🌍");
+        CHECK(args == R"({"msg": "北京🎉"})");
+    }
 }

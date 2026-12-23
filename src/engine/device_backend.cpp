@@ -1204,13 +1204,20 @@ void DeviceBackend::prefill(std::int32_t session, std::span<const std::int32_t> 
         std::span<const std::uint16_t>(
             impl_->logits_bf16_host.data(), static_cast<std::size_t>(impl_->args.vocab_size)),
         st.last_logits);
+    const std::int64_t prev_pos = st.position;
     st.position += static_cast<std::int64_t>(ids.size());
     st.last_token = ids.back();
     st.has_row = true;
 
     if (impl_->dspark_enabled && impl_->dspark_rings) {
-        impl_->dspark_rings->prime_prompt_tail_128(
-            *impl_->dspark_weights, session, st.position, tail_view, *impl_->dspark_ring_scratch);
+        if (prev_pos == 0) {
+            impl_->dspark_rings->prime_prompt_tail_128(
+                *impl_->dspark_weights, session, st.position, tail_view, *impl_->dspark_ring_scratch);
+        } else {
+            const std::int64_t tail_start = st.position - static_cast<std::int64_t>(tail_view.shape()[0]);
+            impl_->dspark_rings->update_context_from_taps(
+                *impl_->dspark_weights, session, tail_start, tail_view, *impl_->dspark_ring_scratch);
+        }
     }
 }
 

@@ -524,7 +524,13 @@ TEST_SUITE("chat_completions") {
             CHECK(ok(base({{"reasoning_effort", e}})).request.effort == gen::parse_effort(e));
         }
         check_400(bad(base({{"reasoning_effort", "extreme"}})), "invalid_value", "reasoning_effort");
-        check_400(bad(base({{"reasoning_effort", 3}})), "invalid_value", "reasoning_effort");
+        check_400(bad(base({{"reasoning_effort", 0}})), "invalid_value", "reasoning_effort");
+        check_400(bad(base({{"reasoning_effort", 101}})), "invalid_value", "reasoning_effort");
+        check_400(bad(base({{"reasoning_effort", 3.5}})), "invalid_value", "reasoning_effort");
+        check_400(bad(base({{"reasoning_effort", true}})), "invalid_value", "reasoning_effort");
+        CHECK(ok(base({{"reasoning_effort", 1}})).request.effort_value == 1);
+        CHECK(ok(base({{"reasoning_effort", 42}})).request.effort_value == 42);
+        CHECK(ok(base({{"reasoning_effort", 100}})).request.effort_value == 100);
         CHECK(ok(base({{"thinking", {{"type", "enabled"}}}})).request.thinking == true);
         const auto both = ok(base({{"thinking", {{"type", "disabled"}}}, {"reasoning_effort", "high"}}));
         CHECK(both.request.thinking == false);  // both passed: GENERATION resolves

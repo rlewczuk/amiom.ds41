@@ -34,4 +34,27 @@ TEST_SUITE("deepseek_format") {
         const ordered_json other{{"name", "shell"}, {"description", "d"}};
         CHECK(amiom::chat::tool(other, true) == other);
     }
+
+    TEST_CASE("render rejects raw <｜deepseek_image｜> in text fields but allows image blocks") {
+        using namespace amiom::chat;
+        {
+            Chat c;
+            c.messages.push_back({Role::user, {Block{Block::Kind::text, "bad <｜deepseek_image｜> text"}}});
+            CHECK_THROWS_AS(render(c), RenderError);
+        }
+        {
+            Chat c;
+            c.messages.push_back({Role::user, {Block{Block::Kind::text, "hi"}}});
+            Message a{Role::assistant, {Block{Block::Kind::text, "ok"}}};
+            a.reasoning = "think <｜deepseek_image｜> here";
+            c.messages.push_back(std::move(a));
+            CHECK_THROWS_AS(render(c), RenderError);
+        }
+        {
+            Chat c;
+            c.messages.push_back({Role::user, {Block{Block::Kind::image, {}}}});
+            const Rendered r = render(c);
+            CHECK(!std::get<amiom::protocol::Parts>(r.prompt).parts.empty());
+        }
+    }
 }

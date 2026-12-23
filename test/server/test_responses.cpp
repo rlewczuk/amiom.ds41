@@ -417,6 +417,12 @@ TEST_SUITE("responses") {
         CHECK(high.effort == "high");
         CHECK(!ok(body()).effort);
         check_400(bad(body({{"reasoning", {{"effort", "huge"}}}})), "invalid_value", "reasoning.effort");
+        check_400(bad(body({{"reasoning", {{"effort", 0}}}})), "invalid_value", "reasoning.effort");
+        check_400(bad(body({{"reasoning", {{"effort", 101}}}})), "invalid_value", "reasoning.effort");
+        check_400(bad(body({{"reasoning", {{"effort", true}}}})), "invalid_value", "reasoning.effort");
+        const auto num = ok(body({{"reasoning", {{"effort", 42}}}}));
+        CHECK(num.request.effort_value == 42);
+        CHECK(num.effort_value == 42);
         check_400(bad(body({{"reasoning", "high"}})), "invalid_value", "reasoning");
 
         const auto s = ok(body(

@@ -364,12 +364,26 @@ WireRequest build(const ordered_json& b, const ordered_json& history) {
     w.parallel_tool_calls = r.parallel_tool_calls.value_or(true);
 
     if (const ordered_json* reasoning = object_of(b, "reasoning", "")) {
-        if (auto e = string_of(*reasoning, "effort", "reasoning")) {
-            r.effort = gen::parse_effort(*e);
-            if (!r.effort) {
-                invalid("reasoning.effort", "must be none, minimal, low, medium, high, xhigh, max or ultra");
+        if (const ordered_json* e = field(*reasoning, "effort")) {
+            if (e->is_string()) {
+                const std::string& s = e->get_ref<const std::string&>();
+                r.effort = gen::parse_effort(s);
+                if (!r.effort) {
+                    invalid(
+                        "reasoning.effort",
+                        "must be none, minimal, low, medium, high, xhigh, max, ultra or an integer in 1..100");
+                }
+                w.effort = s;
+            } else if (e->is_number_integer()) {
+                const auto v = e->get<std::int64_t>();
+                if (v < 1 || v > 100) {
+                    invalid("reasoning.effort", "must be within [1, 100]");
+                }
+                r.effort_value = static_cast<int>(v);
+                w.effort_value = static_cast<int>(v);
+            } else {
+                invalid("reasoning.effort", "must be a string or an integer in 1..100");
             }
-            w.effort = std::move(e);
         }
     }
 

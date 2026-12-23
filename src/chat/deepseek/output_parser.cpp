@@ -108,6 +108,42 @@ std::optional<Marker> parse_marker(bool close, std::string_view tail) {
 bool could_open_calls(std::string_view t) { return is_prefix(t, " calls"); }
 bool could_open_named(std::string_view t, std::string_view head) { return is_prefix(t, head) || starts_with(t, head); }
 
+// Append `in` to `pending`, returning the longest prefix that does not end in a truncated valid UTF-8 sequence.
+std::string take_complete_utf8(std::string& pending, std::string_view in) {
+    if (in.empty()) {
+        return {};
+    }
+    pending.append(in.data(), in.size());
+    const std::size_t n = pending.size();
+    const auto last = static_cast<unsigned char>(pending[n - 1]);
+    if (last < 0x80) {
+        return std::exchange(pending, {});
+    }
+    // Walk back past up to 3 trailing continuation bytes (10xxxxxx) to find the lead byte.
+    std::size_t pos = n - 1;
+    std::size_t cont = 0;
+    while (pos > 0 && cont < 3 && (static_cast<unsigned char>(pending[pos]) & 0xC0) == 0x80) {
+        --pos;
+        ++cont;
+    }
+    const auto lead = static_cast<unsigned char>(pending[pos]);
+    std::size_t need = 0;
+    if (lead >= 0xC2 && lead <= 0xDF) {
+        need = 2;
+    } else if (lead >= 0xE0 && lead <= 0xEF) {
+        need = 3;
+    } else if (lead >= 0xF0 && lead <= 0xF4) {
+        need = 4;
+    }
+    const std::size_t have = n - pos;
+    if (need > 0 && have < need) {
+        std::string ready = pending.substr(0, pos);
+        pending.erase(0, pos);
+        return ready;
+    }
+    return std::exchange(pending, {});
+}
+
 // The DSML machine of one Request.
 struct Machine {
     ParserOptions opt;
@@ -147,6 +183,11 @@ struct Machine {
     bool value_sent = false;
     std::string value;  // string="false": the whole value
 
+    // Incomplete trailing UTF-8 byte buffers so emitted deltas never split a multi-byte code point.
+    std::string utf8_reasoning;
+    std::string utf8_content;
+    std::string utf8_value;
+
     explicit Machine(ParserOptions o) : opt(std::move(o)) {
         switch (opt.start.kind) {
             case Start::Kind::reasoning: state = State::reasoning; break;
@@ -184,13 +225,36 @@ struct Machine {
         v.push_back(std::move(e));
     }
     void content(std::string_view t) {
-        if (!t.empty()) {
-            emit(ContentDelta{std::string(t)});
+        const std::string ready = take_complete_utf8(utf8_content, t);
+        if (!ready.empty()) {
+            emit(ContentDelta{ready});
+        }
+    }
+    void flush_content_utf8() {
+        if (!utf8_content.empty()) {
+            emit(ContentDelta{std::exchange(utf8_content, {})});
         }
     }
     void reasoning(std::string_view t) {
-        if (!t.empty()) {
-            emit(ReasoningDelta{std::string(t)});
+        const std::string ready = take_complete_utf8(utf8_reasoning, t);
+        if (!ready.empty()) {
+            emit(ReasoningDelta{ready});
+        }
+    }
+    void flush_reasoning_utf8() {
+        if (!utf8_reasoning.empty()) {
+            emit(ReasoningDelta{std::exchange(utf8_reasoning, {})});
+        }
+    }
+    void flush_value_utf8() {
+        if (!utf8_value.empty()) {
+            const std::string tail = std::exchange(utf8_value, {});
+            if (!value_sent) {
+                send_args(value_prefix + "\"" + escape(tail));
+                value_sent = true;
+            } else {
+                send_args(escape(tail));
+            }
         }
     }
     void warn(std::string code, std::string detail) { emit(Warning{std::move(code), std::move(detail)}); }
@@ -258,6 +322,7 @@ struct Machine {
             case Flag::eos: return;  // dropped everywhere
             case Flag::think_end:
                 if (state == State::reasoning) {
+                    flush_reasoning_utf8();
                     state = State::content;
                     return;
                 }
@@ -410,6 +475,7 @@ struct Machine {
         switch (state) {
             case State::content:
                 if (m && !m->close && m->kind == K::calls) {
+                    flush_content_utf8();
                     fallback = pending->text();  // the block opener with its dropped whitespace
                     pending.reset();
                     closed_any = false;
@@ -593,16 +659,21 @@ struct Machine {
             value += t;
             return;
         }
+        const std::string ready = take_complete_utf8(utf8_value, t);
+        if (ready.empty()) {
+            return;
+        }
         if (!value_sent) {
-            send_args(value_prefix + "\"" + escape(t));
+            send_args(value_prefix + "\"" + escape(ready));
             value_sent = true;
         } else {
-            send_args(escape(t));
+            send_args(escape(ready));
         }
     }
 
     void end_value() {
         if (value_string) {
+            flush_value_utf8();
             send_args(value_sent ? std::string("\"") : value_prefix + "\"\"");
         } else {
             const std::string_view v = trim(value);
@@ -621,6 +692,7 @@ struct Machine {
     // --- malformed ------------------------------------------------------------------------------------------------
 
     void malformed(const std::string& reason, bool warning = true) {
+        flush_value_utf8();
         if (call_open) {
             emit(CallDone{index, args, false});
             call_open = false;
@@ -652,6 +724,9 @@ struct Machine {
             content(held);
             held.clear();
         }
+        flush_reasoning_utf8();
+        flush_content_utf8();
+        flush_value_utf8();
     }
 };
 

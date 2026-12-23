@@ -76,6 +76,7 @@ struct Request {
     std::vector<Tool> tools;
     std::optional<bool> thinking;
     std::optional<Effort> effort;
+    std::optional<int> effort_value;  // optional explicit 1..100 integer effort
     std::optional<double> temperature, top_p;
     std::optional<double> presence_penalty, frequency_penalty;
     bool logit_bias = false;  // a non-empty logit_bias given (ignored)
@@ -144,6 +145,7 @@ struct Prepared {
     bool single_call = false, json_output = false;
     bool thinking = false;
     Effort effort = Effort::none;                      // the resolved effort; none in chat mode
+    std::optional<int> effort_value{};                 // set when an explicit 1..100 integer effort is active
     std::set<std::string> custom_tools;                // names whose calls get no argument deltas
     std::optional<chat::OutputConstraint> constraint;  // nullopt: no grammar; else generate.grammar is its grammar
     // For the cache_break cause, under log.cache breaks or all: the render's prompt and segments only (nullptr when

@@ -632,6 +632,27 @@ void encode(PartsBuilder& out, std::vector<Item> items, Mode mode, int effort, b
     if (!items.empty() && (effort < 1 || effort > 100)) {
         throw RenderError("reasoning_effort", "reasoning effort must be within [1, 100]: " + std::to_string(effort));
     }
+    for (const Item& item : items) {
+        const std::string base = item.index >= 0 ? message_param(item.index) : "messages";
+        for (const Block& b : item.msg.content) {
+            if (b.kind == Block::Kind::text && b.text.find(image_placeholder) != std::string::npos) {
+                throw RenderError(base + ".content", "raw image placeholder token is not allowed in text content");
+            }
+        }
+        if (item.msg.reasoning && item.msg.reasoning->find(image_placeholder) != std::string::npos) {
+            throw RenderError(base + ".reasoning", "raw image placeholder token is not allowed in reasoning text");
+        }
+        for (std::size_t j = 0; j < item.msg.tool_calls.size(); ++j) {
+            const ToolCall& c = item.msg.tool_calls[j];
+            if (c.name.find(image_placeholder) != std::string::npos ||
+                c.ns.find(image_placeholder) != std::string::npos ||
+                c.arguments.find(image_placeholder) != std::string::npos) {
+                throw RenderError(
+                    base + ".tool_calls[" + std::to_string(j) + "]",
+                    "raw image placeholder token is not allowed in tool call");
+            }
+        }
+    }
     std::vector<Turn> turns = merge_tool_messages(std::move(items));
     sort_tool_results_by_call_order(turns);
 

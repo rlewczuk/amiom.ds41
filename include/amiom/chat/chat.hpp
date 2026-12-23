@@ -55,7 +55,8 @@ struct Chat {
     std::vector<Message> messages;
     ordered_json tools = ordered_json::array();  // OpenAI Chat function tools: {type, function{name,…}, namespace?}
     Mode mode = Mode::thinking;
-    Effort effort = Effort::high;  // thinking mode: the resolved effort; chat mode: none
+    Effort effort = Effort::high;       // thinking mode: the resolved effort; chat mode: none
+    std::optional<int> effort_value{};  // optional explicit 1..100 override (thinking mode)
     bool drop_thinking = true;
     ToolChoice tool_choice;
     ResponseFormat response_format;

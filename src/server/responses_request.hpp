@@ -34,6 +34,7 @@ struct WireRequest {
     std::optional<double> temperature, top_p, presence_penalty, frequency_penalty;
     std::optional<std::int64_t> max_output_tokens, max_tool_calls;
     std::optional<std::string> effort, safety_identifier, prompt_cache_key;
+    std::optional<int> effort_value;
     bool parallel_tool_calls = true;
     bool include_encrypted = false;  // include: reasoning.encrypted_content
     std::vector<Note> notes;

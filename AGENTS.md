@@ -83,3 +83,4 @@
 - `docs/TESTING_MANUAL.md`: CTest labels, `amiom_add_test()`, `cmake/amiom-test-guard.sh`, `scripts/device-run` GPU pool locking, duration & disk-write budgets, quiet-machine thresholds for `gpu3`/`gpu4`, temp-file hygiene, and `scripts/fullcheck` steps.
 - `docs/DEBUGGING.md`: host and ROCm/HIP device debugging (`gdb`, sanitizers, Valgrind, `perf`, `debug` preset + `rocgdb`, device `printf`, `HIP_TRACE_API`/`AMD_LOG_LEVEL`, `scripts/profile-summary`).
 - `docs/PERF.md`: quiet-machine rules, `opbench` CLI and metric interpretation, `scripts/profile-summary` kernel profiling, and `gpu4` reference baseline numbers.
+- `docs/SERVER.md`: `build/amiom-server` CLI, configuration keys, `scripts/device-run --all-gpus --ram` supervision configs (`configs/`), wire endpoints, and `1214` prompt/tool/DSML parity rules.

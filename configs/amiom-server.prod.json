@@ -1,0 +1,21 @@
+{
+  "listen": {
+    "http": "127.0.0.1:8080"
+  },
+  "engine": {
+    "command": [
+      "build/amiom"
+    ],
+    "set": [
+      "device.ids=[0,1,2,3]",
+      "engram_file=/v/data1/amiom/models/engram/deepseek-v4.1-flash-1214-engram-fp8.gguf",
+      "drafter=embedded",
+      "prefill.keep_tokens=2560",
+      "sessions=4",
+      "context_length=262144",
+      "prompt_cache.host.mib=4096"
+    ],
+    "reset_command": [],
+    "stop_timeout_s": 360
+  }
+}

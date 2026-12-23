@@ -114,8 +114,94 @@ amiom_add_test(NAME host_server_model_identity_e2e COMMAND test_server --test-su
 amiom_add_test(NAME host_server_constrained_e2e COMMAND test_server --test-suite=constrained_e2e,json_schema_check
         LABEL host)
 
+# 1214 prompt/tool/DSML protocol-gate & additive Protocol 6 telemetry regression suite (host-only, HIP-free).
+add_executable(host_server_1214_parity
+        test_1214_parity.cpp
+        test_client.cpp
+        test_client.hpp
+)
+add_dependencies(host_server_1214_parity amiom_fake_engine)
+target_compile_definitions(host_server_1214_parity
+    PRIVATE
+        AMIOM_FAKE_ENGINE_BIN="$<TARGET_FILE:amiom_fake_engine>"
+)
+target_link_libraries(host_server_1214_parity
+    PRIVATE
+        amiom_test_main
+        amiom_server
+        amiom_protocol
+        amiom_chat
+        amiom_grammar
+)
+amiom_add_test(NAME host_server_1214_parity COMMAND host_server_1214_parity LABEL host)
+
+# Zero-HIP / zero-libamiom / zero-Python linkage & PATH-stripped runtime serving audit.
+amiom_add_test(NAME host_server_runtime_audit
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test_runtime_audit.sh
+                $<TARGET_FILE:amiom-server>
+                $<TARGET_FILE:test_server>
+                $<TARGET_FILE:amiom>
+                "$<TARGET_PROPERTY:amiom_server,LINK_LIBRARIES>"
+                ${PROJECT_SOURCE_DIR}
+        LABEL host)
+
+# 1-GPU HTTP & OpenSSL TLS E2E test supervising real build/amiom (HIP-free test binary).
+add_executable(device_server_e2e
+        test_device_server_e2e.cpp
+        test_client.cpp
+        test_client.hpp
+        tls_cert.cpp
+        tls_cert.hpp
+)
+add_dependencies(device_server_e2e amiom amiom-server)
+target_include_directories(device_server_e2e PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_definitions(device_server_e2e
+    PRIVATE
+        AMIOM_BIN="$<TARGET_FILE:amiom>"
+        AMIOM_SERVER_BIN="$<TARGET_FILE:amiom-server>"
+)
+target_link_libraries(device_server_e2e
+    PRIVATE
+        amiom_test_main
+        amiom_tokenizer
+        nlohmann_json::nlohmann_json
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        Threads::Threads
+)
+amiom_add_test(NAME device_server_e2e COMMAND device_server_e2e LABEL device GPUS 1)
+
+# 4-GPU full-model HTTP & OpenSSL TLS E2E test against staged 1214 MXFP4 + --engram-file (HIP-free test binary).
+# Run: scripts/device-run --all-gpus --ram -- ctest --test-dir build -R '^model_server_4gpu$' --output-on-failure
+add_executable(model_server_4gpu
+        test_model_server_4gpu.cpp
+        test_client.cpp
+        test_client.hpp
+        tls_cert.cpp
+        tls_cert.hpp
+)
+add_dependencies(model_server_4gpu amiom amiom-server)
+target_compile_definitions(model_server_4gpu
+    PRIVATE
+        AMIOM_BIN="$<TARGET_FILE:amiom>"
+        AMIOM_SERVER_BIN="$<TARGET_FILE:amiom-server>"
+)
+target_link_libraries(model_server_4gpu
+    PRIVATE
+        amiom_test_main
+        nlohmann_json::nlohmann_json
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        Threads::Threads
+)
+amiom_add_test(NAME model_server_4gpu
+               COMMAND model_server_4gpu --test-suite=model
+               LABEL model GPUS 4 LOCKS ram
+               NEEDS AMIOM_MODEL)
+
 # Their timing bounds go through slack(), which sanitizer builds (AMIOM_TEST_TIMEOUT_FACTOR 3) must widen too.
 set_property(TEST
+        host_server_1214_parity
         host_server_config
         host_server_http
         host_fake_engine
