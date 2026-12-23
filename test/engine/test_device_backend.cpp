@@ -614,6 +614,15 @@ TEST_SUITE("device") {
                 CHECK(e.at("vram_mib").at("allocated").get<double>() > 0.0);
             } else if (e.at("type") == "memory_ledger") {
                 saw_ledger = true;
+                bool saw_kfd_dma = false;
+                for (const json& entry : e.at("entries")) {
+                    if (entry.at("name") == "kfd_svm_dma_tables") {
+                        saw_kfd_dma = true;
+                        CHECK(entry.at("kind") == "kernel");
+                        CHECK(entry.at("bytes").get<std::uint64_t>() > 0);
+                    }
+                }
+                CHECK(saw_kfd_dma);
             } else if (e.at("type") == "warning" && e.at("code") == "unknown_cancel") {
                 saw_unknown_cancel = true;
             } else if (e.at("type") == "diag" && e.value("id", "") == "g1") {

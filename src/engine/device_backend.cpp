@@ -127,7 +127,8 @@ std::string compute_kv_identity(const GgufSet& main, const GgufSet* host) {
         set_lines.reserve(set.shard_count());
         const auto paths = set.shard_paths();
         for (std::uint32_t s = 0; s < set.shard_count(); ++s) {
-            const Checksum fp = checksum(set.reader(s), 0, set.shard_header(s).data_offset(), buf);
+            const std::uint64_t hdr_bytes = std::min(set.shard_header(s).data_offset(), set.reader(s).size());
+            const Checksum fp = checksum(set.reader(s), 0, hdr_bytes, buf);
             set_lines.push_back(
                 std::string(tag) + ":" + paths[s].filename().string() + ":" + std::to_string(set.reader(s).size()) +
                 ":" + fp.hex());
@@ -531,7 +532,12 @@ struct DeviceBackend::Impl {
             .sweep_row_scratch = host_form->sweep_row_scratch(),
             .reserve_floor = reserve_floor,
             .copies_feed_promotions = host_form->copies_feed_promotions(),
-            .prompt_cache_bytes = 0};
+            .prompt_cache_bytes = 0,
+            .cards = vm.cards,
+            .register_with_hip = true,
+            .engram_heap_cache = !args.engram_layer_ids.empty(),
+            .routed_expert_bytes = (is_full_1214 && vm.cards == 4) ? routed_expert_bytes : 0,
+            .vram_expert_cache = (is_full_1214 && vm.cards == 4) ? vram_ledger.expert_cache : 0};
 
         const auto emit_ledger = [&](const MemoryLedger& ml) {
             json ev = ml.event();
@@ -563,7 +569,7 @@ struct DeviceBackend::Impl {
 
             if (prompt_cache_wanted(cfg)) {
                 const PromptCacheLedger pcl =
-                    resolve_prompt_cache(cfg.prompt_cache_host_mib(), lin, *profile, host_ledger);
+                    resolve_prompt_cache(cfg.prompt_cache_host_mib(), lin, *profile, host_ledger, vm.active_kv);
                 host_ledger = pcl.ledger;
                 prompt_cache_host_bytes = pcl.host.bytes;
                 prompt_cache_host_source = prompt_cache_source_name(pcl.host.source);
@@ -684,6 +690,65 @@ struct DeviceBackend::Impl {
             }
         }
 
+        // Load DSpark weights and device buffers BEFORE allocating/pinning HostCache so DSpark's
+        // 7.94-8.51 GB load-time staging/page-cache transient never stacks atop the pinned THP pool.
+        if (dspark_cfg.mode != DsparkMode::Off) {
+            try {
+                const model::DsparkLoadConfig dlcfg{.world_size = world_size, .enable_fp8_repack = true};
+                if (dspark_cfg.mode == DsparkMode::Embedded) {
+                    dspark_weights = std::make_unique<model::DsparkWeights>(
+                        model::load_dspark_weights(*main_gguf, weights->args, device_ptrs, dlcfg));
+                    drafter_mode_name = "embedded";
+                } else {
+                    const gguf::Reader dreader(dspark_cfg.drafter_path);
+                    dspark_weights = std::make_unique<model::DsparkWeights>(
+                        model::load_dspark_weights(dreader, weights->args, device_ptrs, dlcfg));
+                    drafter_mode_name = "standalone";
+                }
+                const model::DsparkKvMode dkv =
+                    (kv_format_name == "bf16_debug") ? model::DsparkKvMode::Bf16Debug : model::DsparkKvMode::CompactFp8;
+                dspark_rings = std::make_unique<model::DsparkRingPool>(
+                    dspark_weights->config,
+                    device_ptrs,
+                    model::DsparkRingConfig{
+                        .world_size = world_size,
+                        .max_sessions = total_kv_sets,
+                        .window_size = dspark_weights->config.window_size,
+                        .block_size = dspark_weights->config.block_size,
+                        .mode = dkv});
+                const std::size_t max_ring_rows =
+                    std::max<std::size_t>(128u, static_cast<std::size_t>(dspark_cfg.decode_buckets.back()));
+                dspark_ring_scratch = std::make_unique<model::DsparkRingScratch>(
+                    model::DsparkRingScratch::allocate(device_ptrs, max_ring_rows, dspark_weights->config, dkv));
+                dspark_gate = std::make_unique<DsparkAdaptiveGate>(dspark_cfg);
+                dspark_prefill_taps_dev = create_device_tensor(
+                    Shape({128, 3 * static_cast<std::size_t>(args.dim)}), DataType::BF16, *device_ptrs[0]);
+                dspark_decode_taps_dev = create_device_tensor(
+                    Shape(
+                        {static_cast<std::size_t>(dspark_cfg.decode_buckets.back()),
+                         3 * static_cast<std::size_t>(args.dim)}),
+                    DataType::BF16,
+                    *device_ptrs[0]);
+            } catch (const std::exception& e) {
+                if (dspark_cfg.mode == DsparkMode::Standalone) {
+                    throw DeviceError(std::string("dspark: ") + e.what());
+                }
+                // Embedded drafter absent (e.g. small fixture or stripped model): degrade cleanly to off.
+                notices.warning("dspark_unavailable", std::string("embedded drafter unavailable: ") + e.what());
+                dspark_weights.reset();
+                dspark_rings.reset();
+                dspark_ring_scratch.reset();
+                dspark_gate.reset();
+                dspark_cfg.mode = DsparkMode::Off;
+                drafter_mode_name = "off";
+                dspark_enabled = false;
+                last_dspark_gate_reason = "DisabledByConfig";
+            }
+        } else {
+            drafter_mode_name = "off";
+            last_dspark_gate_reason = "DisabledByConfig";
+        }
+
         // HostCache + ExpertCache + VramLoanManager + HybridColdExpertHook.
         try {
             std::vector<std::array<FileRange, 3>> expert_records;
@@ -798,66 +863,28 @@ struct DeviceBackend::Impl {
             layer_skip_tail = model::ced_exact_tail_rows(args, sl);
         }
 
-        // Optional DSpark MTP drafter stack.
-        if (dspark_cfg.mode != DsparkMode::Off) {
+        // Finish DSparkDrafter construction now that Backbone is ready.
+        if (dspark_weights != nullptr) {
             try {
-                const model::DsparkLoadConfig dlcfg{.world_size = world_size, .enable_fp8_repack = true};
-                if (dspark_cfg.mode == DsparkMode::Embedded) {
-                    dspark_weights = std::make_unique<model::DsparkWeights>(
-                        model::load_dspark_weights(*main_gguf, weights->args, device_ptrs, dlcfg));
-                    drafter_mode_name = "embedded";
-                } else {
-                    const gguf::Reader dreader(dspark_cfg.drafter_path);
-                    dspark_weights = std::make_unique<model::DsparkWeights>(
-                        model::load_dspark_weights(dreader, weights->args, device_ptrs, dlcfg));
-                    drafter_mode_name = "standalone";
-                }
-                const model::DsparkKvMode dkv =
-                    (kv_format_name == "bf16_debug") ? model::DsparkKvMode::Bf16Debug : model::DsparkKvMode::CompactFp8;
-                dspark_rings = std::make_unique<model::DsparkRingPool>(
-                    dspark_weights->config,
-                    device_ptrs,
-                    model::DsparkRingConfig{
-                        .world_size = world_size,
-                        .max_sessions = total_kv_sets,
-                        .window_size = dspark_weights->config.window_size,
-                        .block_size = dspark_weights->config.block_size,
-                        .mode = dkv});
-                const std::size_t max_ring_rows =
-                    std::max<std::size_t>(128u, static_cast<std::size_t>(dspark_cfg.decode_buckets.back()));
-                dspark_ring_scratch = std::make_unique<model::DsparkRingScratch>(
-                    model::DsparkRingScratch::allocate(device_ptrs, max_ring_rows, dspark_weights->config, dkv));
                 dspark_drafter = std::make_unique<model::DsparkDrafter>(
                     *dspark_weights,
                     weights->embed,
                     *backbone,
                     device_ptrs,
                     model::DsparkDraftConfig{.enable_graphs = true});
-                dspark_gate = std::make_unique<DsparkAdaptiveGate>(dspark_cfg);
-                dspark_prefill_taps_dev = create_device_tensor(
-                    Shape({128, 3 * static_cast<std::size_t>(args.dim)}), DataType::BF16, *device_ptrs[0]);
-                dspark_decode_taps_dev = create_device_tensor(
-                    Shape(
-                        {static_cast<std::size_t>(dspark_cfg.decode_buckets.back()),
-                         3 * static_cast<std::size_t>(args.dim)}),
-                    DataType::BF16,
-                    *device_ptrs[0]);
                 dspark_enabled = true;
                 last_dspark_gate_reason = "Enabled";
             } catch (const std::exception& e) {
                 if (dspark_cfg.mode == DsparkMode::Standalone) {
                     throw DeviceError(std::string("dspark: ") + e.what());
                 }
-                // Embedded drafter absent (e.g. small fixture or stripped model): degrade cleanly to off.
                 notices.warning("dspark_unavailable", std::string("embedded drafter unavailable: ") + e.what());
+                dspark_drafter.reset();
                 dspark_cfg.mode = DsparkMode::Off;
                 drafter_mode_name = "off";
                 dspark_enabled = false;
                 last_dspark_gate_reason = "DisabledByConfig";
             }
-        } else {
-            drafter_mode_name = "off";
-            last_dspark_gate_reason = "DisabledByConfig";
         }
 
         // Preallocate host staging and per-session state.

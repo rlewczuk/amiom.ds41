@@ -299,4 +299,86 @@ TEST_SUITE("memory_amd") {
             }
         }
     }
+
+    TEST_CASE("exclusive HostCache ceiling, KFD DMA tables, anonymous Engram, and Prompt Cache auto-cap") {
+        const auto ceil_2m = [](std::uint64_t b) { return (b + kPage - 1) / kPage * kPage; };
+        const auto make_exclusive =
+            [&](std::uint64_t slot, std::uint64_t routed, std::uint64_t vram_ec, std::uint64_t cap = kCap) {
+                LedgerInputs in = amd_host(slot, cap);
+                in.prompt_cache_bytes = 0;
+                in.cards = 4;
+                in.register_with_hip = true;
+                in.engram_heap_cache = true;
+                in.routed_expert_bytes = routed;
+                in.vram_expert_cache = vram_ec;
+                return in;
+            };
+
+        const VramModel vm_on = amiom::models::deepseek::vram_ledger();
+        const VramLedger vram_on = split_vram({.model = vm_on});
+        VramModel vm_off = vm_on;
+        vm_off.drafter = 0;
+        const VramLedger vram_off = split_vram({.model = vm_off});
+
+        SUBCASE("1214 MXFP4 with DSpark: ceiling ~186.3 GiB, KFD DMA ~2.9 GiB, Prompt Cache 7 GiB") {
+            const LedgerInputs in = make_exclusive(kMxfp4Slot, kMxfp4Routed, vram_on.expert_cache);
+            const MemoryLedger without = split_memory(in, shipped());
+            const std::uint64_t want_host = ceil_2m((kMxfp4Routed - vram_on.expert_cache) + 17 * kMxfp4Slot + 2 * kGiB);
+            CHECK(without.host.bytes == want_host);
+            CHECK(without.host.bytes % kPage == 0);
+            CHECK(by_name(without.entries).at("kfd_svm_dma_tables") == 4 * want_host / 256);
+            CHECK(without.entries[0].name == "engram_allowance");
+            CHECK(without.entries[0].kind == "anonymous");
+            CHECK(without.anonymous() >= without.region + 8 * kGiB);
+            CHECK_NOTHROW(check_exclusive_residency(vram_on, without, kMxfp4Routed));
+
+            const auto [with_pc, pc] = resolve_prompt_cache(std::nullopt, in, shipped(), without, vm_on.active_kv);
+            CHECK(pc.bytes == 2 * vm_on.active_kv);  // 7 GiB
+            CHECK(pc.source == PromptCacheSource::slack);
+            CHECK(with_pc.host.bytes == want_host);
+            CHECK_NOTHROW(check_exclusive_residency(vram_on, with_pc, kMxfp4Routed));
+        }
+
+        SUBCASE("1214 MXFP4 without DSpark: ceiling ~178.9 GiB, surplus cap stays free") {
+            const LedgerInputs in = make_exclusive(kMxfp4Slot, kMxfp4Routed, vram_off.expert_cache);
+            const MemoryLedger without = split_memory(in, shipped());
+            const std::uint64_t want_host =
+                ceil_2m((kMxfp4Routed - vram_off.expert_cache) + 17 * kMxfp4Slot + 2 * kGiB);
+            CHECK(without.host.bytes == want_host);
+            CHECK(without.host.bytes < 180 * kGiB);
+            const auto [with_pc, pc] = resolve_prompt_cache(std::nullopt, in, shipped(), without, vm_off.active_kv);
+            CHECK(pc.bytes == 7 * kGiB);
+            CHECK(pc.source == PromptCacheSource::slack);
+            CHECK(with_pc.host.bytes == want_host);
+        }
+
+        SUBCASE("UD-IQ3_XXS with DSpark: ceiling ~126.2 GiB, Prompt Cache capped at 7 GiB leaving ~61 GiB free") {
+            const LedgerInputs in = make_exclusive(kIq3Slot, kIq3Routed, vram_on.expert_cache);
+            const MemoryLedger without = split_memory(in, shipped());
+            const std::uint64_t want_host = ceil_2m((kIq3Routed - vram_on.expert_cache) + 17 * kIq3Slot + 2 * kGiB);
+            CHECK(without.host.bytes == want_host);
+            CHECK(without.host.bytes < 127 * kGiB);
+            CHECK(by_name(without.entries).at("kfd_svm_dma_tables") == 4 * want_host / 256);
+            CHECK_NOTHROW(check_exclusive_residency(vram_on, without, kIq3Routed));
+
+            const auto [with_pc, pc] = resolve_prompt_cache(std::nullopt, in, shipped(), without, vm_on.active_kv);
+            CHECK(pc.bytes == 7 * kGiB);
+            CHECK(pc.source == PromptCacheSource::slack);
+            CHECK(with_pc.host.bytes == want_host);
+            std::uint64_t used = with_pc.host.bytes;
+            for (const auto& e : with_pc.entries) {
+                used += e.bytes;
+            }
+            CHECK(kCap - used >= 60 * kGiB);
+        }
+
+        SUBCASE("tight cap falls back to 1 GiB Prompt Cache from host_cache") {
+            const LedgerInputs in = make_exclusive(kMxfp4Slot, kMxfp4Routed, vram_on.expert_cache, 200 * kGiB);
+            const MemoryLedger without = split_memory(in, shipped());
+            const auto [with_pc, pc] = resolve_prompt_cache(std::nullopt, in, shipped(), without, vm_on.active_kv);
+            CHECK(pc.bytes == kGiB);
+            CHECK(pc.source == PromptCacheSource::host_cache);
+            CHECK(by_name(with_pc.entries).at("prompt_cache_host") == kGiB);
+        }
+    }
 }

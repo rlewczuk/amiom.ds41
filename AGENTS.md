@@ -84,3 +84,4 @@
 - `docs/DEBUGGING.md`: host and ROCm/HIP device debugging (`gdb`, sanitizers, Valgrind, `perf`, `debug` preset + `rocgdb`, device `printf`, `HIP_TRACE_API`/`AMD_LOG_LEVEL`, `scripts/profile-summary`).
 - `docs/PERF.md`: quiet-machine rules, `opbench` CLI and metric interpretation, `scripts/profile-summary` kernel profiling, and `gpu4` reference baseline numbers.
 - `docs/SERVER.md`: `build/amiom-server` CLI, configuration keys, `scripts/device-run --all-gpus --ram` supervision configs (`configs/`), wire endpoints, and `1214` prompt/tool/DSML parity rules.
+- `docs/HOST_SETUP.md`: end-to-end Linux host provisioning guide (BIOS/ReBAR, ROCm SDK variant, THP/CMA/sysctl, `RLIMIT_MEMLOCK` sizing formula, packages, debug/profile tools, groups, temp/lock dirs, and verification).

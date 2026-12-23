@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <limits>
 #include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -131,6 +132,7 @@ TEST_SUITE("memory") {
             {"rocm_runtime_sysmem", 1'073'741'824},
             {"rocm_runtime_libraries", 81'000'000},
             {"page_tables", 1'025'072},
+            {"kfd_svm_dma_tables", 0},
             {"page_cache_slab", 160'000'000},
             {"malloc_slack", 550'000'000},
             {"host_cache_metadata", 983'040},
@@ -242,7 +244,7 @@ TEST_SUITE("memory") {
             const nlohmann::json j = l.event();
             CHECK(j.at("cap") == kCap);
             CHECK(j.at("cap_source") == "rlimit_memlock");
-            REQUIRE(j.at("entries").size() == 14);
+            REQUIRE(j.at("entries").size() == 15);
             CHECK(
                 j.at("entries")[0] ==
                 nlohmann::json{{"name", "engram_allowance"}, {"bytes", 1'000'000'000}, {"kind", "page_cache"}});
@@ -256,6 +258,7 @@ TEST_SUITE("memory") {
                 "anonymous",
                 "hugetlb",
                 "page_cache",
+                "kernel",
                 "kernel",
                 "kernel",
                 "anonymous",
@@ -307,7 +310,7 @@ TEST_SUITE("memory") {
                 CHECK(m.find("memory.cap_mib") != std::string::npos);
                 CHECK(m.find("RLIMIT_MEMLOCK") != std::string::npos);
                 CHECK(f.ledger.host.bytes == 0);
-                CHECK(f.ledger.entries.size() == 14);
+                CHECK(f.ledger.entries.size() == 15);
             }
         }
         // Decision 6, with WARM-START's THP Host Cache: the Host Cache is a multiple of 2 MiB, so the smallest passing
@@ -347,19 +350,51 @@ TEST_SUITE("memory") {
     TEST_CASE("resolve_cap") {
         const std::uint64_t inf = std::numeric_limits<std::uint64_t>::max();
         using R = std::pair<std::uint64_t, CapSource>;
-        CHECK(resolve_cap(std::nullopt, {kCap, 189'791'305'728}) == R{kCap, CapSource::rlimit_memlock});
-        CHECK(resolve_cap(std::nullopt, {kCap, kCap + 8 * kGiB}) == R{kCap, CapSource::rlimit_memlock});
-        CHECK(resolve_cap(std::nullopt, {kCap, kCap + 8 * kGiB - 1}) == R{kCap - 1, CapSource::mem_available});
-        CHECK(resolve_cap(std::nullopt, {inf, 64 * kGiB}) == R{56 * kGiB, CapSource::mem_available});
-        CHECK(resolve_cap(std::nullopt, {inf, 7 * kGiB}) == R{0, CapSource::mem_available});
-        CHECK(resolve_cap(1'024, {8ULL << 20, 64 * kGiB}) == R{1ULL << 30, CapSource::set});
-        CHECK(resolve_cap(200'000, {kCap, 64 * kGiB}) == R{200'000ULL << 20, CapSource::set});
+        // Floor reserve: max(32 GiB, CmaFree + 8 GiB) = 32 GiB when CmaFree <= 24 GiB.
+        CHECK(resolve_cap(std::nullopt, {kCap, 210 * kGiB, 0}) == R{kCap, CapSource::rlimit_memlock});
+        CHECK(resolve_cap(std::nullopt, {kCap, kCap + 32 * kGiB, 0}) == R{kCap, CapSource::rlimit_memlock});
+        CHECK(resolve_cap(std::nullopt, {kCap, kCap + 32 * kGiB - 1, 0}) == R{kCap - 1, CapSource::mem_available});
+        CHECK(resolve_cap(std::nullopt, {inf, 64 * kGiB, 0}) == R{32 * kGiB, CapSource::mem_available});
+        CHECK(resolve_cap(std::nullopt, {inf, 31 * kGiB, 0}) == R{0, CapSource::mem_available});
+        // Linux 7.0 CMA on gpu3/gpu4: CmaFree = 26 GiB -> reserve = max(32 GiB, 34 GiB) = 34 GiB.
+        CHECK(
+            resolve_cap(std::nullopt, {232 * kGiB, 240 * kGiB, 26 * kGiB}) == R{206 * kGiB, CapSource::mem_available});
+        // RLIMIT_MEMLOCK 208 GiB binds when CmaFree = 20 GiB (reserve = 32 GiB, available = 208 GiB).
+        CHECK(
+            resolve_cap(std::nullopt, {208 * kGiB, 240 * kGiB, 20 * kGiB}) == R{208 * kGiB, CapSource::rlimit_memlock});
+        CHECK(resolve_cap(std::nullopt, {inf, 40 * kGiB, 36 * kGiB}) == R{0, CapSource::mem_available});
+        CHECK(resolve_cap(1'024, {8ULL << 20, 64 * kGiB, 0}) == R{1ULL << 30, CapSource::set});
+        CHECK(resolve_cap(200'000, {kCap, 64 * kGiB, 0}) == R{200'000ULL << 20, CapSource::set});
         // The config key bounds a set cap below 2^44 MiB, so the shift to bytes cannot wrap.
-        CHECK(resolve_cap((1ULL << 44) - 1, {kCap, 64 * kGiB}) == R{((1ULL << 44) - 1) << 20, CapSource::set});
+        CHECK(resolve_cap((1ULL << 44) - 1, {kCap, 64 * kGiB, 0}) == R{((1ULL << 44) - 1) << 20, CapSource::set});
         LedgerInputs in = column_a();
         in.cap = 0;
         in.cap_source = CapSource::mem_available;
         CHECK_THROWS_AS(split_memory(in, shipped()), LedgerFailure);
+    }
+
+    TEST_CASE("parse_meminfo_limits") {
+        SUBCASE("reads MemAvailable and CmaFree") {
+            std::istringstream ss(
+                "MemTotal:       259301376 kB\n"
+                "MemFree:        240000000 kB\n"
+                "MemAvailable:   252298000 kB\n"
+                "CmaTotal:               0 kB\n"
+                "CmaFree:         27147648 kB\n");
+            const MemoryLimits m = parse_meminfo_limits(ss);
+            CHECK(m.mem_available == 252'298'000ULL * 1024);
+            CHECK(m.cma_free == 27'147'648ULL * 1024);
+        }
+        SUBCASE("defaults CmaFree to 0 when absent") {
+            std::istringstream ss("MemAvailable:   104857600 kB\n");
+            const MemoryLimits m = parse_meminfo_limits(ss);
+            CHECK(m.mem_available == 104'857'600ULL * 1024);
+            CHECK(m.cma_free == 0);
+        }
+        SUBCASE("throws when MemAvailable is absent") {
+            std::istringstream ss("MemTotal: 1000 kB\nCmaFree: 500 kB\n");
+            CHECK_THROWS_AS(parse_meminfo_limits(ss), std::runtime_error);
+        }
     }
 
     TEST_CASE("read_memory_limits") {
@@ -529,5 +564,28 @@ TEST_SUITE("memory") {
         CHECK(std::string(prompt_cache_source_name(PromptCacheSource::host_cache)) == "host_cache");
         CHECK(std::string(prompt_cache_source_name(PromptCacheSource::slack)) == "slack");
         CHECK(std::string(prompt_cache_source_name(PromptCacheSource::set)) == "set");
+    }
+
+    TEST_CASE("engram_heap_cache reclassifies engram_allowance as anonymous") {
+        LedgerInputs in = column_a();
+        const MemoryLedger page_cached = split_memory(in, shipped());
+        in.engram_heap_cache = true;
+        const MemoryLedger heap_cached = split_memory(in, shipped());
+        CHECK(page_cached.entries[0].kind == "page_cache");
+        CHECK(heap_cached.entries[0].kind == "anonymous");
+        CHECK(heap_cached.anonymous() == page_cached.anonymous() + in.model.engram_allowance);
+    }
+
+    TEST_CASE("kfd_svm_dma_tables accounts for cards * host_bytes / 256 when HIP-registered") {
+        LedgerInputs in = column_a();
+        in.cards = 4;
+        in.register_with_hip = false;
+        CHECK(by_name(split_memory(in, shipped())).at("kfd_svm_dma_tables") == 0);
+        in.register_with_hip = true;
+        const MemoryLedger l = split_memory(in, shipped());
+        const auto dma = by_name(l).at("kfd_svm_dma_tables");
+        CHECK(dma == 4 * l.host.bytes / 256);
+        CHECK(dma > 0);
+        CHECK(total(l) == kCap);
     }
 }

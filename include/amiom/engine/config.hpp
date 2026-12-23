@@ -34,8 +34,9 @@ private:
 enum class Source : std::uint8_t { default_value, hardware, file, set, reproducible };
 
 struct MemoryLimits {
-    std::uint64_t rlimit_memlock_soft;  // RLIM_INFINITY as UINT64_MAX
-    std::uint64_t mem_available;        // /proc/meminfo, in B
+    std::uint64_t rlimit_memlock_soft = 0;  // RLIM_INFINITY as UINT64_MAX
+    std::uint64_t mem_available = 0;        // /proc/meminfo MemAvailable, in B
+    std::uint64_t cma_free = 0;             // /proc/meminfo CmaFree, in B (0 when absent)
 };
 MemoryLimits read_memory_limits();  // getrlimit, /proc/meminfo; std::runtime_error on failure
 

@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <istream>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <stdexcept>
@@ -30,9 +31,12 @@ struct LedgerModel {  // the memory ledger's measured constants (docs/architectu
 enum class CapSource : std::uint8_t { rlimit_memlock, mem_available, set };
 
 // MemoryLimits and read_memory_limits: amiom/engine/config.hpp (the config's hardware row reads them too).
+// Pure /proc/meminfo parser (populates mem_available and cma_free, leaving rlimit_memlock_soft = 0).
+MemoryLimits parse_meminfo_limits(std::istream&);
 
-// memory.cap_mib: set (nullopt = "auto") gives cap_mib · 2^20; "auto" min(RLIMIT_MEMLOCK soft, MemAvailable − 8 GiB,
-// floored at 0), rlimit_memlock when that limit is the smaller or equal.
+// memory.cap_mib: set (nullopt = "auto") gives cap_mib · 2^20; "auto" takes
+// min(RLIMIT_MEMLOCK soft, max(0, MemAvailable − max(32 GiB, CmaFree + 8 GiB))),
+// rlimit_memlock when that limit is the smaller or equal.
 std::pair<std::uint64_t, CapSource> resolve_cap(std::optional<std::uint64_t> cap_mib, const MemoryLimits&);
 
 struct LedgerInputs {  // all plain numbers; the last three keep their defaults until HOST-CUTOVER
@@ -50,9 +54,14 @@ struct LedgerInputs {  // all plain numbers; the last three keep their defaults 
     // The Host Form's kernel scratch a row that the prefill-window slope holds at R (IQ2_XS 21,912 B; MXFP4 0, whose
     // scratch is in host_form_scratch): the prefill-sweep entry counts it for the sweep's rows past R.
     std::uint64_t sweep_row_scratch = 0;
-    std::uint32_t reserve_floor = 0;       // reader lanes + CPU workers
-    bool copies_feed_promotions = false;   // HostForm::copies_feed_promotions(); into MemoryLedger::host
-    std::uint64_t prompt_cache_bytes = 0;  // the Prompt Cache's host Tier; 0: no entry
+    std::uint32_t reserve_floor = 0;        // reader lanes + CPU workers
+    bool copies_feed_promotions = false;    // HostForm::copies_feed_promotions(); into MemoryLedger::host
+    std::uint64_t prompt_cache_bytes = 0;   // the Prompt Cache's host Tier; 0: no entry
+    std::uint32_t cards = 0;                // HIP GPU count; with register_with_hip sizes kfd_svm_dma_tables
+    bool register_with_hip = false;         // HostCache registered via hipHostRegister (KFD/SVM DMA tables)
+    bool engram_heap_cache = false;         // EngramStreamer heap RowCache: engram_allowance kind is "anonymous"
+    std::uint64_t routed_expert_bytes = 0;  // >0: exclusive residency ceiling on HostCache
+    std::uint64_t vram_expert_cache = 0;    // VRAM Expert Cache bytes subtracted from routed_expert_bytes
 };
 
 struct LedgerEntry {
@@ -115,12 +124,16 @@ struct PromptCacheLedger {
 };
 
 // prompt_cache.host.mib at step memory, after resolve_sweep (`in` with its sweep and scratch, `without` its split): a
-// set N (`mib`) is N MiB, `set`, its failed split LedgerFailure; "auto" (nullopt) takes the slack, `without`'s Host
-// Cache less its region: ⌊(slack − 1 GiB) / MiB⌋ MiB, `slack`, when the slack is at least the fallback + 1 GiB; else
-// the fallback, `host_cache` (1 GiB, with or without SSD directories), taken from the Host Cache. Then split with it;
+// set N (`mib`) is N MiB, `set`, its failed split LedgerFailure; "auto" (nullopt) takes available slack (unused cap
+// plus Host Cache slack less 1 GiB), capped at 2 × active_kv_bytes when active_kv_bytes > 0, floored to MiB, `slack`,
+// when at least the fallback; else the fallback (min(1 GiB, 2 × active_kv_bytes)), `host_cache`. Then split with it;
 // under "auto" a split that fails keeps `without` with bytes 0 (the Prompt Cache off for the run).
 PromptCacheLedger resolve_prompt_cache(
-    std::optional<std::uint64_t> mib, LedgerInputs in, const placement::UsageProfile&, const MemoryLedger& without);
+    std::optional<std::uint64_t> mib,
+    LedgerInputs in,
+    const placement::UsageProfile&,
+    const MemoryLedger& without,
+    std::uint64_t active_kv_bytes = 0);
 
 const char* cap_source_name(CapSource);
 

@@ -65,15 +65,9 @@ const char* cap_source_name(CapSource s) {
     return "?";
 }
 
-MemoryLimits read_memory_limits() {
-    rlimit rl{};
-    if (getrlimit(RLIMIT_MEMLOCK, &rl) != 0) {
-        throw std::runtime_error("getrlimit(RLIMIT_MEMLOCK) failed");
-    }
+MemoryLimits parse_meminfo_limits(std::istream& f) {
     MemoryLimits out{};
-    out.rlimit_memlock_soft =
-        rl.rlim_cur == RLIM_INFINITY ? std::numeric_limits<std::uint64_t>::max() : std::uint64_t{rl.rlim_cur};
-    std::ifstream f("/proc/meminfo");
+    bool have_available = false;
     std::string line;
     while (std::getline(f, line)) {
         if (line.rfind("MemAvailable:", 0) == 0) {
@@ -81,18 +75,43 @@ MemoryLimits read_memory_limits() {
             std::uint64_t kb = 0;
             if (in >> kb) {
                 out.mem_available = kb * 1024;
-                return out;
+                have_available = true;
+            }
+        } else if (line.rfind("CmaFree:", 0) == 0) {
+            std::istringstream in(line.substr(8));
+            std::uint64_t kb = 0;
+            if (in >> kb) {
+                out.cma_free = kb * 1024;
             }
         }
     }
-    throw std::runtime_error("cannot read MemAvailable from /proc/meminfo");
+    if (!have_available) {
+        throw std::runtime_error("cannot read MemAvailable from /proc/meminfo");
+    }
+    return out;
+}
+
+MemoryLimits read_memory_limits() {
+    rlimit rl{};
+    if (getrlimit(RLIMIT_MEMLOCK, &rl) != 0) {
+        throw std::runtime_error("getrlimit(RLIMIT_MEMLOCK) failed");
+    }
+    std::ifstream f("/proc/meminfo");
+    MemoryLimits out = parse_meminfo_limits(f);
+    out.rlimit_memlock_soft =
+        rl.rlim_cur == RLIM_INFINITY ? std::numeric_limits<std::uint64_t>::max() : std::uint64_t{rl.rlim_cur};
+    return out;
 }
 
 std::pair<std::uint64_t, CapSource> resolve_cap(std::optional<std::uint64_t> cap_mib, const MemoryLimits& limits) {
     if (cap_mib) {
         return {*cap_mib << 20, CapSource::set};
     }
-    const std::uint64_t available = limits.mem_available > 8 * kGiB ? limits.mem_available - 8 * kGiB : 0;
+    const std::uint64_t cma_reserve = limits.cma_free <= std::numeric_limits<std::uint64_t>::max() - 8 * kGiB
+                                          ? limits.cma_free + 8 * kGiB
+                                          : std::numeric_limits<std::uint64_t>::max();
+    const std::uint64_t reserve = std::max<std::uint64_t>(32 * kGiB, cma_reserve);
+    const std::uint64_t available = limits.mem_available > reserve ? limits.mem_available - reserve : 0;
     if (limits.rlimit_memlock_soft <= available) {
         return {limits.rlimit_memlock_soft, CapSource::rlimit_memlock};
     }
@@ -135,7 +154,7 @@ MemoryLedger split_memory(const LedgerInputs& in, const placement::UsageProfile&
     const auto sweep = static_cast<std::uint64_t>(std::max(in.sweep_tokens, 0));
     l.sweep_tokens = std::max(in.sweep_tokens, in.chunk_tokens);
     l.entries = {
-        {"engram_allowance", in.model.engram_allowance, "page_cache"},
+        {"engram_allowance", in.model.engram_allowance, in.engram_heap_cache ? "anonymous" : "page_cache"},
         {"fixed_buffers", in.model.fixed_buffers, "anonymous"},
         {"prefill_window", in.model.prefill_per_row * R, "anonymous"},
         {"prefill_sweep", sweep > R ? (sweep - R) * (in.model.sweep_per_row + in.sweep_row_scratch) : 0, "anonymous"},
@@ -146,6 +165,7 @@ MemoryLedger split_memory(const LedgerInputs& in, const placement::UsageProfile&
         {"rocm_runtime_sysmem", kRocmRuntimeSysmem, "hugetlb"},
         {"rocm_runtime_libraries", kRocmRuntimeLibraries, "page_cache"},
         {"page_tables", 0, "kernel"},
+        {"kfd_svm_dma_tables", 0, "kernel"},
         {"page_cache_slab", kPageCacheSlab, "kernel"},
         {"malloc_slack", kMallocSlack, "anonymous"},
         {"host_cache_metadata", std::uint64_t{in.layers} * in.experts * kMetadataPerExpert, "anonymous"},
@@ -164,18 +184,6 @@ MemoryLedger split_memory(const LedgerInputs& in, const placement::UsageProfile&
         throw LedgerFailure(
             head + "the entries but the Host Cache need " + bytes_text(others) + ", more than the cap" + remedy, l);
     }
-    // The Host Cache is THP-backed (MADV_HUGEPAGE + MADV_COLLAPSE, THP-HOST-CACHE): its page tables take 8 B per
-    // 2 MiB huge page, so it gets 262,144/262,145 of the rest, in whole 2 MiB pages.
-    const std::uint64_t rest = in.cap - others;
-    const auto host = static_cast<std::uint64_t>(
-        (static_cast<unsigned __int128>(rest) * kThpPageTableUnits / (kThpPageTableUnits + 1)) / kThpPage * kThpPage);
-    auto page_tables =
-        std::find_if(l.entries.begin(), l.entries.end(), [](const LedgerEntry& e) { return e.name == "page_tables"; });
-    page_tables->bytes = rest - host;
-    l.host.bytes = host;
-    if (in.slot_bytes.empty()) {
-        return l;
-    }
     std::vector<std::uint64_t> sizes(in.slot_bytes.begin(), in.slot_bytes.end());
     std::sort(sizes.begin(), sizes.end());
     sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
@@ -183,12 +191,42 @@ MemoryLedger split_memory(const LedgerInputs& in, const placement::UsageProfile&
     for (const std::uint64_t b : sizes) {
         floors += std::uint64_t{in.reserve_floor} * b;
     }
+    // The Host Cache is THP-backed (MADV_HUGEPAGE + MADV_COLLAPSE, THP-HOST-CACHE): its page tables take 8 B per
+    // 2 MiB huge page (1/262,144), and when registered with HIP each card's KFD/SVM DMA tables take host_bytes / 256.
+    const std::uint64_t rest = in.cap - others;
+    const std::uint64_t kfd_num = (in.register_with_hip && in.cards > 0) ? std::uint64_t{in.cards} : 0;
+    const std::uint64_t denom = kThpPageTableUnits + 1 + kfd_num * (kThpPageTableUnits / 256);
+    std::uint64_t host = static_cast<std::uint64_t>(
+        (static_cast<unsigned __int128>(rest) * kThpPageTableUnits / denom) / kThpPage * kThpPage);
+    bool capped = false;
+    if (in.routed_expert_bytes > 0) {
+        const std::uint64_t needed =
+            in.routed_expert_bytes > in.vram_expert_cache ? in.routed_expert_bytes - in.vram_expert_cache : 0;
+        const std::uint64_t raw_ceiling = needed + floors + 2 * kGiB;
+        const std::uint64_t ceiling = (raw_ceiling + kThpPage - 1) / kThpPage * kThpPage;
+        if (host > ceiling) {
+            host = ceiling;
+            capped = true;
+        }
+    }
+    auto page_tables =
+        std::find_if(l.entries.begin(), l.entries.end(), [](const LedgerEntry& e) { return e.name == "page_tables"; });
+    auto kfd_dma = std::find_if(
+        l.entries.begin(), l.entries.end(), [](const LedgerEntry& e) { return e.name == "kfd_svm_dma_tables"; });
+    kfd_dma->bytes = host * kfd_num / 256;
+    page_tables->bytes = capped ? host / kThpPageTableUnits : (rest - host - kfd_dma->bytes);
+    l.host.bytes = host;
+    if (in.slot_bytes.empty()) {
+        return l;
+    }
     if (host < floors) {
+        const std::uint64_t floor_pages = (floors + kThpPage - 1) / kThpPage * kThpPage;
+        const std::uint64_t needed_cap = others + thp_cap_for(floors) + floor_pages * kfd_num / 256;
         throw LedgerFailure(
             head + "the Host Cache of " + bytes_text(host) + " is below the reserve floors' " + bytes_text(floors) +
                 " (" + std::to_string(in.reserve_floor) + " slots of each of " + std::to_string(sizes.size()) +
-                " classes); the other entries take " + bytes_text(others + page_tables->bytes) + ", so the cap needs " +
-                bytes_text(others + thp_cap_for(floors)) + remedy,
+                " classes); the other entries take " + bytes_text(others + page_tables->bytes + kfd_dma->bytes) +
+                ", so the cap needs " + bytes_text(needed_cap) + remedy,
             l);
     }
     l.host = placement::host_classes(host, in.slot_bytes, in.reserve_floor, profile);
@@ -293,7 +331,8 @@ PromptCacheLedger resolve_prompt_cache(
     std::optional<std::uint64_t> mib,
     LedgerInputs in,
     const placement::UsageProfile& profile,
-    const MemoryLedger& without) {
+    const MemoryLedger& without,
+    std::uint64_t active_kv_bytes) {
     constexpr std::uint64_t kMiB = 1ULL << 20;
     PromptCacheHost host;
     if (mib) {
@@ -301,10 +340,21 @@ PromptCacheLedger resolve_prompt_cache(
     } else {
         // At a cap without slack each GiB costs ≈ 57 MXFP4 Host Cache records (docs/adr/006-cache.md).
         constexpr std::uint64_t kPromptCacheFallback = kGiB;
-        const std::uint64_t slack = without.host.bytes - std::min(without.region, without.host.bytes);
-        host = slack >= kPromptCacheFallback + kGiB
-                   ? PromptCacheHost{.bytes = (slack - kGiB) / kMiB * kMiB, .source = PromptCacheSource::slack}
-                   : PromptCacheHost{.bytes = kPromptCacheFallback, .source = PromptCacheSource::host_cache};
+        const std::uint64_t pc_cap =
+            active_kv_bytes > 0 ? 2 * active_kv_bytes : std::numeric_limits<std::uint64_t>::max();
+        const std::uint64_t min_slack = std::min(kPromptCacheFallback, pc_cap);
+        std::uint64_t total_used = without.host.bytes;
+        for (const LedgerEntry& e : without.entries) {
+            total_used += e.bytes;
+        }
+        const std::uint64_t cap_slack = without.cap > total_used ? without.cap - total_used : 0;
+        const std::uint64_t host_slack = without.host.bytes - std::min(without.region, without.host.bytes);
+        const std::uint64_t usable_slack = cap_slack + (host_slack > kGiB ? host_slack - kGiB : 0);
+        if (usable_slack >= min_slack) {
+            host = {.bytes = std::min(usable_slack, pc_cap) / kMiB * kMiB, .source = PromptCacheSource::slack};
+        } else {
+            host = {.bytes = min_slack, .source = PromptCacheSource::host_cache};
+        }
     }
     in.prompt_cache_bytes = host.bytes;
     if (mib) {

@@ -73,8 +73,8 @@ CpuTopology plain8() {
 
 constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
 
-// This machine's limits: RLIMIT_MEMLOCK 160 GiB binds "auto" (MemAvailable 180 GiB − 8 GiB is larger).
-MemoryLimits limits160() { return {.rlimit_memlock_soft = 160 * kGiB, .mem_available = 180 * kGiB}; }
+// This machine's limits: RLIMIT_MEMLOCK 160 GiB binds "auto" (MemAvailable 200 GiB − 32 GiB is larger).
+MemoryLimits limits160() { return {.rlimit_memlock_soft = 160 * kGiB, .mem_available = 200 * kGiB}; }
 
 // The built-in defaults: no hardware row (the table's cases pass their rows or the measured ones).
 ConfigOptions options(bool fake = false) {
@@ -1479,10 +1479,15 @@ TEST_SUITE("config") {
         c.apply_set("memory.cap_mib=131072");
         c.finish();
         CHECK(event_of(c)["hardware"] == json{{"cores", 16}, {"cap", 131072}, {"model", "deepseek"}, {"row", nullptr}});
-        o.memory_limits = MemoryLimits{.rlimit_memlock_soft = 200 * kGiB, .mem_available = 72 * kGiB};
+        o.memory_limits = MemoryLimits{.rlimit_memlock_soft = 200 * kGiB, .mem_available = 96 * kGiB};
         Config low(o);
         low.finish();
-        CHECK(event_of(low)["hardware"]["cap"] == 64 * 1024);  // MemAvailable − 8 GiB binds
+        CHECK(event_of(low)["hardware"]["cap"] == 64 * 1024);  // MemAvailable − 32 GiB binds
+        o.memory_limits =
+            MemoryLimits{.rlimit_memlock_soft = 232 * kGiB, .mem_available = 240 * kGiB, .cma_free = 26 * kGiB};
+        Config cma(o);
+        cma.finish();
+        CHECK(event_of(cma)["hardware"]["cap"] == 206 * 1024);  // MemAvailable − (CmaFree + 8 GiB) binds
     }
 
     TEST_CASE("the config event") {
