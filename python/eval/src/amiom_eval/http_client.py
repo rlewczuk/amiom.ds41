@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
+import signal
 import ssl
 import subprocess
 import threading
@@ -207,7 +209,7 @@ class ManagedServer:
         server_sets: Sequence[str] = (),
         tls_cert: Path | str | None = None,
         tls_key: Path | str | None = None,
-        startup_timeout_s: float = 120.0,
+        startup_timeout_s: float = 600.0,
     ) -> None:
         self.server_bin = Path(server_bin) if server_bin else find_binary("amiom-server")
         self.engine_opts = engine_opts or EngineOptions(
@@ -260,6 +262,7 @@ class ManagedServer:
             text=True,
             encoding="utf-8",
             bufsize=1,
+            start_new_session=True,
         )
         self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
         self._stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
@@ -326,11 +329,17 @@ class ManagedServer:
         if self._proc is None:
             return
         if self._proc.poll() is None:
-            self._proc.terminate()
+            try:
+                os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
+            except OSError:
+                self._proc.terminate()
             try:
                 self._proc.wait(timeout=10.0)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
+                try:
+                    os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
+                except OSError:
+                    self._proc.kill()
                 self._proc.wait(timeout=5.0)
         if self._stdout_thread is not None:
             self._stdout_thread.join(timeout=2.0)

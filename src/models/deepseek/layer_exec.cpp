@@ -241,7 +241,9 @@ void exec_engram_compute(
         Tensor rows_for_wkv = rb.engram_rows_pad.view(0u, Shape{R, engram_in}, DataType::BF16);
         Tensor engram_kv_v = rb.engram_kv.view(0u, Shape{R, (hc_mult + 1u) * D}, DataType::BF16);
         if (lw.engram_wkv.kind == DenseMatrixWeight::Kind::Bf16) {
-            ops::round_activations(rows_for_wkv, ops::RoundingMode::Fp8E8m0, 32u, rows_for_wkv, &comp);
+            if (bw.emulate_fp8_activations) {
+                ops::round_activations(rows_for_wkv, ops::RoundingMode::Fp8E8m0, 32u, rows_for_wkv, &comp);
+            }
             ops::linear(rows_for_wkv, lw.engram_wkv.raw, engram_kv_v, &comp, &rb.linear_ws);
         } else {
             run_dense_linear_op(rows_for_wkv, rows_for_wkv, lw.engram_wkv, engram_kv_v, rb, comp);
@@ -619,12 +621,16 @@ void exec_layer_segment_a_body(
             &comp);
 
         Tensor attn_x_v = rb.attn_x.view(0u, Shape{R, D}, DataType::BF16);
-        Tensor attn_x_rnd_v = rb.attn_x_rounded.view(0u, Shape{R, D}, DataType::BF16);
-        ops::round_activations(attn_x_v, ops::RoundingMode::Fp8E8m0, 32u, attn_x_rnd_v, &comp);
+        Tensor attn_x_for_linear = attn_x_v;
+        if (bw.emulate_fp8_activations) {
+            Tensor attn_x_rnd_v = rb.attn_x_rounded.view(0u, Shape{R, D}, DataType::BF16);
+            ops::round_activations(attn_x_v, ops::RoundingMode::Fp8E8m0, 32u, attn_x_rnd_v, &comp);
+            attn_x_for_linear = attn_x_rnd_v;
+        }
 
         Tensor qr_raw_v = rb.qr_raw.view(0u, Shape{R, Q}, DataType::BF16);
         Tensor qr_v = rb.qr.view(0u, Shape{R, Q}, DataType::BF16);
-        ops::linear(attn_x_rnd_v, lw.attn_wq_a, qr_raw_v, &comp, &rb.linear_ws);
+        ops::linear(attn_x_for_linear, lw.attn_wq_a, qr_raw_v, &comp, &rb.linear_ws);
         ops::rmsnorm(qr_raw_v, lw.attn_q_a_norm, qr_v, norm_eps, &comp);
     }
     fire_replicated_debug_tap(debug, layer, "attn.qr", st, ws, [&](int r) {
@@ -646,19 +652,22 @@ void exec_layer_segment_a_body(
         Tensor q_3d_v = rb.q_flat.view(0u, Shape{R, n_heads_local, HD}, DataType::BF16);
         Tensor pos_v = rb.positions.view(0u, Shape{R}, DataType::I32);
 
-        if (lw.attn_wq_b.kind == DenseMatrixWeight::Kind::Bf16 || plan.runs_indexer) {
+        const bool need_qr_rnd =
+            bw.emulate_fp8_activations && (lw.attn_wq_b.kind == DenseMatrixWeight::Kind::Bf16 || plan.runs_indexer);
+        if (need_qr_rnd) {
             ops::round_activations(qr_v, ops::RoundingMode::Fp8E8m0, 32u, qr_rnd_v, &comp);
         }
-        run_dense_linear_op(qr_v, qr_rnd_v, lw.attn_wq_b, q_flat_v, rb, comp);
+        run_dense_linear_op(qr_v, need_qr_rnd ? qr_rnd_v : qr_v, lw.attn_wq_b, q_flat_v, rb, comp);
         ops::rope(q_3d_v, rope_tbl, pos_v, q_3d_v, false, &comp);
         if (r == 0) {
             fire_debug_tap(debug, layer, "attn.q", q_3d_v);
         }
 
-        Tensor attn_x_rnd_v = rb.attn_x_rounded.view(0u, Shape{R, D}, DataType::BF16);
+        Tensor attn_x_for_wkv = bw.emulate_fp8_activations ? rb.attn_x_rounded.view(0u, Shape{R, D}, DataType::BF16)
+                                                           : rb.attn_x.view(0u, Shape{R, D}, DataType::BF16);
         Tensor wkv_raw_v = rb.wkv_raw.view(0u, Shape{R, HD}, DataType::BF16);
         Tensor win_kv_v = rb.win_kv.view(0u, Shape{R, HD}, DataType::BF16);
-        ops::linear(attn_x_rnd_v, lw.attn_wkv, wkv_raw_v, &comp, &rb.linear_ws);
+        ops::linear(attn_x_for_wkv, lw.attn_wkv, wkv_raw_v, &comp, &rb.linear_ws);
         ops::rmsnorm(wkv_raw_v, lw.attn_kv_a_norm, win_kv_v, norm_eps, &comp);
         ops::rope(win_kv_v, rope_tbl, pos_v, win_kv_v, false, &comp);
     }
@@ -704,7 +713,8 @@ void exec_layer_segment_a_body(
                 Stream& comp = rb.device->compute_stream();
 
                 Tensor attn_x_v = rb.attn_x.view(0u, Shape{R, D}, DataType::BF16);
-                Tensor qr_rnd_v = rb.qr_rounded.view(0u, Shape{R, Q}, DataType::BF16);
+                Tensor qr_for_idx = bw.emulate_fp8_activations ? rb.qr_rounded.view(0u, Shape{R, Q}, DataType::BF16)
+                                                               : rb.qr.view(0u, Shape{R, Q}, DataType::BF16);
                 Tensor pos_v = rb.positions.view(0u, Shape{R}, DataType::I32);
                 Tensor win_idxs_v = rb.window_idxs.view(0u, Shape{R, W}, DataType::I32);
                 Tensor comp_idxs_v = rb.comp_idxs.view(0u, Shape{R, st.index_topk}, DataType::I32);
@@ -725,9 +735,11 @@ void exec_layer_segment_a_body(
                     Tensor idx_q_3d_v = rb.idx_q_flat.view(0u, Shape{R, idx_h, idx_d}, DataType::BF16);
                     Tensor idx_w_v = rb.idx_w.view(0u, Shape{R, idx_h}, DataType::BF16);
 
-                    ops::linear(qr_rnd_v, lw.idx_wq_b, idx_q_flat_v, &comp, &rb.linear_ws);
+                    ops::linear(qr_for_idx, lw.idx_wq_b, idx_q_flat_v, &comp, &rb.linear_ws);
                     ops::rope(idx_q_3d_v, rt.rope_compressed, pos_v, idx_q_3d_v, false, &comp);
-                    ops::round_activations(idx_q_3d_v, ops::RoundingMode::Fp4E8m0, 32u, idx_q_3d_v, &comp);
+                    if (bw.emulate_fp8_activations) {
+                        ops::round_activations(idx_q_3d_v, ops::RoundingMode::Fp4E8m0, 32u, idx_q_3d_v, &comp);
+                    }
                     ops::linear(attn_x_v, lw.idx_weights_proj, idx_w_v, &comp, &rb.linear_ws);
 
                     Tensor index_k_pool = kv_cache.index_k(r, info.kv_source);
@@ -929,7 +941,9 @@ void exec_layer_segment_a_body(
         }
 
         Tensor attn_o_grp_v = rb.attn_o_3d.view(0u, Shape{R, o_groups_local, wo_a_group_in}, DataType::BF16);
-        ops::round_activations(attn_o_grp_v, ops::RoundingMode::Fp8E8m0, 32u, attn_o_grp_v, &comp);
+        if (bw.emulate_fp8_activations) {
+            ops::round_activations(attn_o_grp_v, ops::RoundingMode::Fp8E8m0, 32u, attn_o_grp_v, &comp);
+        }
 
         Tensor attn_oa_3d_v = rb.attn_oa_3d.view(0u, Shape{R, o_groups_local, o_lora_rank}, DataType::BF16);
         ops::grouped_linear(
@@ -940,7 +954,7 @@ void exec_layer_segment_a_body(
 
         Tensor attn_oa_2d_v = rb.attn_oa_3d.view(0u, Shape{R, o_groups_local * o_lora_rank}, DataType::BF16);
         Tensor attn_partial_v = rb.attn_partial.view(0u, Shape{R, D}, DataType::BF16);
-        if (lw.attn_wo_b.kind == DenseMatrixWeight::Kind::Bf16) {
+        if (bw.emulate_fp8_activations && lw.attn_wo_b.kind == DenseMatrixWeight::Kind::Bf16) {
             ops::round_activations(attn_oa_2d_v, ops::RoundingMode::Fp8E8m0, 32u, attn_oa_2d_v, &comp);
         }
         run_dense_linear_op(attn_oa_2d_v, attn_oa_2d_v, lw.attn_wo_b, attn_partial_v, rb, comp);
@@ -1248,16 +1262,17 @@ void exec_layer_segment_b_graph(
         Tensor shared_out_v = rb.shared_out.view(0u, Shape{R, D}, DataType::BF16);
 
         // 1. Shared Expert (w1/w3 -> clamped F32 silu_glu -> w2)
-        const bool need_ffn_x_rnd = (lw.shared_w1.kind == DenseMatrixWeight::Kind::Bf16) ||
-                                    (lw.shared_w3.kind == DenseMatrixWeight::Kind::Bf16);
+        const bool need_ffn_x_rnd =
+            bw.emulate_fp8_activations && ((lw.shared_w1.kind == DenseMatrixWeight::Kind::Bf16) ||
+                                           (lw.shared_w3.kind == DenseMatrixWeight::Kind::Bf16));
         Tensor ffn_x_rnd_v = rb.attn_x_rounded.view(0u, Shape{R, D}, DataType::BF16);
         if (need_ffn_x_rnd) {
             ops::round_activations(ffn_x_v, ops::RoundingMode::Fp8E8m0, 32u, ffn_x_rnd_v, &comp);
         }
-        run_dense_linear_op(ffn_x_v, ffn_x_rnd_v, lw.shared_w1, shared_gate_v, rb, comp);
-        run_dense_linear_op(ffn_x_v, ffn_x_rnd_v, lw.shared_w3, shared_up_v, rb, comp);
+        run_dense_linear_op(ffn_x_v, need_ffn_x_rnd ? ffn_x_rnd_v : ffn_x_v, lw.shared_w1, shared_gate_v, rb, comp);
+        run_dense_linear_op(ffn_x_v, need_ffn_x_rnd ? ffn_x_rnd_v : ffn_x_v, lw.shared_w3, shared_up_v, rb, comp);
         ops::silu_glu(shared_gate_v, shared_up_v, shared_h_v, swiglu_limit, nullptr, &comp);
-        if (lw.shared_w2.kind == DenseMatrixWeight::Kind::Bf16) {
+        if (bw.emulate_fp8_activations && lw.shared_w2.kind == DenseMatrixWeight::Kind::Bf16) {
             ops::round_activations(shared_h_v, ops::RoundingMode::Fp8E8m0, 32u, shared_h_v, &comp);
         }
         run_dense_linear_op(shared_h_v, shared_h_v, lw.shared_w2, shared_out_v, rb, comp);

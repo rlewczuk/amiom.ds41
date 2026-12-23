@@ -820,6 +820,7 @@ TEST_SUITE("device") {
 
         CHECK(bw.world_size == 1);
         CHECK_FALSE(bw.external_engram);
+        CHECK(bw.emulate_fp8_activations);
         CHECK(bw.ranks.size() == 1);
         CHECK(bw.ranks[0].layers.size() == 3);
         CHECK(bw.fp8_repack_stats.fallback_matrices == 0);
@@ -922,6 +923,7 @@ TEST_SUITE("device") {
         amiom::Device dev(0);
         const auto bw = amiom::model::load_backbone_weights(gguf, {&dev}, WeightLoadConfig{.world_size = 1});
         CHECK(bw.external_engram);
+        CHECK_FALSE(bw.emulate_fp8_activations);
 
         // All 7 routed-expert quant types present and loaded
         std::set<amiom::DataType> seen_dtypes;
@@ -1142,6 +1144,7 @@ TEST_SUITE("model") {
         }
 
         if (!is_unsloth) {
+            CHECK(bw.emulate_fp8_activations);
             // 1214 lossless portable GGUF: 100% lossless FP8 repack, UE8M0 <= 246, MXFP4 experts
             CHECK(bw.fp8_repack_stats.attempted_matrices == 202);
             CHECK(bw.fp8_repack_stats.repacked_matrices == 202);
@@ -1174,6 +1177,7 @@ TEST_SUITE("model") {
                 CHECK(s <= amiom::kMaxSafeUe8m0);
             }
         } else {
+            CHECK_FALSE(bw.emulate_fp8_activations);
             // Unsloth UD-IQ3_XXS: all 7 routed-expert quant types + Q8_0/Q6_K dense/shared/head
             std::set<amiom::DataType> seen;
             for (int l = 0; l < 40; ++l) {

@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import queue
+import signal
 import subprocess
 import threading
 import time
@@ -65,7 +67,7 @@ class EngineOptions:
     gpus: int | str | None = None  # None or "all" or 4 -> --all-gpus; 1..3 -> --gpus N
     ram_lock: bool = True
     timeout_s: int = 3600
-    startup_timeout_s: float = 120.0
+    startup_timeout_s: float = 600.0
     fake_backend: bool = False
     cwd: Path | str | None = None
 
@@ -164,6 +166,7 @@ class EngineClient:
             encoding="utf-8",
             bufsize=1,
             cwd=cwd,
+            start_new_session=True,
         )
         self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
         self._stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
@@ -196,6 +199,9 @@ class EngineClient:
                 self.close()
                 raise EngineError(f"Timed out waiting for engine event {name!r}")
             ev.wait(timeout=min(0.1, remaining))
+        if self._fatal_error is not None:
+            self.close()
+            raise EngineError(f"Engine failed before {name}: {self._fatal_error}")
 
     def _read_stdout(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
@@ -457,11 +463,17 @@ class EngineClient:
         try:
             self._proc.wait(timeout=10.0)
         except subprocess.TimeoutExpired:
-            self._proc.terminate()
+            try:
+                os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
+            except OSError:
+                self._proc.terminate()
             try:
                 self._proc.wait(timeout=10.0)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
+                try:
+                    os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
+                except OSError:
+                    self._proc.kill()
                 self._proc.wait(timeout=5.0)
         if self._stdout_thread is not None:
             self._stdout_thread.join(timeout=2.0)

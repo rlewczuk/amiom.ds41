@@ -419,8 +419,12 @@ Reader::Reader(const std::filesystem::path& path) : path_(path) {
     // The data section starts at the header end rounded up to the alignment;
     // each tensor's offset is the sum of the earlier padded sizes (gguf.cpp L781, L795-797).
     data_offset_ = (in.pos() + alignment_ - 1) / alignment_ * alignment_;
-    if (!tensors_.empty() && data_offset_ > file_size_) {
-        in.fail("the data section starts at " + str(data_offset_) + ", past the file end " + str(file_size_));
+    if (data_offset_ > file_size_) {
+        if (!tensors_.empty()) {
+            in.fail("the data section starts at " + str(data_offset_) + ", past the file end " + str(file_size_));
+        }
+        // Metadata-only shards (e.g. Unsloth UD-IQ3_XXS shard 00001-of-00007) may omit trailing alignment padding.
+        data_offset_ = file_size_;
     }
     std::uint64_t expected = 0;
     for (TensorInfo& info : tensors_) {

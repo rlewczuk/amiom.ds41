@@ -315,6 +315,8 @@ struct DeviceBackend::Impl {
     std::unique_ptr<DsparkAdaptiveGate> dspark_gate;
     Tensor dspark_prefill_taps_dev;
     Tensor dspark_decode_taps_dev;
+    Tensor prefill_logits_dev;
+    std::uint64_t next_prefill_step_id = 1;
 
     // Host staging buffers (preallocated once at startup).
     std::vector<std::uint16_t> logits_bf16_host;
@@ -917,6 +919,9 @@ struct DeviceBackend::Impl {
             }
         }
 
+        prefill_logits_dev = create_device_tensor(
+            Shape({1u, static_cast<std::size_t>(args.vocab_size)}), DataType::BF16, *device_ptrs[0]);
+
         // Preallocate host staging and per-session state.
         const std::size_t max_logit_rows = static_cast<std::size_t>(graph_runner->config().decode_buckets.back());
         logits_bf16_host.resize(max_logit_rows * static_cast<std::size_t>(args.vocab_size), 0);
@@ -1222,7 +1227,7 @@ void DeviceBackend::reset(std::int32_t session) {
     st.write_pending = false;
     st.last_greedy = true;
     st.picks = Picks{};
-    st.picks.dspark_gate_reason = impl_->last_dspark_gate_reason;
+    st.picks.dspark_gate_reason = impl_->dspark_enabled ? "Enabled" : "DisabledByConfig";
 }
 
 std::int64_t DeviceBackend::position(std::int32_t session) const { return impl_->session_state(session).position; }
@@ -1246,43 +1251,56 @@ void DeviceBackend::prefill(std::int32_t session, std::span<const std::int32_t> 
     impl_->commit_ready_loads();
 
     const std::int64_t start_pos = st.position;
-    ScheduledStep step;
-    step.is_chunk = true;
-    step.chunk_session = session;
-    step.chunk_first = start_pos;
-    step.chunk_rows = static_cast<std::int64_t>(ids.size());
-    step.full_from = start_pos + static_cast<std::int64_t>(full_from);
-    step.live_rows = static_cast<std::int32_t>(ids.size());
-    step.bucket_rows = select_graph_bucket(
-        impl_->graph_runner->config().prefill_buckets,
-        static_cast<std::int32_t>(
-            std::min<std::int64_t>(ids.size(), impl_->graph_runner->config().prefill_buckets.back())));
-    step.chunk_bounds = impl_->sync_scheduler_session(session, start_pos);
+    (void)impl_->sync_scheduler_session(session, start_pos);
 
-    ExecuteStepOptions opts;
-    opts.engram = impl_->engram.get();
-    opts.compute_argmax = false;
-    opts.project_chunk_last_logit = true;
-    opts.complete_scheduler = false;
-    opts.ced_cfg = model::CedConfig{
+    const std::uint32_t max_chunk = static_cast<std::uint32_t>(impl_->graph_runner->config().prefill_buckets.back());
+    const model::PrefillInputs prefill_in{
+        .step_id_base = impl_->next_prefill_step_id,
+        .token_ids = ids,
+        .start_pos = start_pos,
+        .chunk_tokens = max_chunk,
+        .full_from_positions = {},
+        .debug = nullptr,
+    };
+    model::HeadOutputs head_out{};
+    head_out.logit_start_row = model::kLogitStartFromTail;
+    head_out.logit_row_count = 1u;
+    head_out.logits_rank0 = &impl_->prefill_logits_dev;
+    head_out.compute_argmax = false;
+
+    const model::CedConfig ced_cfg{
         .prefill_keep_tokens = impl_->prefill_keep_tokens,
-        .enable_ced = impl_->prefill_layer_skip && full_from > 0,
+        .enable_ced = impl_->prefill_layer_skip && (full_from > 0 || ids.size() > impl_->prefill_keep_tokens),
         .sweep_tokens = static_cast<std::uint32_t>(impl_->sweep_tokens),
         .dspark_tap_rows = 128u};
     Tensor tail_view;
+    Tensor* taps_out = nullptr;
     if (impl_->dspark_enabled) {
         const std::size_t tail_rows = std::min<std::size_t>(128u, ids.size());
         tail_view = impl_->dspark_prefill_taps_dev.view(
             0, Shape({tail_rows, 3 * static_cast<std::size_t>(impl_->args.dim)}), DataType::BF16);
-        opts.prefill_taps_out = &tail_view;
+        taps_out = &tail_view;
     }
 
-    const StepExecutionResult res = impl_->runner->execute_step(step, ids, *impl_->cold_hook, opts);
+    model::CedStats ced_stats{};
+    impl_->graph_runner->run_prefill(
+        *impl_->kv,
+        impl_->engram.get(),
+        *impl_->cold_hook,
+        nullptr,
+        session,
+        prefill_in,
+        head_out,
+        ced_cfg,
+        taps_out,
+        &ced_stats);
+    impl_->next_prefill_step_id +=
+        std::max<std::uint64_t>(1u, static_cast<std::uint64_t>(ced_stats.chunks_skipped) + ced_stats.chunks_full);
     impl_->cold_hook->end_step();
     const std::array<std::int32_t, 1> active{session};
     impl_->attribute_hook_deltas(active);
 
-    impl_->copy_logits_rows_to_host(res.logits_rank0, 1);
+    impl_->copy_logits_rows_to_host(impl_->prefill_logits_dev, 1);
     bf16_row_to_f32(
         std::span<const std::uint16_t>(
             impl_->logits_bf16_host.data(), static_cast<std::size_t>(impl_->args.vocab_size)),
@@ -1291,6 +1309,7 @@ void DeviceBackend::prefill(std::int32_t session, std::span<const std::int32_t> 
     st.position += static_cast<std::int64_t>(ids.size());
     st.last_token = ids.back();
     st.has_row = true;
+    (void)impl_->sync_scheduler_session(session, st.position);
 
     if (impl_->dspark_enabled && impl_->dspark_rings) {
         if (prev_pos == 0) {
@@ -1444,7 +1463,9 @@ void DeviceBackend::window(std::span<const Part> parts) {
                 flat_tokens.push_back(tok);
             }
             const std::string reason_str = gate_reason_name(dec.reason);
-            st.picks.dspark_gate_reason = reason_str;
+            if (st.picks.dspark_gate_reason != "ConcurrencyAboveBreakEven") {
+                st.picks.dspark_gate_reason = reason_str;
+            }
             impl_->last_dspark_gate_reason = reason_str;
         }
 
@@ -1453,15 +1474,17 @@ void DeviceBackend::window(std::span<const Part> parts) {
         opts.engram = impl_->engram.get();
         opts.compute_argmax = false;
         opts.complete_scheduler = false;
-        opts.taps.l37_39_taps = &impl_->dspark_decode_taps_dev;
-        opts.taps.tap_start_row = 0;
-        opts.taps.tap_row_count = static_cast<std::uint32_t>(step.live_rows);
-        opts.taps.tap_dst_row = 0;
+        if (!plan.block_skip_all) {
+            opts.taps.l37_39_taps = &impl_->dspark_decode_taps_dev;
+            opts.taps.tap_start_row = 0;
+            opts.taps.tap_row_count = static_cast<std::uint32_t>(step.live_rows);
+            opts.taps.tap_dst_row = 0;
+        }
         const StepExecutionResult res = impl_->runner->execute_step(step, flat_tokens, *impl_->cold_hook, opts);
         impl_->cold_hook->end_step();
         impl_->attribute_hook_deltas(active_sessions);
 
-        if (impl_->dspark_rings) {
+        if (impl_->dspark_rings && !plan.block_skip_all) {
             std::vector<model::DsparkContextUpdate> ctx_updates;
             ctx_updates.reserve(gpu_parts.size());
             std::int32_t off = 0;

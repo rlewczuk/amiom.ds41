@@ -1186,4 +1186,49 @@ TEST_SUITE("device") {
         CHECK(extract_tokens(cold_on, "g_stoch") == extract_tokens(cold_off, "g_stoch"));
         CHECK(find_final(cold_on, "g_greedy").at("stats").at("dspark").at("draft_len").get<std::uint64_t>() > 0);
     }
+
+    TEST_CASE("device_engine_backend: multi-chunk prefill sweep exceeding max prefill bucket") {
+        TempDir dir;
+        const auto gguf_path = write_tiny_ds41_gguf(dir.root() / "tiny_sweep.gguf");
+
+        ConfigOptions opts;
+        opts.fake = false;
+        opts.model_env = gguf_path.string();
+        opts.host_model_env = "";
+        opts.engram_file_env = "";
+        Config cfg(opts);
+        cfg.apply_set("device.ids=[0]");
+        cfg.apply_set("context_length=256");
+        cfg.apply_set("prefill.chunk_tokens=64");
+        cfg.apply_set("prefill.sweep_tokens=128");
+        cfg.apply_set("prompt_cache.host.mib=64");
+        cfg.apply_drafter("off");
+        cfg.finish();
+
+        QuietNotices notices;
+        DeviceBackend backend(cfg, notices);
+        backend.load_initial_experts(true);
+
+        std::vector<std::int32_t> ids(128);
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            ids[i] = static_cast<std::int32_t>(10 + (i % 50));
+        }
+
+        // Single 128-token sweep (> prefill.chunk_tokens=64) must chunk internally without failing
+        // MultiSessionRunner bucket validation, and match two 64-token prefills.
+        backend.reset(0);
+        backend.prefill(0, ids, 0);
+        CHECK(backend.position(0) == 128);
+        std::array<std::int32_t, 1> sampled_sweep{};
+        backend.sample(std::array<SampleRow, 1>{SampleRow{.session = 0, .sampling = {}, .step = 0}}, sampled_sweep);
+
+        backend.reset(0);
+        backend.prefill(0, std::span(ids).first(64), 0);
+        backend.prefill(0, std::span(ids).subspan(64, 64), 0);
+        CHECK(backend.position(0) == 128);
+        std::array<std::int32_t, 1> sampled_split{};
+        backend.sample(std::array<SampleRow, 1>{SampleRow{.session = 0, .sampling = {}, .step = 0}}, sampled_split);
+
+        CHECK(sampled_sweep[0] == sampled_split[0]);
+    }
 }

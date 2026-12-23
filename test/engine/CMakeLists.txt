@@ -281,3 +281,23 @@ amiom_add_test(NAME model_engine_4gpu
                COMMAND test_engine_model_4gpu --test-suite=model
                LABEL model GPUS 4 LOCKS ram
                NEEDS AMIOM_MODEL AMIOM_DATA_DIR)
+
+# 4-GPU full-model quality, CED exactness, DSpark parity, and dual-model shared-engram acceptance test.
+# Run: scripts/device-run --all-gpus --ram -- ctest --test-dir build -R '^model_quality_acceptance$' --output-on-failure
+add_executable(test_model_quality_acceptance test_model_quality_acceptance.cpp)
+target_include_directories(test_model_quality_acceptance
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+)
+target_link_libraries(test_model_quality_acceptance
+    PRIVATE
+        amiom_test_main
+        amiom_engine_device
+)
+target_compile_definitions(test_model_quality_acceptance PRIVATE AMIOM_BIN="$<TARGET_FILE:amiom>")
+add_dependencies(test_model_quality_acceptance amiom)
+amiom_add_test(NAME model_quality_acceptance
+               COMMAND test_model_quality_acceptance --test-suite=model
+               LABEL model GPUS 4 LOCKS ram
+               NEEDS AMIOM_MODEL AMIOM_DATA_DIR)

@@ -78,6 +78,47 @@ def _score_ms(finals: list[dict[str, Any]]) -> float:
     return sum(float((f.get("timings") or {}).get("score_ms", 0.0) or 0.0) for f in finals)
 
 
+def _prefill_ms(finals: list[dict[str, Any]]) -> float:
+    return sum(float((f.get("timings") or {}).get("prefill_ms", 0.0) or 0.0) for f in finals)
+
+
+def _run_ced_arm(
+    opts: Any,
+    segments: dict[str, list[int]],
+    *,
+    use_prefix_prefill: bool,
+    tail_n: int = 64,
+    greedy_tokens: int = 16,
+) -> tuple[dict[str, list[Any]], list[dict[str, Any]], float, dict[str, list[int]], dict[str, Any] | None]:
+    greedy_out: dict[str, list[int]] = {}
+    prefill_finals: list[dict[str, Any]] = []
+    with EngineClient(opts) as client:
+        if use_prefix_prefill:
+            rows_out: dict[str, list[Any]] = {}
+            score_finals: list[dict[str, Any]] = []
+            for idx, (name, ids) in enumerate(segments.items()):
+                prefix_len = max(1, len(ids) - 1 - tail_n)
+                gen = client.generate(
+                    req_id=f"ced_greedy_{idx}",
+                    tokens=ids[:prefix_len],
+                    max_tokens=greedy_tokens,
+                    temperature=0.0,
+                    cache={"history_end": prefix_len},
+                )
+                prefill_finals.append(gen["final"])
+                greedy_out[name] = [int(t["token"]) for t in gen.get("tokens") or []]
+                res = client.score(req_id=f"ced_score_{idx}", tokens=ids, start=prefix_len)
+                score_finals.append(res["final"])
+                rows_out[name] = [r for r in res["rows"] if r.pos >= prefix_len]
+            rows = rows_out
+            ms = _prefill_ms(prefill_finals) or _score_ms(score_finals)
+        else:
+            rows, score_finals = score_segments(client, segments)
+            ms = _score_ms(score_finals)
+        ledger = client.memory_ledger
+    return rows, score_finals, ms, greedy_out, ledger
+
+
 def run_ced(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     if args.ids:
         segments = load_ids_json(args.ids)
@@ -85,26 +126,29 @@ def run_ced(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
         n = max(4, int(args.prompt_len))
         segments = {"ced_prompt": [0] + [65 + (i % 26) for i in range(n - 1)]}
 
+    exact_keep = int(args.exact_keep)
+    opt_in_keep = int(args.opt_in_keep)
+    use_prefix_prefill = any(len(ids) > exact_keep for ids in segments.values())
+
     # 1. Full 40-layer control
     opts_full = engine_options_from_args(args, extra_sets=["prefill.layer_skip=false"])
-    with EngineClient(opts_full) as c_full:
-        full_rows, full_finals = score_segments(c_full, segments)
-        memory_ledger = c_full.memory_ledger
-    full_ms = _score_ms(full_finals)
+    full_rows, _, full_ms, full_greedy, memory_ledger = _run_ced_arm(
+        opts_full, segments, use_prefix_prefill=use_prefix_prefill
+    )
 
     # 2. Exact CED (default keep_tokens=2560)
     opts_exact = engine_options_from_args(args, extra_sets=["prefill.layer_skip=true"])
-    opts_exact.prefill_keep_tokens = int(args.exact_keep)
-    with EngineClient(opts_exact) as c_exact:
-        exact_rows, exact_finals = score_segments(c_exact, segments)
-    exact_ms = _score_ms(exact_finals)
+    opts_exact.prefill_keep_tokens = exact_keep
+    exact_rows, _, exact_ms, exact_greedy, _ = _run_ced_arm(
+        opts_exact, segments, use_prefix_prefill=use_prefix_prefill
+    )
 
     # 3. Opt-in CED (default keep_tokens=140)
     opts_opt = engine_options_from_args(args, extra_sets=["prefill.layer_skip=true"])
-    opts_opt.prefill_keep_tokens = int(args.opt_in_keep)
-    with EngineClient(opts_opt) as c_opt:
-        opt_rows, opt_finals = score_segments(c_opt, segments)
-    opt_ms = _score_ms(opt_finals)
+    opts_opt.prefill_keep_tokens = opt_in_keep
+    opt_rows, _, opt_ms, opt_greedy, _ = _run_ced_arm(
+        opts_opt, segments, use_prefix_prefill=use_prefix_prefill
+    )
 
     full_map = rows_by_pos(full_rows)
     exact_comp = compare(full_map, rows_by_pos(exact_rows))
@@ -112,15 +156,23 @@ def run_ced(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
 
     speedup_140 = (full_ms / opt_ms) if opt_ms > 0 else 1.0
     checks, failures = evaluate_quality_gates(exact_comp, max_kl=args.max_exact_kl, prefix="exact_")
+    greedy_match = (exact_greedy == full_greedy) if use_prefix_prefill else True
+    if use_prefix_prefill:
+        checks["exact_greedy_match"] = greedy_match
+        if not greedy_match:
+            failures.append(f"exact CED greedy mismatch: exact={exact_greedy} != full={full_greedy}")
     passed = len(failures) == 0
 
     return {
         "passed": passed,
         "metrics": {
-            "exact_keep_tokens": int(args.exact_keep),
-            "opt_in_keep_tokens": int(args.opt_in_keep),
+            "exact_keep_tokens": exact_keep,
+            "opt_in_keep_tokens": opt_in_keep,
+            "use_prefix_prefill": use_prefix_prefill,
             "exact_vs_full": exact_comp,
             "opt_in_vs_full": opt_comp,
+            "exact_greedy_match": greedy_match,
+            "opt_in_greedy_match": (opt_greedy == full_greedy) if use_prefix_prefill else True,
             "full_score_ms": full_ms,
             "exact_score_ms": exact_ms,
             "opt_in_score_ms": opt_ms,

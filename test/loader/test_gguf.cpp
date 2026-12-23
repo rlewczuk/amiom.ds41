@@ -463,4 +463,30 @@ TEST_SUITE("host") {
             }
         }
     }
+
+    TEST_CASE("gguf: metadata-only shard with unaligned file size clamps data_offset to file_size") {
+        const TempDir dir;
+        const auto path = dir.root() / "meta-only-unaligned.gguf";
+        GgufWriter w;
+        w.add_string("general.architecture", "deepseek41");
+        w.add_string("general.name", "unaligned");
+        w.write(path);
+
+        // Trim any trailing alignment padding so the metadata-only shard ends right after the header
+        // (not a multiple of 32 bytes, matching Unsloth UD-IQ3_XXS shard 00001-of-00007).
+        std::vector<char> bytes = read_file(path);
+        const Reader before(path);
+        REQUIRE(before.tensors().empty());
+        // Strip trailing zero padding bytes down to an unaligned length (keep at least 1 byte below alignment).
+        while (!bytes.empty() && bytes.back() == '\0' && (bytes.size() % 32 == 0 || bytes.size() % 32 > 29)) {
+            bytes.pop_back();
+        }
+        REQUIRE(bytes.size() % 32 != 0);
+        update_file(path, bytes);
+
+        const Reader reader(path);
+        CHECK(reader.tensors().empty());
+        CHECK(reader.file_size() == bytes.size());
+        CHECK(reader.data_offset() <= reader.file_size());
+    }
 }

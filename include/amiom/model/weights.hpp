@@ -179,6 +179,8 @@ struct BackboneWeights {
     ModelArgs args;
     int world_size = 1;
     bool external_engram = false;
+    bool emulate_fp8_activations =
+        true;                         // true for native BF16/FP8 dense weights; false for GGML-quantized dense weights
     TokenEmbedding embed;             // host-only; saves 5.3 GB VRAM
     std::vector<RankWeights> ranks;   // [world_size] TP4-sharded dense/attn/shared/head weights
     ExpertSlotTable expert_slots;     // EP4 whole-expert local ownership + Placement descriptors

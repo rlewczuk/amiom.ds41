@@ -713,6 +713,19 @@ BackboneWeights load_backbone_weights(const GgufSet& gguf, std::vector<Device*> 
         }
     }
 
+    // Native 1214 models store dense attention/LM weights in BF16/FP8 and emulate FP8/FP4
+    // activation rounding; BF16-derived GGML quants (e.g. UD-IQ3_XXS with Q8_0/Q6_K dense
+    // weights) do not apply FP8/FP4 activation rounding in upstream llama.cpp.
+    {
+        const ShardTensor out_st = require_tensor(src, "output.weight");
+        bool has_ggml_dense = is_ggml_quant(out_st.info->type);
+        if (!has_ggml_dense && args.n_layers > 0) {
+            const ShardTensor qa_st = require_tensor(src, "blk.0.attn_q_a.weight");
+            has_ggml_dense = is_ggml_quant(qa_st.info->type);
+        }
+        bw.emulate_fp8_activations = !has_ggml_dense;
+    }
+
     const std::unordered_set<int> kv_sources(args.kv_source_layers.begin(), args.kv_source_layers.end());
     const std::unordered_set<int> idx_sources(args.index_source_layers.begin(), args.index_source_layers.end());
     const std::unordered_set<int> engram_layers(args.engram_layer_ids.begin(), args.engram_layer_ids.end());
