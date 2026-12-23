@@ -75,7 +75,7 @@ struct HysteresisPolicy::Impl {
     struct HostClassState {
         std::uint32_t slots = 0, floor = 0;
         std::uint64_t slot_bytes = 0;
-        std::uint32_t resident = 0, loading = 0;
+        std::uint32_t resident = 0, loading = 0, demoting = 0;
         std::vector<std::uint32_t> members;
     };
     struct Pending {
@@ -144,6 +144,7 @@ struct HysteresisPolicy::Impl {
     std::vector<std::uint32_t> picked_list;
     std::vector<std::uint32_t> commit_gc;
     std::vector<std::uint32_t> deferred_gc;
+    std::vector<std::uint8_t> inflight_cand;
 
     // Loaned capacity (VRAM-LOAN): [card][layer] slot counts, residents, and reserved free-slot promotions.
     std::vector<std::vector<std::int32_t>> loaned_slots;
@@ -397,6 +398,7 @@ struct HysteresisPolicy::Impl {
         picked_list.clear();
         commit_gc.clear();
         deferred_gc.clear();
+        inflight_cand.assign(records, 0);
         if (!budgets.host.classes.empty()) {
             if (budgets.host.record_class.size() != records) {
                 throw std::invalid_argument(
@@ -600,15 +602,56 @@ struct HysteresisPolicy::Impl {
         return true;
     }
 
+    std::int64_t free_host_slots(const HostClassState& cls) const {
+        return static_cast<std::int64_t>(cls.slots) - cls.resident - cls.loading - cls.demoting;
+    }
+
+    bool will_demote(std::uint16_t l, const Victim& victim) const {
+        return cfg.d2h_demote_unique_victim && victim.expert >= 0 && has_host() &&
+               host_state[index(l, victim.expert)] != host_resident;
+    }
+
+    bool prepare_demotion(std::uint16_t l, Expert candidate, const Victim& victim, Decisions& out) {
+        if (!will_demote(l, victim)) {
+            return true;
+        }
+        const std::uint32_t vrec = static_cast<std::uint32_t>(index(l, victim.expert));
+        const std::uint8_t ci = class_of(vrec);
+        HostClassState& cls = classes[ci];
+        const std::int64_t free = free_host_slots(cls);
+        if (free >= static_cast<std::int64_t>(cls.floor) + 1) {
+            return true;
+        }
+        if (free < static_cast<std::int64_t>(cls.floor)) {
+            return false;
+        }
+        const std::uint32_t cand_rec = static_cast<std::uint32_t>(index(l, candidate));
+        int host_victim = find_host_victim(ci, cand_rec, true);
+        if (host_victim < 0) {
+            host_victim = find_host_victim(ci, cand_rec, false);
+        }
+        if (host_victim < 0) {
+            return false;
+        }
+        const auto hr = static_cast<std::uint32_t>(host_victim);
+        out.host_evict.push_back({rec_layer(hr), rec_expert(hr)});
+        host_state[hr] = host_none;
+        --cls.resident;
+        remove_member(hr);
+        mark_rec(hr, mark_evicted);
+        return true;
+    }
+
     Promotion promote(std::uint16_t l, Expert candidate, const Victim& victim, bool loaned) {
         const std::uint32_t id = next_id++;
-        bool demote = false;
-        if (cfg.d2h_demote_unique_victim && victim.expert >= 0 && has_host()) {
-            demote = host_state[index(l, victim.expert)] != host_resident;
-        }
+        const bool demote = will_demote(l, victim);
         Promotion p{id, l, candidate, victim.expert, victim.card, demote, loaned};
         promotions[id] = {l, candidate, victim.expert, false, demote, loaned, victim.card};
         pending[l] = 1;
+        ++inflight_cand[index(l, candidate)];
+        if (demote) {
+            ++classes[class_of(static_cast<std::uint32_t>(index(l, victim.expert)))].demoting;
+        }
         if (loaned && victim.expert < 0 && victim.card < cards) {
             ++loaned_inflight[victim.card][l];
         }
@@ -639,13 +682,23 @@ struct HysteresisPolicy::Impl {
         }
         pending[p.layer] = 0;
         inflight.erase(std::find_if(inflight.begin(), inflight.end(), [&](const InFlight& f) { return f.id == r.id; }));
+        const std::uint32_t cand_rec = static_cast<std::uint32_t>(row + static_cast<std::size_t>(p.expert));
+        if (inflight_cand[cand_rec] > 0) {
+            --inflight_cand[cand_rec];
+        }
+        if (p.demote && p.replaces >= 0 && has_host()) {
+            const std::uint32_t vrec = static_cast<std::uint32_t>(row + static_cast<std::size_t>(p.replaces));
+            HostClassState& cls = classes[class_of(vrec)];
+            if (cls.demoting > 0) {
+                --cls.demoting;
+            }
+        }
         if (!done) {
             if (p.loaned && p.replaces < 0 && p.card < cards && loaned_inflight[p.card][p.layer] > 0) {
                 --loaned_inflight[p.card][p.layer];
             }
             return;
         }
-        const std::uint32_t cand_rec = static_cast<std::uint32_t>(row + static_cast<std::size_t>(p.expert));
         std::vector<Expert>& hl = hot_list[p.layer];
         if (p.loaned) {
             if (p.replaces >= 0) {
@@ -769,7 +822,7 @@ struct HysteresisPolicy::Impl {
             [&](std::uint32_t v) {
                 if (v == cand || host_state[v] != host_resident || (hot[v] != 0) != hot_duplicate ||
                     (hot_duplicate && loaned_resident[v] != 0) || host_tail[v] != 0 || is_pinned_rec(v) ||
-                    protected_rec(v) || marks[v] != 0) {
+                    protected_rec(v) || marks[v] != 0 || inflight_cand[v] != 0) {
                     return false;
                 }
                 return true;
@@ -797,7 +850,7 @@ struct HysteresisPolicy::Impl {
             HostClassState& cls = classes[ci];
             bool admit = false;
             for (;;) {
-                const std::int64_t free = static_cast<std::int64_t>(cls.slots) - cls.resident - cls.loading;
+                const std::int64_t free = free_host_slots(cls);
                 if (free >= static_cast<std::int64_t>(cls.floor) + 1) {
                     admit = true;
                     break;
@@ -1116,7 +1169,8 @@ Decisions HysteresisPolicy::tick(const Tick& tick) {
         bool decided = false;
         if (m.spare[l] != 0) {
             Impl::Victim victim;
-            if (m.choose_victim(l, victim) && m.passes(cand, static_cast<double>(victim.heat), false)) {
+            if (m.choose_victim(l, victim) && m.passes(cand, static_cast<double>(victim.heat), false) &&
+                m.prepare_demotion(l, static_cast<Expert>(best), victim, out)) {
                 out.promote.push_back(m.promote(l, static_cast<Expert>(best), victim, false));
                 decided = true;
             }

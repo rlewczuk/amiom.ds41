@@ -1800,4 +1800,328 @@ TEST_SUITE("live_policy") {
             }
         }
     }
+
+    TEST_CASE("exclusive full HostCache demotion evicts coldest non-duplicate resident and keeps floor") {
+        // 1 layer, 8 experts, 3 VRAM slots (2 initial Hot Experts e0=50, e1=10, 1 spare).
+        // HostCache: slots=5, floor=1 -> initial_warm fills 4 unique non-Hot experts (e2, e3, e4, e5), free == floor.
+        Small s = small("demote-full-unique", {50, 10, 8, 6, 4, 2, 0, 0});
+        add_host(s, /*slots=*/5, /*floor=*/1);
+        HysteresisConfig cfg;
+        cfg.exclusive_gc = true;
+        cfg.d2h_demote_unique_victim = true;
+        cfg.recency_protect_tokens = 0;
+        TieredConfig tiered;
+        tiered.tail_keep = 0;
+        HysteresisPolicy policy(s.strata, tiered, cfg);
+        const Placement out = policy.initial(s.budgets, s.profile, WarmStartConfig{});
+        REQUIRE(out.host_loads.size() == 4);
+        HostMirror mirror(s.budgets, out);
+        std::vector<Result> results = done_host(out);
+        land_host(mirror, results);
+        Decisions d = policy.tick({Phase::decode, 1, results, {}});
+        mirror.check(d, {});
+        mirror.apply(d);
+        REQUIRE(mirror.resident_count(0) == 4);
+        REQUIRE(mirror.state(mirror.rec(0, 1)) == HostMirror::none);
+        REQUIRE(mirror.state(mirror.rec(0, 2)) == HostMirror::resident);
+        REQUIRE(mirror.state(mirror.rec(0, 5)) == HostMirror::resident);
+
+        // Promote e2 (host resident) replacing unique VRAM victim e1 (heat 10 -> bar 26.5; e2 starts at 8, +20 -> 28).
+        policy.observe(decode_step(0, 2, 20).view());
+        d = policy.tick({Phase::decode, 1, {}, {}});
+        mirror.check(d, {});
+        REQUIRE(d.promote.size() == 1);
+        CHECK(d.promote[0].expert == 2);
+        CHECK(d.promote[0].replaces == 1);
+        CHECK(d.promote[0].demote_victim_d2h);
+        // Must pre-evict coldest non-duplicate resident e5 (heat 2) so free becomes floor + 1 = 2.
+        CHECK(d.host_evict == std::vector<ExpertRef>{{0, 5}});
+        mirror.apply(d);
+        CHECK(mirror.resident_count(0) == 3);
+
+        // Commit promotion: e1 lands in HostCache via D2H, e2's duplicate is GC'd on the commit tick.
+        mirror.d2h_copy({0, 1});
+        d = policy.tick(
+            {Phase::decode, 1, std::vector<Result>{{d.promote[0].id, Result::Status::done, 0, 0, 0, 0}}, {}});
+        mirror.check(d, {});
+        CHECK(d.host_evict == std::vector<ExpertRef>{{0, 2}});
+        mirror.apply(d);
+        CHECK(mirror.resident_count(0) == 3);
+        CHECK(mirror.state(mirror.rec(0, 1)) == HostMirror::resident);
+        CHECK(mirror.state(mirror.rec(0, 2)) == HostMirror::none);
+    }
+
+    TEST_CASE("full HostCache demotion prefers hot duplicate over colder non-duplicate") {
+        // initial() does not skip Hot Experts, so with slots=5, floor=1 it fills e0(50), e1(10), e2(8), e3(6).
+        // Use exclusive_gc=false so e0 remains a non-tail hot duplicate in HostCache while e4(2) is not resident.
+        // Promote e2 replacing e1? Wait: e1 is resident in HostCache here, so make e1's host load fail so e1 is
+        // unique in VRAM, while e0 is a hot duplicate (heat 50) and e3 (heat 6) is a colder non-duplicate.
+        Small s = small("demote-dup-first", {50, 10, 8, 6, 4, 2, 0, 0});
+        add_host(s, /*slots=*/4, /*floor=*/1);  // slots - floor = 3: fills e0(50), e1(10), e2(8) -> fail e1, admit e3
+        HysteresisConfig cfg;
+        cfg.exclusive_gc = false;
+        cfg.d2h_demote_unique_victim = true;
+        cfg.recency_protect_tokens = 0;
+        TieredConfig tiered;
+        tiered.tail_keep = 0;
+        HysteresisPolicy policy(s.strata, tiered, cfg);
+        const Placement out = policy.initial(s.budgets, s.profile);
+        REQUIRE(out.host_loads.size() == 3);
+        HostMirror mirror(s.budgets, out);
+        // Fail e1's host load so e1 is unique in VRAM; e0 (hot duplicate, heat 50) and e2 (non-dup, heat 8) land.
+        std::vector<Result> results = done_host(out, {{0, 1}});
+        land_host(mirror, results);
+        Decisions d = policy.tick({Phase::decode, 1, results, {}});
+        mirror.check(d, {});
+        mirror.apply(d);
+        REQUIRE(mirror.resident_count(0) == 2);
+
+        // Admit e3 (cold non-dup, heat 1) as a transient to fill HostCache back to slots - floor = 3.
+        policy.observe(decode_step(0, 3, 1).view());
+        const std::vector<ExpertRef> transients{{0, 3}};
+        d = policy.tick({Phase::decode, 1, {}, {}, transients, {}});
+        mirror.check(d, transients);
+        REQUIRE(d.admit == transients);
+        mirror.apply(d);
+        REQUIRE(mirror.resident_count(0) == 3);
+        REQUIRE(mirror.state(mirror.rec(0, 0)) == HostMirror::resident);  // hot duplicate (heat 50)
+        REQUIRE(mirror.state(mirror.rec(0, 3)) == HostMirror::resident);  // non-duplicate (heat 7)
+        REQUIRE(mirror.state(mirror.rec(0, 1)) == HostMirror::none);      // unique VRAM victim
+
+        // Promote e2 (heat 8 + 20 = 28 > 26.5) replacing unique VRAM victim e1:
+        // must evict hot duplicate e0 (heat 50) rather than colder non-duplicate e3 (heat 7).
+        policy.observe(decode_step(0, 2, 20).view());
+        d = policy.tick({Phase::decode, 1, {}, {}});
+        mirror.check(d, {});
+        REQUIRE(d.promote.size() == 1);
+        CHECK(d.promote[0].demote_victim_d2h);
+        CHECK(d.host_evict == std::vector<ExpertRef>{{0, 0}});
+        mirror.apply(d);
+    }
+
+    TEST_CASE("concurrent in-flight demotions reserve slots, gate admit_transients, and release on failure/cancel") {
+        // 3 layers x 8 experts, 2 initial Hot Experts per layer (e0=50, e1=10), 1 spare per layer.
+        // Shared HostClass: slots=7, floor=1 -> initial_warm fills 6 unique non-Hot experts (2 per layer), free==1.
+        Small s = many_layers("demote-concurrent", /*layers=*/3, /*slots=*/3);
+        s.budgets.host.classes = {{.slot_bytes = 4096, .slots = 7, .reserve_floor = 1}};
+        s.budgets.host.record_class.assign(std::size_t{3} * 8, 0);
+        HysteresisConfig cfg;
+        cfg.exclusive_gc = true;
+        cfg.d2h_demote_unique_victim = true;
+        cfg.recency_protect_tokens = 0;
+        TieredConfig tiered;
+        tiered.tail_keep = 0;
+        HysteresisPolicy policy(s.strata, tiered, cfg);
+        WarmStartConfig warm;
+        warm.uniform_slots = true;
+        const Placement out = policy.initial(s.budgets, s.profile, warm);
+        REQUIRE(out.host_loads.size() == 6);
+        HostMirror mirror(s.budgets, out);
+        std::vector<Result> results = done_host(out);
+        land_host(mirror, results);
+        Decisions d = policy.tick({Phase::decode, 1, results, {}});
+        mirror.check(d, {});
+        mirror.apply(d);
+        REQUIRE(mirror.resident_count(0) == 6);
+
+        // Pick one host-resident candidate on layer 0 and one on layer 1, then trigger both demoting promotions.
+        Expert c0 = -1, c1 = -1;
+        for (Expert e = 2; e < 8; ++e) {
+            if (c0 < 0 && mirror.state(mirror.rec(0, e)) == HostMirror::resident) {
+                c0 = e;
+            }
+            if (c1 < 0 && mirror.state(mirror.rec(1, e)) == HostMirror::resident) {
+                c1 = e;
+            }
+        }
+        REQUIRE(c0 >= 2);
+        REQUIRE(c1 >= 2);
+
+        policy.observe(decode_step(0, c0, 30).view());
+        policy.observe(decode_step(1, c1, 30).view());
+        d = policy.tick({Phase::decode, 1, {}, {}});
+        mirror.check(d, {});
+        REQUIRE(d.promote.size() == 2);
+        CHECK(d.promote[0].demote_victim_d2h);
+        CHECK(d.promote[1].demote_victim_d2h);
+        // Each concurrent demotion needs its own freed slot above floor: 2 evictions total, neither is c0 or c1.
+        REQUIRE(d.host_evict.size() == 2);
+        for (const ExpertRef& ev : d.host_evict) {
+            CHECK_FALSE((ev.layer == 0 && ev.expert == c0));
+            CHECK_FALSE((ev.layer == 1 && ev.expert == c1));
+        }
+        mirror.apply(d);
+        REQUIRE(mirror.resident_count(0) == 4);
+        const Promotion p0 = d.promote[0];
+        const Promotion p1 = d.promote[1];
+
+        // While both demotions are in flight (resident=4, demoting=2, slots=7, floor=1 -> free=1 == floor),
+        // a cold transient (heat 1) cannot be admitted for free and fails hysteresis against remaining residents
+        // once we warm remaining residents slightly, so it must be released instead of admitted.
+        Expert cold_tr = -1;
+        for (Expert e = 2; e < 8; ++e) {
+            if (mirror.state(mirror.rec(2, e)) == HostMirror::none) {
+                cold_tr = e;
+                break;
+            }
+        }
+        REQUIRE(cold_tr >= 2);
+        // Warm all remaining host residents on layer 2 (and any others) above 1 so cold_tr cannot evict them.
+        for (std::uint16_t l = 0; l < 3; ++l) {
+            for (Expert e = 2; e < 8; ++e) {
+                if (mirror.state(mirror.rec(l, e)) == HostMirror::resident) {
+                    policy.observe(decode_step(l, e, 5, 1, true).view());
+                }
+            }
+        }
+        policy.observe(decode_step(2, cold_tr, 1).view());
+        const std::vector<ExpertRef> transients{{2, cold_tr}};
+        d = policy.tick({Phase::decode, 1, {}, {}, transients, {}});
+        mirror.check(d, transients);
+        CHECK(d.admit.empty());
+        CHECK(d.release == transients);
+        mirror.apply(d);
+
+        // Complete p0 as failed and p1 as cancelled -> both demoting slots are released (free rises from 1 to 3).
+        // A subsequent demoting promotion on layer 2 must now succeed WITHOUT any host_evict.
+        policy.observe(decode_step(2, 7, 30).view());
+        d = policy.tick(
+            {Phase::decode,
+             1,
+             std::vector<Result>{
+                 {p0.id, Result::Status::failed, 0, 0, 0, 0},
+                 {p1.id, Result::Status::cancelled, 0, 0, 0, 0},
+             },
+             {}});
+        mirror.check(d, {});
+        REQUIRE(d.promote.size() == 1);
+        CHECK(d.promote[0].layer == 2);
+        CHECK(d.promote[0].demote_victim_d2h);
+        CHECK(d.host_evict.empty());
+        mirror.apply(d);
+    }
+
+    TEST_CASE("in-flight and same-tick queued promotion candidates are never evicted as host victims") {
+        // 2 layers x 8 experts, HostClass: slots=5, floor=1 -> 4 initial residents (2 per layer), free==1.
+        // Layer 0 promotes candidate c0; give all other host residents higher heat than c0 so c0 would be the
+        // coldest host resident if not protected by inflight_cand.
+        Small s = many_layers("demote-protect-inflight", /*layers=*/2, /*slots=*/3);
+        s.budgets.host.classes = {{.slot_bytes = 4096, .slots = 5, .reserve_floor = 1}};
+        s.budgets.host.record_class.assign(std::size_t{2} * 8, 0);
+        HysteresisConfig cfg;
+        cfg.exclusive_gc = true;
+        cfg.d2h_demote_unique_victim = true;
+        cfg.recency_protect_tokens = 0;
+        TieredConfig tiered;
+        tiered.tail_keep = 0;
+        HysteresisPolicy policy(s.strata, tiered, cfg);
+        WarmStartConfig warm;
+        warm.uniform_slots = true;
+        const Placement out = policy.initial(s.budgets, s.profile, warm);
+        REQUIRE(out.host_loads.size() == 4);
+        HostMirror mirror(s.budgets, out);
+        std::vector<Result> results = done_host(out);
+        land_host(mirror, results);
+        Decisions d = policy.tick({Phase::decode, 1, results, {}});
+        mirror.check(d, {});
+        mirror.apply(d);
+
+        std::vector<Expert> l0_res, l1_res;
+        for (Expert e = 2; e < 8; ++e) {
+            if (mirror.state(mirror.rec(0, e)) == HostMirror::resident) {
+                l0_res.push_back(e);
+            }
+            if (mirror.state(mirror.rec(1, e)) == HostMirror::resident) {
+                l1_res.push_back(e);
+            }
+        }
+        REQUIRE(l0_res.size() == 2);
+        REQUIRE(l1_res.size() == 2);
+        const Expert c0 = l0_res[0];
+        const Expert other0 = l0_res[1];
+        const Expert c1 = l1_res[0];
+        const Expert other1 = l1_res[1];
+
+        // Warm other0 and other1 above c0's promotion heat (30) while keeping c0 as the coldest resident!
+        // Use on_device=true for other0/other1 so they don't become candidates on layers 0/1.
+        policy.observe(decode_step(0, other0, 40, 1, true).view());
+        policy.observe(decode_step(1, other1, 45, 1, true).view());
+        policy.observe(decode_step(0, c0, 30).view());
+        policy.observe(decode_step(1, c1, 35).view());
+        d = policy.tick({Phase::decode, 1, {}, {}});
+        mirror.check(d, {});
+        REQUIRE(d.promote.size() == 2);
+        // Same-tick protection: layer 0 evicted other0 (heat 40, coldest non-c0? wait: c1 has heat 35 < 40!),
+        // and layer 1 must NOT evict c0 (heat 30) because c0 was queued in this tick!
+        // Note: on layer 0's turn, c1 is not yet queued, so give c1 heat 50 > other0(40) and other1(45)
+        // or simply assert c0 is never in d.host_evict.
+        for (const ExpertRef& ev : d.host_evict) {
+            CHECK_FALSE((ev.layer == 0 && ev.expert == c0));
+        }
+        mirror.apply(d);
+
+        // Next tick while c0 is still in flight: a very hot transient on layer 0 (heat 100) must NOT evict c0
+        // even though c0 (heat 30) is colder than every other remaining resident.
+        Expert hot_tr = -1;
+        for (Expert e = 2; e < 8; ++e) {
+            if (mirror.state(mirror.rec(0, e)) == HostMirror::none) {
+                hot_tr = e;
+                break;
+            }
+        }
+        REQUIRE(hot_tr >= 2);
+        policy.observe(decode_step(0, hot_tr, 100).view());
+        const std::vector<ExpertRef> transients{{0, hot_tr}};
+        d = policy.tick({Phase::decode, 1, {}, {}, transients, {}});
+        mirror.check(d, transients);
+        for (const ExpertRef& ev : d.host_evict) {
+            CHECK_FALSE((ev.layer == 0 && ev.expert == c0));
+        }
+        mirror.apply(d);
+    }
+
+    TEST_CASE("full HostCache demotion is deferred when all host residents are protected") {
+        // 1 layer, 8 experts, HostCache slots=3, floor=1 -> 2 unique non-Hot residents (e2, e3), free==1.
+        // Touch e3 so it is recency-protected (recency_protect_tokens=64); e2 is the promotion candidate itself.
+        // Neither resident is eligible for host_evict -> promotion must be deferred with zero host_evict.
+        Small s = small("demote-defer-protected", {50, 10, 8, 6, 0, 0, 0, 0});
+        add_host(s, /*slots=*/3, /*floor=*/1);
+        HysteresisConfig cfg;
+        cfg.exclusive_gc = true;
+        cfg.d2h_demote_unique_victim = true;
+        cfg.recency_protect_tokens = 64;
+        TieredConfig tiered;
+        tiered.tail_keep = 0;
+        HysteresisPolicy policy(s.strata, tiered, cfg);
+        const Placement out = policy.initial(s.budgets, s.profile, WarmStartConfig{});
+        REQUIRE(out.host_loads.size() == 2);
+        HostMirror mirror(s.budgets, out);
+        std::vector<Result> results = done_host(out);
+        land_host(mirror, results);
+        Decisions d = policy.tick({Phase::decode, 1, results, {}});
+        mirror.check(d, {});
+        mirror.apply(d);
+        REQUIRE(mirror.resident_count(0) == 2);
+
+        // Protect e3 with a decode touch, then warm e2 above e1's bar (clock advances by 21 < 64).
+        policy.observe(decode_step(0, 3, 1, 1, true).view());
+        policy.observe(decode_step(0, 2, 20).view());
+        d = policy.tick({Phase::decode, 1, {}, {}});
+        mirror.check(d, {});
+        CHECK(d.promote.empty());
+        CHECK(d.host_evict.empty());
+        mirror.apply(d);
+
+        // Age clock past 64 tokens without touching e3: now e3 is eligible and the demoting promotion fires.
+        policy.observe(decode_step(0, 7, 64, 1, true).view());
+        policy.observe(decode_step(0, 2, 1).view());
+        d = policy.tick({Phase::decode, 1, {}, {}});
+        mirror.check(d, {});
+        REQUIRE(d.promote.size() == 1);
+        CHECK(d.promote[0].expert == 2);
+        CHECK(d.promote[0].replaces == 1);
+        CHECK(d.promote[0].demote_victim_d2h);
+        CHECK(d.host_evict == std::vector<ExpertRef>{{0, 3}});
+        mirror.apply(d);
+    }
 }

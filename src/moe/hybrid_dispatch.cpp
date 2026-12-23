@@ -756,8 +756,8 @@ struct HybridColdExpertHook::Impl {
         };
         placement::Decisions decisions = policy->tick(tick);
         host_cache->check(decisions);
-        expert_cache->apply(decisions);
         host_cache->apply(decisions);
+        expert_cache->apply(decisions);
         const std::span<const float> heat = policy->heat();
         if (!heat.empty()) {
             host_cache->set_heat(heat);

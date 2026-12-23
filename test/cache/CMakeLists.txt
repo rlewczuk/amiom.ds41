@@ -13,6 +13,7 @@ target_link_libraries(test_expert_cache
     PRIVATE
         amiom_test_main
         amiom_cache
+        amiom_placement
         libamiom
 )
 

@@ -31,6 +31,9 @@
 #include "amiom/dtype.hpp"
 #include "amiom/hostcache/host_cache.hpp"
 #include "amiom/model/weights.hpp"
+#include "amiom/placement/hysteresis_policy.hpp"
+#include "amiom/placement/usage_profile.hpp"
+#include "amiom/placement/warm_start.hpp"
 #include "amiom/reader/reader.hpp"
 #include "amiom/shape.hpp"
 #include "amiom/tensor.hpp"
@@ -2094,6 +2097,169 @@ TEST_SUITE("host") {
             REQUIRE(hc1.has_value());
             CHECK((hfix.host_cache->flags(*hc1) & hostcache::HostCache::Flag::pinned) == 0);
             CHECK_FALSE(hfix.host_cache->find(0, 0).has_value());
+        }
+    }
+
+    TEST_CASE("HysteresisPolicy + HostCache + ExpertCache: full exclusive HostCache demotes with zero warnings") {
+        // 2 layers x 8 experts, 1 rank, 3 VRAM slots per layer (2 initial Hot Experts + 1 spare).
+        // HostCache: slots=8, reserve_floor=2 -> start_fill populates 6 unique non-Hot experts (3 per layer),
+        // leaving free_unpinned == reserve_floor and zero backup duplicates.
+        constexpr std::uint16_t kLayers = 2;
+        constexpr std::uint16_t kExperts = 8;
+        constexpr std::uint32_t kHostSlots = 8;
+        constexpr std::uint32_t kFloor = 2;
+        const std::array<std::size_t, 3> slices{4096, 4096, 4096};
+        const std::size_t total = slices[0] + slices[1] + slices[2];
+
+        HostCacheFixture hfix(kLayers, kExperts, slices, kHostSlots, kFloor);
+
+        const placement::UsageProfile profile = placement::UsageProfile::load({
+            .read_only = true,
+            .shipped_only = true,
+            .layers = kLayers,
+            .experts = kExperts,
+            .k = 1,
+        });
+
+        placement::Budgets budgets{};
+        budgets.layers = kLayers;
+        budgets.experts = kExperts;
+        budgets.picks = 1;
+        budgets.cards.push_back({3u * 10u * kLayers, std::vector<std::uint64_t>(kLayers, 10u)});
+        budgets.host.copies_feed_promotions = true;
+        budgets.host.bytes = static_cast<std::uint64_t>(kHostSlots) * total;
+        budgets.host.classes.push_back(placement::HostClass{total, kHostSlots, kFloor});
+        budgets.host.record_class.assign(std::size_t{kLayers} * kExperts, 0);
+
+        placement::StrataConfig strata{};
+        strata.heat_scale = 8.0;
+        placement::TieredConfig tiered{};
+        tiered.tail_keep = 0;  // zero backup duplicates
+        placement::HysteresisConfig hcfg{};
+        hcfg.exclusive_gc = true;
+        hcfg.d2h_demote_unique_victim = true;
+        hcfg.recency_protect_tokens = 0;
+
+        placement::HysteresisPolicy policy(strata, tiered, hcfg);
+        placement::WarmStartConfig warm{};
+        warm.uniform_slots = true;
+        const placement::Placement init = policy.initial(budgets, profile, warm);
+        REQUIRE(init.cards.size() == 1);
+        REQUIRE(init.cards[0].loads.size() == 4);  // 2 Hot Experts per layer
+        REQUIRE(init.host_loads.size() == kHostSlots - kFloor);
+
+        // Fill HostCache with the 6 unique non-Hot experts and wait for fill to finish.
+        hfix.host_cache->start_fill(init.host_loads, {});
+        hfix.host_cache->wait_fill();
+        auto hc_init_results = hfix.host_cache->commit_loads();
+        REQUIRE(hc_init_results.size() == kHostSlots - kFloor);
+
+        // Populate ExpertSlotTable with the 4 initial unique VRAM residents and distinct byte patterns.
+        model::ExpertSlotTable table = make_host_slot_table(1, kLayers, kExperts, /*slots=*/3, slices);
+        FakeSlotWriter writer;
+        for (int l = 0; l < kLayers; ++l) {
+            for (int s = 0; s < 3; ++s) {
+                writer.init_slot(0, l, s, slices);
+            }
+        }
+        std::array<std::int32_t, kLayers> next_slot{0, 0};
+        std::map<std::pair<int, int>, std::vector<std::byte>> initial_vram_bytes;
+        std::vector<placement::Result> init_results;
+        for (const placement::Promotion& load : init.cards[0].loads) {
+            const std::int32_t s = next_slot[load.layer]++;
+            table.map[static_cast<std::size_t>(load.layer) * kExperts + static_cast<std::size_t>(load.expert)] =
+                model::ExpertSlot{0, s};
+            table.pools[0][load.layer].expert_ids[static_cast<std::size_t>(s)] = load.expert;
+            const auto bytes =
+                make_pattern_bytes(total, static_cast<std::uint32_t>(100 + load.layer * 16 + load.expert));
+            writer.set_slot_bytes(0, load.layer, 0, s, {bytes.data(), slices[0]});
+            writer.set_slot_bytes(0, load.layer, 1, s, {bytes.data() + slices[0], slices[1]});
+            writer.set_slot_bytes(0, load.layer, 2, s, {bytes.data() + slices[0] + slices[1], slices[2]});
+            initial_vram_bytes[{load.layer, load.expert}] = bytes;
+            REQUIRE_FALSE(hfix.host_cache->find(load.layer, load.expert).has_value());
+            init_results.push_back({load.id, placement::Result::Status::done, 0, 0, 0, 0});
+        }
+        init_results.insert(init_results.end(), hc_init_results.begin(), hc_init_results.end());
+
+        std::vector<std::string> warnings;
+        PromotionPacingGate gate;
+        ExpertCacheConfig ecfg{};
+        ecfg.promotion_chunk_bytes = 4096;
+        ecfg.enable_d2h_demotion = true;
+        ecfg.copies_feed_promotions = true;
+        ecfg.gc_duplicates_on_commit = false;  // matches DeviceBackend: HysteresisPolicy owns exclusive_gc
+        ecfg.warn = [&](std::string_view code, std::string_view) { warnings.emplace_back(code); };
+
+        ExpertCache cache(table, writer, hfix.host_cache.get(), nullptr, gate, ecfg);
+
+        // Settle initial loads into policy.
+        {
+            const placement::Decisions d = policy.tick({placement::Phase::decode, 1, init_results, {}});
+            REQUIRE_NOTHROW(hfix.host_cache->check(d));
+            hfix.host_cache->apply(d);
+            cache.apply(d);
+            CHECK(d.promote.empty());
+        }
+
+        // Helper: pick one resident HostCache non-Hot candidate per layer and drive a concurrent 2-layer promotion.
+        const auto run_decode_step = [&](std::uint16_t layer, placement::Expert expert, std::uint32_t tokens) {
+            std::vector<placement::Expert> ex(tokens, expert);
+            std::vector<float> wt(tokens, 1.0f);
+            std::vector<std::uint8_t> on(tokens, 0);
+            policy.observe({1, placement::Phase::decode, 0, tokens, layer, ex, wt, on});
+        };
+
+        std::array<placement::Expert, kLayers> cand{-1, -1};
+        for (std::uint16_t l = 0; l < kLayers; ++l) {
+            for (placement::Expert e = 0; e < static_cast<placement::Expert>(kExperts); ++e) {
+                if (cache.slot(l, e).rank < 0 && hfix.host_cache->find(l, e).has_value()) {
+                    cand[l] = e;
+                    break;
+                }
+            }
+            REQUIRE(cand[l] >= 0);
+            run_decode_step(l, cand[l], 20);
+        }
+
+        // Tick 1: both layers emit demoting Promotions + 2 pre-evictions on the full exclusive HostCache.
+        const placement::Decisions d1 = policy.tick({placement::Phase::decode, 1, {}, {}});
+        REQUIRE(d1.promote.size() == 2);
+        CHECK(d1.promote[0].demote_victim_d2h);
+        CHECK(d1.promote[1].demote_victim_d2h);
+        CHECK(d1.host_evict.size() == 2);
+        REQUIRE_NOTHROW(hfix.host_cache->check(d1));
+        hfix.host_cache->apply(d1);
+        cache.apply(d1);
+
+        const auto res1 = wait_commit_results(cache, 2);
+        for (const placement::Result& r : res1) {
+            CHECK(r.status == placement::Result::Status::done);
+        }
+
+        // Tick 2: commit results into policy -> exclusive_gc reclaims promoted candidates' duplicates cleanly.
+        const placement::Decisions d2 = policy.tick({placement::Phase::decode, 1, res1, {}});
+        REQUIRE_NOTHROW(hfix.host_cache->check(d2));
+        hfix.host_cache->apply(d2);
+        cache.apply(d2);
+        CHECK(d2.host_evict.size() == 2);
+
+        CHECK(warnings.empty());
+        CHECK(cache.stats().failed == 0);
+        CHECK(cache.stats().ssd_promotion_bytes == 0);
+        CHECK(cache.stats().d2h_demotion_bytes == 2u * total);
+        CHECK(cache.stats().from_host == 2);
+
+        // Both demoted victims must be non-duplicate HostCache residents with byte-exact VRAM contents.
+        for (const placement::Promotion& p : d1.promote) {
+            REQUIRE(p.replaces >= 0);
+            CHECK(cache.slot(p.layer, p.expert).rank == 0);
+            CHECK(cache.slot(p.layer, p.replaces).rank == -1);
+            const auto demoted = hfix.host_cache->find(p.layer, p.replaces);
+            REQUIRE(demoted.has_value());
+            CHECK(hfix.host_cache->state(*demoted) == hostcache::HostCache::State::resident);
+            CHECK((hfix.host_cache->flags(*demoted) & hostcache::HostCache::Flag::duplicate) == 0);
+            const auto& want = initial_vram_bytes.at({p.layer, p.replaces});
+            CHECK(std::equal(want.begin(), want.end(), demoted->data));
         }
     }
 }
