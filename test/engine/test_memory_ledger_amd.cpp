@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -872,5 +873,116 @@ TEST_SUITE("memory_amd") {
         CHECK(vm_sa_q8.drafter < vm_sa_bf16.drafter);
         CHECK(vm_sa_bf16.graphs_per_card >= vm_emb.graphs_per_card);
         CHECK_NOTHROW(split_vram({.model = vm_sa_bf16}));
+    }
+
+    TEST_CASE("apply_cache_budget: auto, narrowed 4-card 1214 ctx=131072, zero budget, and overflow safety") {
+        const auto ceil_2m = [](std::uint64_t b) { return (b + kPage - 1) / kPage * kPage; };
+        const VramModel vm_on = amiom::models::deepseek::vram_ledger();
+        const VramLedger vram_on = split_vram({.model = vm_on});
+        VramModel vm_off = vm_on;
+        vm_off.drafter = 0;
+        const VramLedger vram_off = split_vram({.model = vm_off});
+
+        SUBCASE("auto (nullopt) leaves VramLedger unchanged") {
+            const VramLedger eff = apply_cache_budget(vram_off, vm_off.cards, std::nullopt);
+            CHECK(eff.usable == vram_off.usable);
+            CHECK(eff.expert_cache == vram_off.expert_cache);
+            CHECK(eff.card_expert_cache == vram_off.card_expert_cache);
+            REQUIRE(eff.entries.size() == vram_off.entries.size());
+            for (std::size_t i = 0; i < vram_off.entries.size(); ++i) {
+                CHECK(eff.entries[i].name == vram_off.entries[i].name);
+                CHECK(eff.entries[i].bytes == vram_off.entries[i].bytes);
+                CHECK(eff.entries[i].kind == vram_off.entries[i].kind);
+            }
+        }
+
+        SUBCASE(
+            "narrowed cache.budget_mib on 4-card 1214 MXFP4 at ctx=131072 expands host_ledger for exclusive "
+            "residency") {
+            const std::uint64_t pinned_mib = vram_on.card_expert_cache >> 20;
+            const VramLedger eff = apply_cache_budget(vram_off, vm_off.cards, pinned_mib);
+            CHECK(eff.usable == vram_off.usable);
+            CHECK(eff.entries.size() == vram_off.entries.size());
+            CHECK(eff.card_expert_cache == pinned_mib * kMiB);
+            CHECK(eff.expert_cache == 4 * pinned_mib * kMiB);
+            CHECK(eff.expert_cache < vram_off.expert_cache);
+
+            auto make_ctx131k = [&](std::uint64_t vram_ec) {
+                LedgerInputs in = amd_host(kMxfp4Slot, kCap);
+                in.sessions = 1;
+                in.context_length = 131'072;
+                in.prompt_cache_bytes = 0;
+                in.cards = 4;
+                in.register_with_hip = true;
+                in.engram_heap_cache = true;
+                in.routed_expert_bytes = kMxfp4Routed;
+                in.vram_expert_cache = vram_ec;
+                return in;
+            };
+
+            const auto zero_scratch = [](int) -> std::uint64_t { return 0; };
+
+            // Sizing with effective budget expands host_ledger to cover displaced VRAM bytes.
+            LedgerInputs in_eff = make_ctx131k(eff.expert_cache);
+            const MemoryLedger swept_eff = resolve_sweep(std::nullopt, in_eff, zero_scratch, shipped(), true);
+            in_eff.sweep_tokens = swept_eff.sweep_tokens;
+            const auto [hl_eff, pc_eff] =
+                resolve_prompt_cache(std::nullopt, in_eff, shipped(), swept_eff, vm_off.active_kv);
+            const std::uint64_t want_host = ceil_2m((kMxfp4Routed - eff.expert_cache) + 17 * kMxfp4Slot + 2 * kGiB);
+            CHECK(hl_eff.host.bytes == want_host);
+            CHECK(pc_eff.bytes == 2 * vm_off.active_kv);
+            CHECK_NOTHROW(check_exclusive_residency(eff, hl_eff, kMxfp4Routed));
+
+            // An unexpanded host_ledger (sized with unoverridden vram_off.expert_cache) fails exclusive residency.
+            LedgerInputs in_unexpanded = make_ctx131k(vram_off.expert_cache);
+            const MemoryLedger swept_unexpanded =
+                resolve_sweep(std::nullopt, in_unexpanded, zero_scratch, shipped(), true);
+            in_unexpanded.sweep_tokens = swept_unexpanded.sweep_tokens;
+            const auto [hl_unexpanded, pc_unexpanded] =
+                resolve_prompt_cache(std::nullopt, in_unexpanded, shipped(), swept_unexpanded, vm_off.active_kv);
+            (void)pc_unexpanded;
+            CHECK(hl_unexpanded.host.bytes < hl_eff.host.bytes);
+            CHECK_THROWS_AS(check_exclusive_residency(eff, hl_unexpanded, kMxfp4Routed), LedgerFailure);
+        }
+
+        SUBCASE(
+            "cache.budget_mib=0 on 4-card 1214 at 208 GiB cap fails exclusive residency reporting 0 B Expert Cache") {
+            const VramLedger eff = apply_cache_budget(vram_off, vm_off.cards, 0);
+            CHECK(eff.card_expert_cache == 0);
+            CHECK(eff.expert_cache == 0);
+            LedgerInputs in = amd_host(kMxfp4Slot, kCap);
+            in.sessions = 1;
+            in.context_length = 131'072;
+            in.prompt_cache_bytes = 0;
+            in.cards = 4;
+            in.register_with_hip = true;
+            in.engram_heap_cache = true;
+            in.routed_expert_bytes = kMxfp4Routed;
+            in.vram_expert_cache = eff.expert_cache;
+            const MemoryLedger hl = split_memory(in, shipped());
+            try {
+                check_exclusive_residency(eff, hl, kMxfp4Routed);
+                FAIL("expected LedgerFailure for cache.budget_mib=0 on 4-card 1214");
+            } catch (const LedgerFailure& f) {
+                const std::string s = f.what();
+                CHECK(s.find("Expert Cache's 0 B") != std::string::npos);
+                CHECK(s.find("exclusive residency") != std::string::npos);
+            }
+        }
+
+        SUBCASE("cards == 0 and large cache.budget_mib saturate without overflow") {
+            const VramLedger zero_cards = apply_cache_budget(vram_off, 0, 1024);
+            CHECK(zero_cards.expert_cache == 0);
+            CHECK(zero_cards.card_expert_cache == 0);
+
+            constexpr std::uint64_t kHugeMiB = std::numeric_limits<std::uint64_t>::max();
+            const VramLedger huge = apply_cache_budget(vram_off, 4, kHugeMiB);
+            CHECK(huge.card_expert_cache == std::numeric_limits<std::uint64_t>::max());
+            CHECK(huge.expert_cache == std::numeric_limits<std::uint64_t>::max());
+
+            // check_exclusive_residency must not wrap uint64_t when expert_cache is UINT64_MAX.
+            const MemoryLedger hl = split_memory(amd_host(kMxfp4Slot, kCap), shipped());
+            CHECK_NOTHROW(check_exclusive_residency(huge, hl, kMxfp4Routed));
+        }
     }
 }

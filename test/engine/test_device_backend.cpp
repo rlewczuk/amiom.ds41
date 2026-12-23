@@ -1143,9 +1143,18 @@ TEST_SUITE("device") {
              "graph.min_decode_bucket=8",
              "sampling.min_p=0.05",
              "cache.budget_mib=" + std::to_string(budget_mib)});
+        bool saw_off_ledger = false;
         for (const json& e : err_off) {
+            if (e.at("type") == "memory_ledger" && e.contains("vram")) {
+                saw_off_ledger = true;
+                const auto& vram = e.at("vram");
+                CHECK(vram.at("usable").get<std::uint64_t>() == amiom::engine::kR9700PhysicalVramBytes);
+                CHECK(vram.at("card_expert_cache").get<std::uint64_t>() == (budget_mib << 20));
+                CHECK(vram.at("expert_cache").get<std::uint64_t>() == (budget_mib << 20));
+            }
             CHECK_FALSE((e.at("type") == "warning" && e.at("code") == "sampling_overridden"));
         }
+        REQUIRE(saw_off_ledger);
 
         const auto greedy_on = extract_tokens(out_on, "g_greedy");
         const auto greedy_off = extract_tokens(out_off, "g_greedy");
@@ -1180,8 +1189,21 @@ TEST_SUITE("device") {
              "graph.min_decode_bucket=8",
              "sampling.min_p=0.05",
              "cache.budget_mib=0"});
-        (void)cold_err_on;
-        (void)cold_err_off;
+        auto check_zero_budget_ledger = [](const std::vector<json>& err_lines) {
+            bool saw = false;
+            for (const json& e : err_lines) {
+                if (e.at("type") == "memory_ledger" && e.contains("vram")) {
+                    saw = true;
+                    const auto& vram = e.at("vram");
+                    CHECK(vram.at("usable").get<std::uint64_t>() == amiom::engine::kR9700PhysicalVramBytes);
+                    CHECK(vram.at("card_expert_cache").get<std::uint64_t>() == 0);
+                    CHECK(vram.at("expert_cache").get<std::uint64_t>() == 0);
+                }
+            }
+            REQUIRE(saw);
+        };
+        check_zero_budget_ledger(cold_err_on);
+        check_zero_budget_ledger(cold_err_off);
         CHECK(extract_tokens(cold_on, "g_greedy") == extract_tokens(cold_off, "g_greedy"));
         CHECK(extract_tokens(cold_on, "g_stoch") == extract_tokens(cold_off, "g_stoch"));
         CHECK(find_final(cold_on, "g_greedy").at("stats").at("dspark").at("draft_len").get<std::uint64_t>() > 0);

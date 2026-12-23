@@ -518,7 +518,8 @@ struct DeviceBackend::Impl {
                 .has_non_mxfp4_experts = has_non_mxfp4_experts,
                 .max_expert_slot_bytes = max_expert_slot_bytes});
         try {
-            vram_ledger = split_vram({.model = vm, .floor_bytes = 0});
+            vram_ledger =
+                apply_cache_budget(split_vram({.model = vm, .floor_bytes = 0}), vm.cards, cfg.cache_budget_mib());
         } catch (const LedgerFailure& f) {
             throw DeviceError(f.what());
         }
@@ -643,8 +644,6 @@ struct DeviceBackend::Impl {
             }
             policy = placement::make_policy(pcfg);
 
-            const std::uint64_t card_expert_budget =
-                cfg.cache_budget_mib() ? (*cfg.cache_budget_mib() << 20) : vram_ledger.card_expert_cache;
             placement::Budgets budgets{
                 .layers = static_cast<std::uint16_t>(args.n_layers),
                 .experts = static_cast<std::uint16_t>(args.n_routed_experts),
@@ -654,7 +653,8 @@ struct DeviceBackend::Impl {
                 .drives = {reader->drives().begin(), reader->drives().end()}};
             for (int r = 0; r < world_size; ++r) {
                 budgets.cards.push_back(
-                    placement::CardBudget{.cache_bytes = card_expert_budget, .slot_bytes = layer_slot_bytes});
+                    placement::CardBudget{
+                        .cache_bytes = vram_ledger.card_expert_cache, .slot_bytes = layer_slot_bytes});
             }
             const placement::WarmStartConfig wsc{
                 .pin_massive = is_full_1214, .uniform_slots = false, .keep_spare = !deterministic_exec};
@@ -676,9 +676,7 @@ struct DeviceBackend::Impl {
             if (!engram_path.empty()) {
                 wcfg.engram_file = engram_path;
             }
-            wcfg.vram_expert_budget_bytes = cfg.cache_budget_mib()
-                                                ? (*cfg.cache_budget_mib() << 20)
-                                                : static_cast<std::size_t>(vram_ledger.card_expert_cache);
+            wcfg.vram_expert_budget_bytes = static_cast<std::size_t>(vram_ledger.card_expert_cache);
             wcfg.enable_fp8_repack = true;
             wcfg.skip_expert_upload = true;
             wcfg.expert_pool_slots.resize(static_cast<std::size_t>(world_size));

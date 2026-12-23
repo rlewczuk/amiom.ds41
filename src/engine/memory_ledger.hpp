@@ -163,6 +163,9 @@ struct VramLedger {
 // Throws LedgerFailure (its ledger empty) when the fixed rows exceed the usable VRAM or the remainder is below
 // floor_bytes; the message starts "memory: vram <usable> B (<cards> cards): ".
 VramLedger split_vram(const VramLedgerInputs&);
+// Returns a copy of `vram` with card_expert_cache and expert_cache overridden from cache.budget_mib when set
+// (saturating against uint64_t overflow; 0 when cards == 0), leaving usable and entries intact.
+VramLedger apply_cache_budget(const VramLedger&, std::uint32_t cards, std::optional<std::uint64_t> cache_budget_mib);
 // Exclusive residency (no full-host mirror): the Expert Cache and the Host Cache's resident slots, Σ (slots −
 // reserve_floor) · slot_bytes over its classes (its bytes without classes), together hold every Routed Expert once.
 // Throws LedgerFailure (carrying `host`) when they fall short of routed_expert_bytes; the message starts as

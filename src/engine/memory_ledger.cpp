@@ -270,13 +270,34 @@ VramLedger split_vram(const VramLedgerInputs& in) {
     return l;
 }
 
+VramLedger apply_cache_budget(
+    const VramLedger& vram, std::uint32_t cards, std::optional<std::uint64_t> cache_budget_mib) {
+    if (!cache_budget_mib) {
+        return vram;
+    }
+    VramLedger out = vram;
+    if (cards == 0) {
+        out.card_expert_cache = 0;
+        out.expert_cache = 0;
+        return out;
+    }
+    constexpr std::uint64_t kMaxMiB = std::numeric_limits<std::uint64_t>::max() >> 20;
+    const std::uint64_t card_bytes =
+        *cache_budget_mib > kMaxMiB ? std::numeric_limits<std::uint64_t>::max() : (*cache_budget_mib << 20);
+    const unsigned __int128 total = static_cast<unsigned __int128>(card_bytes) * cards;
+    out.card_expert_cache = card_bytes;
+    out.expert_cache = total > std::numeric_limits<std::uint64_t>::max() ? std::numeric_limits<std::uint64_t>::max()
+                                                                         : static_cast<std::uint64_t>(total);
+    return out;
+}
+
 void check_exclusive_residency(const VramLedger& vram, const MemoryLedger& host, std::uint64_t routed_expert_bytes) {
     // The reserve-floor slots never hold a resident Host Variant (the Fill stops each class at slots − reserve_floor).
     std::uint64_t host_bytes = host.host.classes.empty() ? host.host.bytes : 0;
     for (const placement::HostClass& c : host.host.classes) {
         host_bytes += std::uint64_t{c.slots - std::min(c.slots, c.reserve_floor)} * c.slot_bytes;
     }
-    if (vram.expert_cache + host_bytes < routed_expert_bytes) {
+    if (static_cast<unsigned __int128>(vram.expert_cache) + host_bytes < routed_expert_bytes) {
         throw LedgerFailure(
             "memory: cap " + bytes_text(host.cap) + " (" + cap_source_name(host.cap_source) + "): the Expert Cache's " +
                 bytes_text(vram.expert_cache) + " and the Host Cache's " + bytes_text(host_bytes) +
