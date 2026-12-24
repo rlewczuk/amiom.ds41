@@ -350,19 +350,16 @@ TEST_SUITE("memory") {
     TEST_CASE("resolve_cap") {
         const std::uint64_t inf = std::numeric_limits<std::uint64_t>::max();
         using R = std::pair<std::uint64_t, CapSource>;
-        // Floor reserve: max(32 GiB, CmaFree + 8 GiB) = 32 GiB when CmaFree <= 24 GiB.
-        CHECK(resolve_cap(std::nullopt, {kCap, 210 * kGiB, 0}) == R{kCap, CapSource::rlimit_memlock});
-        CHECK(resolve_cap(std::nullopt, {kCap, kCap + 32 * kGiB, 0}) == R{kCap, CapSource::rlimit_memlock});
-        CHECK(resolve_cap(std::nullopt, {kCap, kCap + 32 * kGiB - 1, 0}) == R{kCap - 1, CapSource::mem_available});
-        CHECK(resolve_cap(std::nullopt, {inf, 64 * kGiB, 0}) == R{32 * kGiB, CapSource::mem_available});
-        CHECK(resolve_cap(std::nullopt, {inf, 31 * kGiB, 0}) == R{0, CapSource::mem_available});
-        // Linux 7.0 CMA on gpu3/gpu4: CmaFree = 26 GiB -> reserve = max(32 GiB, 34 GiB) = 34 GiB.
+        // "auto" reserves 24 GiB from MemAvailable (unpinned entries can use CMA and do not count against memlock).
+        CHECK(resolve_cap(std::nullopt, {kCap, 210 * kGiB, 0}) == R{186 * kGiB, CapSource::mem_available});
+        CHECK(resolve_cap(std::nullopt, {kCap, kCap + 24 * kGiB, 0}) == R{kCap, CapSource::mem_available});
+        CHECK(resolve_cap(std::nullopt, {kCap, kCap + 24 * kGiB - 1, 0}) == R{kCap - 1, CapSource::mem_available});
+        CHECK(resolve_cap(std::nullopt, {inf, 64 * kGiB, 0}) == R{40 * kGiB, CapSource::mem_available});
+        CHECK(resolve_cap(std::nullopt, {inf, 24 * kGiB, 0}) == R{0, CapSource::mem_available});
+        CHECK(resolve_cap(std::nullopt, {inf, 23 * kGiB, 0}) == R{0, CapSource::mem_available});
+        // gpu3/gpu4 (240 GiB MemAvailable, 26 GiB CmaFree, 208 GiB RLIMIT_MEMLOCK) -> 216 GiB total cap.
         CHECK(
-            resolve_cap(std::nullopt, {232 * kGiB, 240 * kGiB, 26 * kGiB}) == R{206 * kGiB, CapSource::mem_available});
-        // RLIMIT_MEMLOCK 208 GiB binds when CmaFree = 20 GiB (reserve = 32 GiB, available = 208 GiB).
-        CHECK(
-            resolve_cap(std::nullopt, {208 * kGiB, 240 * kGiB, 20 * kGiB}) == R{208 * kGiB, CapSource::rlimit_memlock});
-        CHECK(resolve_cap(std::nullopt, {inf, 40 * kGiB, 36 * kGiB}) == R{0, CapSource::mem_available});
+            resolve_cap(std::nullopt, {208 * kGiB, 240 * kGiB, 26 * kGiB}) == R{216 * kGiB, CapSource::mem_available});
         CHECK(resolve_cap(1'024, {8ULL << 20, 64 * kGiB, 0}) == R{1ULL << 30, CapSource::set});
         CHECK(resolve_cap(200'000, {kCap, 64 * kGiB, 0}) == R{200'000ULL << 20, CapSource::set});
         // The config key bounds a set cap below 2^44 MiB, so the shift to bytes cannot wrap.
@@ -371,6 +368,66 @@ TEST_SUITE("memory") {
         in.cap = 0;
         in.cap_source = CapSource::mem_available;
         CHECK_THROWS_AS(split_memory(in, shipped()), LedgerFailure);
+    }
+
+    TEST_CASE("resolve_non_cma_limit") {
+        const std::uint64_t inf = std::numeric_limits<std::uint64_t>::max();
+        CHECK(resolve_non_cma_limit({208 * kGiB, 240 * kGiB, 26 * kGiB}) == 198 * kGiB);
+        CHECK(resolve_non_cma_limit({208 * kGiB, 240 * kGiB, 0}) == 224 * kGiB);
+        CHECK(resolve_non_cma_limit({inf, 42 * kGiB, 26 * kGiB}) == 0);
+        CHECK(resolve_non_cma_limit({inf, 40 * kGiB, 26 * kGiB}) == 0);
+        CHECK(resolve_non_cma_limit({inf, 240 * kGiB, inf - kGiB}) == 0);
+    }
+
+    TEST_CASE("split_memory: pinned RLIMIT_MEMLOCK and non-CMA bounds") {
+        SUBCASE("rlimit_memlock_soft bounds pinned HostCache when HIP-registered, leaving cap slack unpinned") {
+            LedgerInputs in = mxfp4_at(216 * kGiB);
+            in.cards = 4;
+            in.register_with_hip = true;
+            in.rlimit_memlock_soft = 150 * kGiB;
+            const MemoryLedger l = split_memory(in, shipped());
+            CHECK(l.host.bytes == 150 * kGiB);
+            CHECK(l.region <= 150 * kGiB);
+            CHECK(by_name(l).at("kfd_svm_dma_tables") == 4 * (150 * kGiB) / 256);
+            CHECK(by_name(l).at("page_tables") == (150 * kGiB) / kThpPageTableUnits);
+            CHECK(total(l) < in.cap);
+
+            // Unpinned HostCache is not bounded by rlimit_memlock_soft.
+            in.register_with_hip = false;
+            const MemoryLedger unpinned = split_memory(in, shipped());
+            CHECK(unpinned.host.bytes > 200 * kGiB);
+        }
+        SUBCASE("non_cma_budget bounds pinned HostCache + kernel/hugetlb rows on 240 GiB / 26 GiB CMA") {
+            const MemoryLimits limits{
+                .rlimit_memlock_soft = 208 * kGiB, .mem_available = 240 * kGiB, .cma_free = 26 * kGiB};
+            const auto [cap, src] = resolve_cap(std::nullopt, limits);
+            LedgerInputs in = mxfp4_at(cap);
+            in.cap_source = src;
+            in.cards = 4;
+            in.register_with_hip = true;
+            in.rlimit_memlock_soft = limits.rlimit_memlock_soft;
+            in.non_cma_budget = resolve_non_cma_limit(limits);  // 198 GiB
+            const MemoryLedger l = split_memory(in, shipped());
+            CHECK(l.host.bytes == 208'112'975'872ULL);  // 99,236 × 2 MiB (193.82 GiB)
+            CHECK(l.host.bytes <= limits.rlimit_memlock_soft);
+            CHECK(l.region <= limits.rlimit_memlock_soft);
+            const auto m = by_name(l);
+            const std::uint64_t non_cma_used = l.host.bytes + m.at("kfd_svm_dma_tables") + m.at("page_tables") +
+                                               m.at("rocm_runtime_sysmem") + m.at("page_cache_slab");
+            CHECK(non_cma_used <= in.non_cma_budget);
+            CHECK(limits.mem_available - limits.cma_free - non_cma_used >= 16 * kGiB);
+        }
+        SUBCASE("low rlimit_memlock_soft or high CmaFree below reserve floors fails fast") {
+            LedgerInputs in = mxfp4_at(216 * kGiB);
+            in.cards = 4;
+            in.register_with_hip = true;
+            in.rlimit_memlock_soft = 100ULL << 20;  // < 17 * 18,800,640 B
+            CHECK_THROWS_AS(split_memory(in, shipped()), LedgerFailure);
+
+            in.rlimit_memlock_soft = 208 * kGiB;
+            in.non_cma_budget = 1 * kGiB;  // < rocm_runtime_sysmem + page_cache_slab
+            CHECK_THROWS_AS(split_memory(in, shipped()), LedgerFailure);
+        }
     }
 
     TEST_CASE("parse_meminfo_limits") {
@@ -556,6 +613,28 @@ TEST_SUITE("memory") {
             CHECK_FALSE(by_name(l).contains("prompt_cache_host"));
             CHECK(l.event() == without.event());
             CHECK_THROWS_AS(resolve_prompt_cache(1'024, in, shipped(), without), LedgerFailure);
+        }
+        SUBCASE("auto prompt cache sheds to 0 B rather than breaking exclusive residency") {
+            LedgerInputs in = mxfp4_at(200 * kGiB);
+            in.cards = 4;
+            in.register_with_hip = true;
+            const std::uint64_t routed = std::uint64_t{40} * 384 * kMxfp4Slot;
+            // Choose vram_expert_cache so `without` barely satisfies exclusive residency (< 1 GiB headroom).
+            const MemoryLedger probe = split_memory(in, shipped());
+            REQUIRE(probe.host.classes.size() == 1);
+            const std::uint64_t usable =
+                std::uint64_t{probe.host.classes[0].slots - probe.host.classes[0].reserve_floor} * kMxfp4Slot;
+            in.routed_expert_bytes = routed;
+            in.vram_expert_cache = routed - usable + 128 * kMiB;
+            const MemoryLedger without = split_memory(in, shipped());
+            VramLedger vram{};
+            vram.expert_cache = in.vram_expert_cache;
+            REQUIRE_NOTHROW(check_exclusive_residency(vram, without, routed));
+
+            const auto [l, host] = resolve_prompt_cache(std::nullopt, in, shipped(), without, 4 * kGiB);
+            CHECK(host.bytes == 0);
+            CHECK_FALSE(by_name(l).contains("prompt_cache_host"));
+            CHECK_NOTHROW(check_exclusive_residency(vram, l, routed));
         }
         SUBCASE("no entry without prompt_cache_bytes") {
             const MemoryLedger l = split_memory(column_a(), shipped());

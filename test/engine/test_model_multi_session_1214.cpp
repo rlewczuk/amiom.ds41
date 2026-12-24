@@ -82,8 +82,6 @@ EnvelopeResult run_envelope(
         model_path,
         "--engram-file",
         engram_path,
-        "--drafter",
-        "off",
         "--set",
         "device.ids=[0,1,2,3]",
         "--set",
@@ -92,8 +90,6 @@ EnvelopeResult run_envelope(
         "context_length=" + std::to_string(context_length),
         "--set",
         "prefill.chunk_tokens=2048",
-        "--set",
-        "memory.cap_mib=218000",
         "--set",
         "moe.host_fill=true"};
 
@@ -169,7 +165,16 @@ EnvelopeResult run_envelope(
 
 void verify_envelope(const EnvelopeResult& r, int expected_requests, bool require_engram) {
     REQUIRE(r.memory_ledger.is_object());
+    CHECK(r.memory_ledger.at("cap_source").get<std::string>() == "mem_available");
     CHECK(r.memory_ledger.at("vram").at("cards").get<int>() == 4);
+    bool saw_drafter = false;
+    for (const json& ve : r.memory_ledger.at("vram").at("entries")) {
+        if (ve.value("name", "") == "drafter") {
+            saw_drafter = true;
+            CHECK(ve.at("bytes").get<std::uint64_t>() == 0);
+        }
+    }
+    CHECK(saw_drafter);
     CHECK(r.memory_ledger.at("anonymous").get<std::uint64_t>() <= 247ULL * (1ULL << 30));
 
     REQUIRE(r.ready.is_object());

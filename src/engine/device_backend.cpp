@@ -502,32 +502,39 @@ struct DeviceBackend::Impl {
             }
         }
 
-        const VramModel vm = estimate_vram_model(
-            VramEstimateInputs{
-                .main_gguf = *main_gguf,
-                .standalone_drafter = standalone_drafter_reader.get(),
-                .args = args,
-                .dspark_cfg = dspark_cfg,
-                .cards = static_cast<std::uint32_t>(device_ids.size()),
-                .total_kv_sets = total_kv_sets,
-                .context_length = context_length,
-                .chunk_tokens = static_cast<int>(chunk_tokens),
-                .decode_max_rows = static_cast<int>(dspark_cfg.decode_buckets.back()),
-                .compact_kv = (kv_format_name != "bf16_debug"),
-                .enable_fp8_repack = true,
-                .has_non_mxfp4_experts = has_non_mxfp4_experts,
-                .max_expert_slot_bytes = max_expert_slot_bytes});
-        try {
-            vram_ledger =
-                apply_cache_budget(split_vram({.model = vm, .floor_bytes = 0}), vm.cards, cfg.cache_budget_mib());
-        } catch (const LedgerFailure& f) {
-            throw DeviceError(f.what());
+        const auto estimate_vm = [&](const DsparkGatingConfig& dcfg) {
+            return estimate_vram_model(
+                VramEstimateInputs{
+                    .main_gguf = *main_gguf,
+                    .standalone_drafter = standalone_drafter_reader.get(),
+                    .args = args,
+                    .dspark_cfg = dcfg,
+                    .cards = static_cast<std::uint32_t>(device_ids.size()),
+                    .total_kv_sets = total_kv_sets,
+                    .context_length = context_length,
+                    .chunk_tokens = static_cast<int>(chunk_tokens),
+                    .decode_max_rows = static_cast<int>(dcfg.decode_buckets.back()),
+                    .compact_kv = (kv_format_name != "bf16_debug"),
+                    .enable_fp8_repack = true,
+                    .has_non_mxfp4_experts = has_non_mxfp4_experts,
+                    .max_expert_slot_bytes = max_expert_slot_bytes});
+        };
+        const VramModel vm = estimate_vm(dspark_cfg);
+        const bool drafter_is_default =
+            cfg.source("drafter") == Source::default_value && dspark_cfg.mode == DsparkMode::Embedded;
+        std::optional<VramModel> vm_drafter_off;
+        if (drafter_is_default) {
+            DsparkGatingConfig off_cfg = dspark_cfg;
+            off_cfg.mode = DsparkMode::Off;
+            vm_drafter_off = estimate_vm(off_cfg);
         }
 
+        MemoryLimits mem_limits{};
         std::uint64_t host_cap = 0;
         CapSource cap_src = CapSource::set;
         try {
-            const auto [c, s] = resolve_cap(cfg.memory_cap_mib(), read_memory_limits());
+            mem_limits = read_memory_limits();
+            const auto [c, s] = resolve_cap(cfg.memory_cap_mib(), mem_limits);
             host_cap = c;
             cap_src = s;
         } catch (const std::exception& e) {
@@ -568,20 +575,23 @@ struct DeviceBackend::Impl {
             .cards = vm.cards,
             .register_with_hip = true,
             .engram_heap_cache = !args.engram_layer_ids.empty(),
-            .routed_expert_bytes = (is_full_1214 && vm.cards == 4) ? routed_expert_bytes : 0,
-            .vram_expert_cache = (is_full_1214 && vm.cards == 4) ? vram_ledger.expert_cache : 0};
+            .routed_expert_bytes = 0,
+            .vram_expert_cache = 0,
+            .rlimit_memlock_soft = mem_limits.rlimit_memlock_soft,
+            .non_cma_budget =
+                cfg.memory_cap_mib() ? std::numeric_limits<std::uint64_t>::max() : resolve_non_cma_limit(mem_limits)};
 
-        const auto emit_ledger = [&](const MemoryLedger& ml) {
+        const auto emit_ledger = [&](const MemoryLedger& ml, const VramLedger& vl) {
             json ev = ml.event();
             json vram_entries = json::array();
-            for (const auto& e : vram_ledger.entries) {
+            for (const auto& e : vl.entries) {
                 vram_entries.push_back({{"name", e.name}, {"bytes", e.bytes}, {"kind", e.kind}});
             }
             ev["vram"] = {
                 {"cards", vm.cards},
-                {"usable", vram_ledger.usable},
-                {"expert_cache", vram_ledger.expert_cache},
-                {"card_expert_cache", vram_ledger.card_expert_cache},
+                {"usable", vl.usable},
+                {"expert_cache", vl.expert_cache},
+                {"card_expert_cache", vl.card_expert_cache},
                 {"entries", std::move(vram_entries)}};
             notices.memory_ledger(ev);
         };
@@ -589,30 +599,38 @@ struct DeviceBackend::Impl {
         try {
             const auto& sw = cfg.value("prefill.sweep_tokens");
             const std::optional<int> set_sweep = sw.is_string() ? std::nullopt : std::optional<int>(sw.get<int>());
-            host_ledger = resolve_sweep(
-                set_sweep,
-                lin,
-                [this](int rows) { return host_form->scratch_bytes(rows); },
-                *profile,
-                !(deterministic_exec && running_sessions > 1));
+            ExclusiveLedgerPlan plan = plan_exclusive_ledgers(
+                ExclusiveLedgerPlanInputs{
+                    .vram_model = vm,
+                    .vram_model_drafter_off = vm_drafter_off,
+                    .vram_floor_bytes = 0,
+                    .cache_budget_mib = cfg.cache_budget_mib(),
+                    .host_inputs = std::move(lin),
+                    .set_sweep_tokens = set_sweep,
+                    .scratch_bytes = [this](int rows) { return host_form->scratch_bytes(rows); },
+                    .sweeps_run = !(deterministic_exec && running_sessions > 1),
+                    .prompt_cache_enabled = prompt_cache_wanted(cfg),
+                    .prompt_cache_host_mib = cfg.prompt_cache_host_mib(),
+                    .check_exclusive = (is_full_1214 && vm.cards == 4),
+                    .routed_expert_bytes = routed_expert_bytes,
+                    .drafter_is_default = drafter_is_default},
+                *profile);
+            vram_ledger = std::move(plan.vram);
+            host_ledger = std::move(plan.host);
             sweep_tokens = host_ledger.sweep_tokens;
-            lin.sweep_tokens = host_ledger.sweep_tokens;
-            lin.host_form_scratch = host_form->scratch_bytes(host_ledger.sweep_tokens);
-
             if (prompt_cache_wanted(cfg)) {
-                const std::uint64_t tp_dedup_active_kv = vm.cards > 0 ? (vm.active_kv / vm.cards) : vm.active_kv;
-                const PromptCacheLedger pcl =
-                    resolve_prompt_cache(cfg.prompt_cache_host_mib(), lin, *profile, host_ledger, tp_dedup_active_kv);
-                host_ledger = pcl.ledger;
-                prompt_cache_host_bytes = pcl.host.bytes;
-                prompt_cache_host_source = prompt_cache_source_name(pcl.host.source);
+                prompt_cache_host_bytes = plan.prompt_cache.bytes;
+                prompt_cache_host_source = prompt_cache_source_name(plan.prompt_cache.source);
             }
-            emit_ledger(host_ledger);
-            if (is_full_1214 && vm.cards == 4) {
-                check_exclusive_residency(vram_ledger, host_ledger, routed_expert_bytes);
+            if (plan.drafter_auto_disabled) {
+                dspark_cfg.mode = DsparkMode::Off;
+                notices.warning("drafter_auto_disabled", plan.drafter_notice);
             }
+            emit_ledger(host_ledger, vram_ledger);
         } catch (const LedgerFailure& f) {
-            emit_ledger(f.ledger);
+            if (!f.ledger.entries.empty()) {
+                emit_ledger(f.ledger, f.vram);
+            }
             throw DeviceError(f.what());
         }
 

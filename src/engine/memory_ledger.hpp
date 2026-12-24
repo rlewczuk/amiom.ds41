@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <istream>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <stdexcept>
@@ -34,10 +35,12 @@ enum class CapSource : std::uint8_t { rlimit_memlock, mem_available, set };
 // Pure /proc/meminfo parser (populates mem_available and cma_free, leaving rlimit_memlock_soft = 0).
 MemoryLimits parse_meminfo_limits(std::istream&);
 
-// memory.cap_mib: set (nullopt = "auto") gives cap_mib · 2^20; "auto" takes
-// min(RLIMIT_MEMLOCK soft, max(0, MemAvailable − max(32 GiB, CmaFree + 8 GiB))),
-// rlimit_memlock when that limit is the smaller or equal.
+// memory.cap_mib: set (nullopt = "auto") gives cap_mib · 2^20; "auto" reserves 24 GiB from MemAvailable
+// (max(0, MemAvailable − 24 GiB), CapSource::mem_available), leaving RLIMIT_MEMLOCK and non-CMA bounds to pinned
+// HostCache in split_memory.
 std::pair<std::uint64_t, CapSource> resolve_cap(std::optional<std::uint64_t> cap_mib, const MemoryLimits&);
+// Non-CMA RAM budget for pinned HostCache + kernel/hugetlb rows: max(0, MemAvailable − CmaFree − 16 GiB).
+std::uint64_t resolve_non_cma_limit(const MemoryLimits&);
 
 struct LedgerInputs {  // all plain numbers; the last three keep their defaults until HOST-CUTOVER
     std::uint64_t cap;
@@ -62,6 +65,8 @@ struct LedgerInputs {  // all plain numbers; the last three keep their defaults 
     bool engram_heap_cache = false;         // EngramStreamer heap RowCache: engram_allowance kind is "anonymous"
     std::uint64_t routed_expert_bytes = 0;  // >0: exclusive residency ceiling on HostCache
     std::uint64_t vram_expert_cache = 0;    // VRAM Expert Cache bytes subtracted from routed_expert_bytes
+    std::uint64_t rlimit_memlock_soft = std::numeric_limits<std::uint64_t>::max();  // pinned HostCache ceiling
+    std::uint64_t non_cma_budget = std::numeric_limits<std::uint64_t>::max();       // non-CMA RAM budget under auto
 };
 
 struct LedgerEntry {
@@ -88,10 +93,19 @@ inline constexpr std::uint64_t kThpPageTableUnits = 262'144;
 // host_bytes rounded up to 2 MiB, plus its page tables.
 std::uint64_t thp_cap_for(std::uint64_t host_bytes);
 
+struct VramLedger {
+    std::uint64_t usable = 0;             // cards x card_usable
+    std::vector<LedgerEntry> entries;     // the fixed rows, kind "vram", in VramModel's order
+    std::uint64_t expert_cache = 0;       // the remainder: the Expert Cache pool across the cards
+    std::uint64_t card_expert_cache = 0;  // expert_cache / cards: placement::CardBudget::cache_bytes as is
+};
+
 // The ledger that failed (no classes) and the startup message, which starts "memory: cap <cap> B (<source>): ".
 struct LedgerFailure : std::runtime_error {
-    LedgerFailure(const std::string& message, MemoryLedger l) : std::runtime_error(message), ledger(std::move(l)) {}
+    LedgerFailure(const std::string& message, MemoryLedger l, VramLedger v = {}) :
+        std::runtime_error(message), ledger(std::move(l)), vram(std::move(v)) {}
     MemoryLedger ledger;
+    VramLedger vram{};
 };
 
 // Throws LedgerFailure when the other entries exceed the cap, or the Host Cache is below Σ reserve_floor ·
@@ -154,12 +168,6 @@ struct VramLedgerInputs {
     VramModel model{};
     std::uint64_t floor_bytes = 0;  // the Expert Cache's per-layer floors (picks + spares + pins) x slot bytes
 };
-struct VramLedger {
-    std::uint64_t usable = 0;             // cards x card_usable
-    std::vector<LedgerEntry> entries;     // the fixed rows, kind "vram", in VramModel's order
-    std::uint64_t expert_cache = 0;       // the remainder: the Expert Cache pool across the cards
-    std::uint64_t card_expert_cache = 0;  // expert_cache / cards: placement::CardBudget::cache_bytes as is
-};
 // Throws LedgerFailure (its ledger empty) when the fixed rows exceed the usable VRAM or the remainder is below
 // floor_bytes; the message starts "memory: vram <usable> B (<cards> cards): ".
 VramLedger split_vram(const VramLedgerInputs&);
@@ -171,5 +179,35 @@ VramLedger apply_cache_budget(const VramLedger&, std::uint32_t cards, std::optio
 // Throws LedgerFailure (carrying `host`) when they fall short of routed_expert_bytes; the message starts as
 // split_memory's.
 void check_exclusive_residency(const VramLedger&, const MemoryLedger& host, std::uint64_t routed_expert_bytes);
+
+struct ExclusiveLedgerPlanInputs {
+    VramModel vram_model{};
+    std::optional<VramModel> vram_model_drafter_off{};  // supplied when drafter is default_value and Embedded
+    std::uint64_t vram_floor_bytes = 0;
+    std::optional<std::uint64_t> cache_budget_mib{};
+    LedgerInputs host_inputs{};
+    std::optional<int> set_sweep_tokens{};
+    std::function<std::uint64_t(int)> scratch_bytes{};
+    bool sweeps_run = true;
+    bool prompt_cache_enabled = true;
+    std::optional<std::uint64_t> prompt_cache_host_mib{};
+    bool check_exclusive = false;
+    std::uint64_t routed_expert_bytes = 0;
+    bool drafter_is_default = false;
+};
+
+struct ExclusiveLedgerPlan {
+    VramLedger vram;
+    MemoryLedger host;
+    PromptCacheHost prompt_cache{};
+    bool drafter_auto_disabled = false;
+    std::string drafter_notice;
+};
+
+// Plans VRAM + host ledgers (split_vram, apply_cache_budget, resolve_sweep, resolve_prompt_cache, and
+// check_exclusive_residency when check_exclusive is set). When drafter_is_default and vram_model_drafter_off is
+// supplied, a LedgerFailure with drafter enabled retries with vram_model_drafter_off and sets drafter_auto_disabled
+// and drafter_notice on success; explicit drafter settings rethrow LedgerFailure with actionable remediation.
+ExclusiveLedgerPlan plan_exclusive_ledgers(const ExclusiveLedgerPlanInputs&, const placement::UsageProfile&);
 
 }  // namespace amiom::engine

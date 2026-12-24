@@ -1020,4 +1020,157 @@ TEST_SUITE("memory_amd") {
         const std::uint64_t vram_hot_slots = vram_total_slots - vram_spares;
         CHECK(vram_hot_slots + host_usable >= kExperts);
     }
+
+    TEST_CASE("plan_exclusive_ledgers: 4x1M/8x500K/16x250K auto-defaults and default-only drafter fallback") {
+        // Full 1214 ModelArgs for 4-card VRAM estimation.
+        amiom::models::deepseek::ModelArgs a1214{};
+        a1214.dim = 5120;
+        a1214.n_layers = 40;
+        a1214.n_heads = 64;
+        a1214.head_dim = 512;
+        a1214.q_lora_rank = 1536;
+        a1214.o_groups = 16;
+        a1214.o_lora_rank = 256;
+        a1214.window_size = 128;
+        a1214.index_head_dim = 128;
+        a1214.index_topk = 2048;
+        a1214.candidate_block_size = 128;
+        a1214.candidate_topk_blocks = 64;
+        a1214.n_routed_experts = 384;
+        a1214.n_activated_experts = 6;
+        a1214.moe_inter_dim = 2304;
+        a1214.vocab_size = 129280;
+        a1214.hc_mult = 4;
+        a1214.rope_head_dim = 64;
+        a1214.engram_layer_ids = {1, 15};
+        a1214.compress_ratios.assign(40, 0);
+        for (int l = 1; l < 28; ++l) {
+            a1214.compress_ratios[static_cast<std::size_t>(l)] = 2;
+        }
+        for (int l = 28; l < 40; ++l) {
+            a1214.compress_ratios[static_cast<std::size_t>(l)] = 1;
+        }
+        a1214.kv_source_layers = {1, 10, 19, 28};
+        a1214.index_source_layers = {1, 10, 19, 28};
+
+        // gpu3/gpu4 idle limits: MemTotal=247 GiB, MemAvailable=240 GiB, CmaFree=26 GiB, RLIMIT_MEMLOCK=208 GiB.
+        const MemoryLimits limits{
+            .rlimit_memlock_soft = 208 * kGiB, .mem_available = 240 * kGiB, .cma_free = 26 * kGiB};
+        const auto [auto_cap, auto_src] = resolve_cap(std::nullopt, limits);
+        const std::uint64_t non_cma_budget = resolve_non_cma_limit(limits);
+
+        auto make_plan_inputs = [&](int sessions,
+                                    std::int64_t ctx,
+                                    std::uint64_t slot,
+                                    std::uint64_t routed,
+                                    bool has_non_mxfp4,
+                                    bool drafter_is_default) {
+            VramModel vm_on = amiom::models::deepseek::vram_ledger();
+            // Account for RoPE table growth at 250K/500K/1M context (~512 MiB/card at 1M, proportional to ctx).
+            const std::uint64_t extra_rope = ctx > 131'072 ? 4ULL * static_cast<std::uint64_t>(ctx - 131'072) * 512 : 0;
+            vm_on.dense_shared += extra_rope;
+            vm_on.active_kv = estimate_active_kv_vram_bytes(a1214, 4, sessions, ctx, 2048, true);
+            vm_on.graphs_per_card =
+                estimate_graphs_per_card_bytes(a1214, 4, ctx, sessions, 2048, 48, has_non_mxfp4, slot, true, 6144);
+            VramModel vm_off = vm_on;
+            vm_off.drafter = 0;
+
+            LedgerInputs lin = amd_host(slot, auto_cap);
+            lin.cap_source = auto_src;
+            lin.sessions = sessions;
+            lin.context_length = ctx;
+            lin.prompt_cache_bytes = 0;
+            lin.cards = 4;
+            lin.register_with_hip = true;
+            lin.engram_heap_cache = true;
+            lin.rlimit_memlock_soft = limits.rlimit_memlock_soft;
+            lin.non_cma_budget = non_cma_budget;
+
+            ExclusiveLedgerPlanInputs pin;
+            pin.vram_model = vm_on;
+            if (drafter_is_default) {
+                pin.vram_model_drafter_off = vm_off;
+            }
+            pin.host_inputs = std::move(lin);
+            pin.prompt_cache_enabled = true;
+            pin.check_exclusive = true;
+            pin.routed_expert_bytes = routed;
+            pin.drafter_is_default = drafter_is_default;
+            return pin;
+        };
+
+        struct Envelope {
+            const char* name;
+            int sessions;
+            std::int64_t ctx;
+        };
+        for (const Envelope& env :
+             {Envelope{"4x1m", 4, 1'048'576}, Envelope{"8x500k", 8, 524'288}, Envelope{"16x250k", 16, 262'144}}) {
+            CAPTURE(env.name);
+            // Default drafter=embedded auto-disables with diagnostic notice and satisfies exclusive residency.
+            const ExclusiveLedgerPlan plan = plan_exclusive_ledgers(
+                make_plan_inputs(env.sessions, env.ctx, kMxfp4Slot, kMxfp4Routed, false, true), shipped());
+            CHECK(plan.drafter_auto_disabled);
+            CHECK_FALSE(plan.drafter_notice.empty());
+            CHECK(by_name(plan.vram.entries).at("drafter") == 0);
+            CHECK_NOTHROW(check_exclusive_residency(plan.vram, plan.host, kMxfp4Routed));
+            CHECK(plan.host.region <= limits.rlimit_memlock_soft);
+            const auto hm = by_name(plan.host.entries);
+            const std::uint64_t non_cma_used = plan.host.host.bytes + hm.at("kfd_svm_dma_tables") +
+                                               hm.at("page_tables") + hm.at("rocm_runtime_sysmem") +
+                                               hm.at("page_cache_slab");
+            CHECK(limits.mem_available - limits.cma_free - non_cma_used >= 16 * kGiB);
+
+            // Explicit --drafter embedded fails fast with actionable LedgerFailure and populated VRAM ledger.
+            try {
+                (void)plan_exclusive_ledgers(
+                    make_plan_inputs(env.sessions, env.ctx, kMxfp4Slot, kMxfp4Routed, false, false), shipped());
+                FAIL("expected LedgerFailure for explicit --drafter embedded");
+            } catch (const LedgerFailure& f) {
+                const std::string s = f.what();
+                CHECK(s.find("exclusive residency") != std::string::npos);
+                CHECK(s.find("--drafter off") != std::string::npos);
+                const std::size_t first_cap = s.find("memory.cap_mib");
+                CHECK(first_cap != std::string::npos);
+                CHECK(s.find("memory.cap_mib", first_cap + 1) == std::string::npos);
+                CHECK_FALSE(f.vram.entries.empty());
+                CHECK(f.vram.usable > 0);
+                CHECK(f.vram.expert_cache > 0);
+                CHECK(by_name(f.vram.entries).at("drafter") > 0);
+            }
+        }
+
+        // Low host RAM failing split_memory after split_vram succeeds still attaches populated VRAM ledger.
+        {
+            ExclusiveLedgerPlanInputs low_ram = make_plan_inputs(4, 1'048'576, kMxfp4Slot, kMxfp4Routed, false, false);
+            low_ram.host_inputs.cap = 1 * kGiB;
+            try {
+                (void)plan_exclusive_ledgers(low_ram, shipped());
+                FAIL("expected LedgerFailure for low host cap");
+            } catch (const LedgerFailure& f) {
+                CHECK_FALSE(f.ledger.entries.empty());
+                CHECK_FALSE(f.vram.entries.empty());
+                CHECK(f.vram.usable > 0);
+                const std::string s = f.what();
+                CHECK(s.find("--drafter off") != std::string::npos);
+                const std::size_t first_cap = s.find("memory.cap_mib");
+                CHECK(first_cap != std::string::npos);
+                CHECK(s.find("memory.cap_mib", first_cap + 1) == std::string::npos);
+            }
+        }
+
+        // 1x131K MXFP4 and 4x1M UD-IQ3_XXS both keep default drafter=embedded enabled.
+        const ExclusiveLedgerPlan p_1x131k =
+            plan_exclusive_ledgers(make_plan_inputs(1, 131'072, kMxfp4Slot, kMxfp4Routed, false, true), shipped());
+        CHECK_FALSE(p_1x131k.drafter_auto_disabled);
+        CHECK(p_1x131k.drafter_notice.empty());
+        CHECK(by_name(p_1x131k.vram.entries).at("drafter") > 0);
+        CHECK_NOTHROW(check_exclusive_residency(p_1x131k.vram, p_1x131k.host, kMxfp4Routed));
+
+        const ExclusiveLedgerPlan p_iq3 =
+            plan_exclusive_ledgers(make_plan_inputs(4, 1'048'576, kIq3Slot, kIq3Routed, true, true), shipped());
+        CHECK_FALSE(p_iq3.drafter_auto_disabled);
+        CHECK(by_name(p_iq3.vram.entries).at("drafter") > 0);
+        CHECK_NOTHROW(check_exclusive_residency(p_iq3.vram, p_iq3.host, kIq3Routed));
+    }
 }

@@ -107,15 +107,17 @@ std::pair<std::uint64_t, CapSource> resolve_cap(std::optional<std::uint64_t> cap
     if (cap_mib) {
         return {*cap_mib << 20, CapSource::set};
     }
-    const std::uint64_t cma_reserve = limits.cma_free <= std::numeric_limits<std::uint64_t>::max() - 8 * kGiB
-                                          ? limits.cma_free + 8 * kGiB
-                                          : std::numeric_limits<std::uint64_t>::max();
-    const std::uint64_t reserve = std::max<std::uint64_t>(32 * kGiB, cma_reserve);
-    const std::uint64_t available = limits.mem_available > reserve ? limits.mem_available - reserve : 0;
-    if (limits.rlimit_memlock_soft <= available) {
-        return {limits.rlimit_memlock_soft, CapSource::rlimit_memlock};
-    }
+    constexpr std::uint64_t kTotalOsReserve = 24 * kGiB;
+    const std::uint64_t available = limits.mem_available > kTotalOsReserve ? limits.mem_available - kTotalOsReserve : 0;
     return {available, CapSource::mem_available};
+}
+
+std::uint64_t resolve_non_cma_limit(const MemoryLimits& limits) {
+    constexpr std::uint64_t kNonCmaOsReserve = 16 * kGiB;
+    const std::uint64_t reserve = limits.cma_free <= std::numeric_limits<std::uint64_t>::max() - kNonCmaOsReserve
+                                      ? limits.cma_free + kNonCmaOsReserve
+                                      : std::numeric_limits<std::uint64_t>::max();
+    return limits.mem_available > reserve ? limits.mem_available - reserve : 0;
 }
 
 std::uint64_t MemoryLedger::anonymous() const {
@@ -199,6 +201,23 @@ MemoryLedger split_memory(const LedgerInputs& in, const placement::UsageProfile&
     std::uint64_t host = static_cast<std::uint64_t>(
         (static_cast<unsigned __int128>(rest) * kThpPageTableUnits / denom) / kThpPage * kThpPage);
     bool capped = false;
+    if (in.register_with_hip && in.rlimit_memlock_soft < std::numeric_limits<std::uint64_t>::max()) {
+        const std::uint64_t memlock_host = in.rlimit_memlock_soft / kThpPage * kThpPage;
+        if (host > memlock_host) {
+            host = memlock_host;
+            capped = true;
+        }
+    }
+    if (in.non_cma_budget < std::numeric_limits<std::uint64_t>::max()) {
+        const std::uint64_t non_cma_fixed = kRocmRuntimeSysmem + kPageCacheSlab;
+        const std::uint64_t non_cma_rest = in.non_cma_budget > non_cma_fixed ? in.non_cma_budget - non_cma_fixed : 0;
+        const std::uint64_t non_cma_host = static_cast<std::uint64_t>(
+            (static_cast<unsigned __int128>(non_cma_rest) * kThpPageTableUnits / denom) / kThpPage * kThpPage);
+        if (host > non_cma_host) {
+            host = non_cma_host;
+            capped = true;
+        }
+    }
     if (in.routed_expert_bytes > 0) {
         const std::uint64_t needed =
             in.routed_expert_bytes > in.vram_expert_cache ? in.routed_expert_bytes - in.vram_expert_cache : 0;
@@ -295,19 +314,29 @@ VramLedger apply_cache_budget(
     return out;
 }
 
-void check_exclusive_residency(const VramLedger& vram, const MemoryLedger& host, std::uint64_t routed_expert_bytes) {
+namespace {
+
+std::uint64_t resident_host_bytes(const MemoryLedger& host) {
     // The reserve-floor slots never hold a resident Host Variant (the Fill stops each class at slots − reserve_floor).
     std::uint64_t host_bytes = host.host.classes.empty() ? host.host.bytes : 0;
     for (const placement::HostClass& c : host.host.classes) {
         host_bytes += std::uint64_t{c.slots - std::min(c.slots, c.reserve_floor)} * c.slot_bytes;
     }
+    return host_bytes;
+}
+
+}  // namespace
+
+void check_exclusive_residency(const VramLedger& vram, const MemoryLedger& host, std::uint64_t routed_expert_bytes) {
+    const std::uint64_t host_bytes = resident_host_bytes(host);
     if (static_cast<unsigned __int128>(vram.expert_cache) + host_bytes < routed_expert_bytes) {
         throw LedgerFailure(
             "memory: cap " + bytes_text(host.cap) + " (" + cap_source_name(host.cap_source) + "): the Expert Cache's " +
                 bytes_text(vram.expert_cache) + " and the Host Cache's " + bytes_text(host_bytes) +
                 " fall short of the Routed Experts' " + bytes_text(routed_expert_bytes) + " for exclusive residency" +
                 "; raise memory.cap_mib or RLIMIT_MEMLOCK",
-            host);
+            host,
+            vram);
     }
 }
 
@@ -391,11 +420,86 @@ PromptCacheLedger resolve_prompt_cache(
     if (mib) {
         return {.ledger = split_memory(in, profile), .host = host};
     }
+    const auto exclusive_fits = [&](const MemoryLedger& l) {
+        return static_cast<unsigned __int128>(in.vram_expert_cache) + resident_host_bytes(l) >= in.routed_expert_bytes;
+    };
     try {
-        return {.ledger = split_memory(in, profile), .host = host};
+        MemoryLedger with_pc = split_memory(in, profile);
+        if (in.routed_expert_bytes > 0 && exclusive_fits(without) && !exclusive_fits(with_pc)) {
+            return {.ledger = without, .host = {.bytes = 0, .source = host.source}};
+        }
+        return {.ledger = std::move(with_pc), .host = host};
     } catch (const LedgerFailure&) {
         // As resolve_sweep's: a cap that starts without the entry still starts, with the Prompt Cache off.
         return {.ledger = without, .host = {.bytes = 0, .source = host.source}};
+    }
+}
+
+ExclusiveLedgerPlan plan_exclusive_ledgers(
+    const ExclusiveLedgerPlanInputs& in, const placement::UsageProfile& profile) {
+    const auto scratch =
+        in.scratch_bytes ? in.scratch_bytes : std::function<std::uint64_t(int)>([](int) { return std::uint64_t{0}; });
+    const auto try_plan = [&](const VramModel& vm) {
+        VramLedger vram = apply_cache_budget(
+            split_vram({.model = vm, .floor_bytes = in.vram_floor_bytes}), vm.cards, in.cache_budget_mib);
+        try {
+            LedgerInputs lin = in.host_inputs;
+            lin.cards = vm.cards;
+            lin.routed_expert_bytes = in.check_exclusive ? in.routed_expert_bytes : 0;
+            lin.vram_expert_cache = in.check_exclusive ? vram.expert_cache : 0;
+
+            MemoryLedger host = resolve_sweep(in.set_sweep_tokens, lin, scratch, profile, in.sweeps_run);
+            lin.sweep_tokens = host.sweep_tokens;
+            lin.host_form_scratch = scratch(host.sweep_tokens);
+
+            PromptCacheHost pc{};
+            if (in.prompt_cache_enabled) {
+                const std::uint64_t tp_dedup_active_kv = vm.cards > 0 ? (vm.active_kv / vm.cards) : vm.active_kv;
+                const PromptCacheLedger pcl =
+                    resolve_prompt_cache(in.prompt_cache_host_mib, lin, profile, host, tp_dedup_active_kv);
+                host = pcl.ledger;
+                pc = pcl.host;
+            }
+            if (in.check_exclusive && in.routed_expert_bytes > 0) {
+                check_exclusive_residency(vram, host, in.routed_expert_bytes);
+            }
+            return ExclusiveLedgerPlan{.vram = std::move(vram), .host = std::move(host), .prompt_cache = pc};
+        } catch (LedgerFailure& f) {
+            if (f.vram.entries.empty()) {
+                f.vram = std::move(vram);
+            }
+            throw;
+        }
+    };
+
+    try {
+        return try_plan(in.vram_model);
+    } catch (const LedgerFailure& primary) {
+        if (in.drafter_is_default && in.vram_model_drafter_off.has_value() && in.vram_model.drafter > 0) {
+            try {
+                ExclusiveLedgerPlan fallback = try_plan(*in.vram_model_drafter_off);
+                fallback.drafter_auto_disabled = true;
+                const std::uint64_t reclaimed_mib = in.vram_model.drafter >> 20;
+                fallback.drafter_notice =
+                    "default embedded drafter auto-disabled to satisfy exclusive residency (reclaimed " +
+                    std::to_string(reclaimed_mib) + " MiB VRAM; pass --drafter embedded to require it)";
+                return fallback;
+            } catch (const LedgerFailure&) {
+                // Fall through and report the primary failure.
+            }
+        }
+        if (!in.drafter_is_default && in.vram_model.drafter > 0) {
+            std::string msg = primary.what();
+            if (msg.find("--drafter off") == std::string::npos) {
+                if (msg.find("memory.cap_mib") != std::string::npos) {
+                    msg += "; or try --drafter off";
+                } else {
+                    msg += "; try --drafter off, or raise memory.cap_mib or RLIMIT_MEMLOCK";
+                }
+            }
+            throw LedgerFailure(msg, primary.ledger, primary.vram);
+        }
+        throw;
     }
 }
 

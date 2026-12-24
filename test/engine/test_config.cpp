@@ -1307,7 +1307,7 @@ TEST_SUITE("config") {
         CHECK(top.get_int("cache.reserve_mib") == 600);                      // the reserve still follows the chunk
         CHECK(top.source("prefill.sweep_tokens") == Source::default_value);  // not quantized's key
         const json e = event_of(top);
-        CHECK(e["hardware"] == json{{"cores", 16}, {"cap", 163840}, {"model", "deepseek"}, {"row", "16c-160"}});
+        CHECK(e["hardware"] == json{{"cores", 16}, {"cap", 176 * 1024}, {"model", "deepseek"}, {"row", "16c-160"}});
 
         // 8 cores at a set 64 GiB cap: mxfp4 when host_model is empty, quantized when set.
         const Config small = config(smt8(), {"memory.cap_mib=65536"});
@@ -1540,12 +1540,12 @@ TEST_SUITE("config") {
         o.memory_limits = MemoryLimits{.rlimit_memlock_soft = 200 * kGiB, .mem_available = 96 * kGiB};
         Config low(o);
         low.finish();
-        CHECK(event_of(low)["hardware"]["cap"] == 64 * 1024);  // MemAvailable − 32 GiB binds
+        CHECK(event_of(low)["hardware"]["cap"] == 72 * 1024);  // MemAvailable − 24 GiB
         o.memory_limits =
             MemoryLimits{.rlimit_memlock_soft = 232 * kGiB, .mem_available = 240 * kGiB, .cma_free = 26 * kGiB};
         Config cma(o);
         cma.finish();
-        CHECK(event_of(cma)["hardware"]["cap"] == 206 * 1024);  // MemAvailable − (CmaFree + 8 GiB) binds
+        CHECK(event_of(cma)["hardware"]["cap"] == 216 * 1024);  // MemAvailable − 24 GiB (CMA bounds pinned HostCache)
     }
 
     TEST_CASE("the config event") {

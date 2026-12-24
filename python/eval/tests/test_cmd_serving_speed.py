@@ -350,3 +350,130 @@ def test_cache_restore_pass1_staging_overrun_fails_even_when_pass2_zero(tmp_path
     assert res["gates"]["checks"]["peak_staging_within_8mib"] is False
     assert res["gates"]["checks"]["spill_evictions_positive"] is True
     assert res["gates"]["checks"]["spill_ssd_used_positive"] is True
+
+
+def test_multi_session_profiles_default_flags_and_caller_overrides(tmp_path: Path, monkeypatch):
+    from amiom_eval.cli import build_parser
+    from amiom_eval.commands import multi_session as ms_mod
+
+    captured: list = []
+
+    class FakeEngineClient:
+        def __init__(self, opts):
+            captured.append(opts)
+            self.memory_ledger = {"cap_source": "mem_available"}
+            self.host_cache_loaded_event = {
+                "collapse_chunks_failed": 0,
+                "thp_mapped_bytes": 1024 * 1024,
+                "anon_huge_bytes": 1024 * 1024,
+            }
+            self.ready_event = {"vram_allocated_bytes": 4096}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def generate(self, req_id, tokens, max_tokens=1, temperature=0.0):
+            return {
+                "tokens": [{"token": 1, "ms": 1.0}],
+                "final": {
+                    "finish_reason": "length",
+                    "completion_tokens": 1,
+                    "timings": {"decode_tok_s": 10.0},
+                    "stats": {
+                        "ssd_expert_bytes": 0,
+                        "offline_picks": 0,
+                        "engram_nvme_bytes": 0,
+                        "stall_ms": 0.0,
+                        "vram_allocated_bytes": 4096,
+                    },
+                },
+            }
+
+        def sample_proc(self):
+            return 1024, {}
+
+    class FakeManagedServer:
+        def __init__(self, server_bin, engine_opts):
+            captured.append(engine_opts)
+            self.base_url = "http://127.0.0.1:0"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class FakeServerClient:
+        def __init__(self, base_url, timeout_s=60.0):
+            self.base_url = base_url
+
+        def models(self):
+            return 200, {}, {"data": [{"id": "deepseek-v4.1-flash"}]}
+
+        def chat_completions(self, payload, stream=True, on_event=None):
+            if on_event:
+                on_event({"choices": [{"delta": {"content": "ok"}}]})
+            return 200, {}, [{"usage": {"completion_tokens": 1}}]
+
+    monkeypatch.setattr(ms_mod, "EngineClient", FakeEngineClient)
+    monkeypatch.setattr(ms_mod, "ManagedServer", FakeManagedServer)
+    monkeypatch.setattr(ms_mod, "ServerClient", FakeServerClient)
+    monkeypatch.setattr(ms_mod, "find_binary", lambda name, override=None: Path(f"/fake/{name}"))
+
+    parser = build_parser()
+    for profile, (exp_s, exp_ctx) in ms_mod.PROFILES.items():
+        for via in ("engine", "server"):
+            captured.clear()
+            args = parser.parse_args(
+                [
+                    "multi-session",
+                    "--fake-backend",
+                    "--via",
+                    via,
+                    "--profile",
+                    profile,
+                    "--prompt-len",
+                    "16",
+                    "--decode-tokens",
+                    "2",
+                ]
+            )
+            res = ms_mod.run_multi_session(args, tmp_path / f"{profile}_{via}")
+            assert res["passed"] is True
+            assert len(captured) == 1
+            opts = captured[0]
+            assert opts.drafter is None
+            assert not any(s.startswith("memory.cap_mib=") for s in opts.sets)
+            assert f"sessions={exp_s}" in opts.sets
+            assert f"context_length={exp_ctx}" in opts.sets
+
+    # Explicit caller overrides (--drafter, --set memory.cap_mib=...) are preserved verbatim.
+    for via in ("engine", "server"):
+        captured.clear()
+        args = parser.parse_args(
+            [
+                "multi-session",
+                "--fake-backend",
+                "--via",
+                via,
+                "--profile",
+                "4x1m",
+                "--prompt-len",
+                "16",
+                "--decode-tokens",
+                "2",
+                "--drafter",
+                "embedded",
+                "--set",
+                "memory.cap_mib=218000",
+            ]
+        )
+        res = ms_mod.run_multi_session(args, tmp_path / f"override_{via}")
+        assert res["passed"] is True
+        assert len(captured) == 1
+        opts = captured[0]
+        assert opts.drafter == "embedded"
+        assert "memory.cap_mib=218000" in opts.sets
