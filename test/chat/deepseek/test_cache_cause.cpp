@@ -5,6 +5,7 @@
 // lands are the real template's.
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <cstdint>
 #include <optional>
@@ -168,6 +169,9 @@ TEST_CASE("break_event: a user text edit gives B, offsets and the message's entr
     CHECK(e.old_side.tokens == e.offset + 5 + 2);
     CHECK(e.dropped_tokens == 7);
     REQUIRE(e.old_side.segment);
+    if (!(e.old_side.segment)) {
+        std::abort();
+    }
     CHECK(e.old_side.segment->kind == "user");
     CHECK(e.old_side.segment->index == 1);
     CHECK(e.old_side.segment->start == header);
@@ -189,10 +193,16 @@ TEST_CASE("break_event: a merge across a message join puts B at the merged token
     CHECK(e.old_side.after.starts_with(".<｜Assistant｜>"));
     CHECK(e.new_side.after.starts_with(".\n\nHi<｜Assistant｜>"));
     REQUIRE(e.old_side.segment);
+    if (!(e.old_side.segment)) {
+        std::abort();
+    }
     CHECK(e.old_side.segment->kind == "user");
     CHECK(e.old_side.segment->message == 0);
     CHECK(e.old_side.token_offset == 2);  // <｜User｜>, x
     REQUIRE(e.new_side.segment);
+    if (!(e.new_side.segment)) {
+        std::abort();
+    }
     CHECK(e.new_side.segment->kind == "user");
     CHECK(e.new_side.segment->message == 1);
     CHECK(e.new_side.token_offset == 0);
@@ -229,6 +239,9 @@ TEST_CASE("classify_break: tools reordered and removed with no system message") 
     const Rendered cab = only_user({read_tool(), weather(), time_tool()});
     const CacheBreakEvent reordered = break_event(abc, cab);
     REQUIRE(reordered.old_side.segment);
+    if (!(reordered.old_side.segment)) {
+        std::abort();
+    }
     CHECK(reordered.old_side.segment->kind == "tool_schema");
     CHECK_FALSE(reordered.old_side.segment->message);
     CHECK(cause(reordered, cab) == "tools_reordered");
@@ -262,6 +275,9 @@ TEST_CASE("classify_break: reasoning dropped, in history and in a generated span
     const Rendered next = render(no_drop({msg(Role::user, "Q1"), assistant("A1"), msg(Role::user, "Q2")}));
     const CacheBreakEvent e = break_event_generated(prompt, "R1</think>A1<｜end▁of▁sentence｜>", next, specials);
     REQUIRE(e.old_side.segment);
+    if (!(e.old_side.segment)) {
+        std::abort();
+    }
     CHECK(e.old_side.segment->kind == "generated");
     CHECK(cause(e, next) == "reasoning_dropped");
 }
@@ -294,7 +310,14 @@ TEST_CASE("classify_break: tool arguments re-serialized, in history and in a gen
         {msg(Role::system, "S"), msg(Role::user, "Q1"), calling(R"({"days": [1,2]})", "Hmm."), tool("c1", "ok")}));
     const CacheBreakEvent e = break_event_generated(prompt, completion, next, specials);
     REQUIRE(e.old_side.segment);
+    if (!(e.old_side.segment)) {
+        std::abort();
+    }
     CHECK(e.old_side.segment->kind == "generated");
+    REQUIRE(e.new_side.segment.has_value());
+    if (!e.new_side.segment) {
+        std::abort();
+    }
     CHECK(e.new_side.segment->kind == "tool_call");
     CHECK(cause(e, next) == "tool_args_reserialized");
 }
@@ -331,9 +354,15 @@ TEST_CASE("classify_break: a parallel call dropped or added after a whole earlie
     const Rendered two = history(true), one = history(false);
     const CacheBreakEvent dropped = break_event(two, one), added = break_event(one, two);
     REQUIRE(dropped.new_side.segment);
+    if (!(dropped.new_side.segment)) {
+        std::abort();
+    }
     CHECK(dropped.new_side.segment->kind == "tool_call");
     CHECK(cause(dropped, one) != "tool_args_reserialized");
     REQUIRE(added.new_side.segment);
+    if (!(added.new_side.segment)) {
+        std::abort();
+    }
     CHECK(added.new_side.segment->kind == "tool_call");
     CHECK(cause(added, two) != "tool_args_reserialized");
 }
@@ -374,6 +403,10 @@ TEST_CASE("classify_break: a turn instruction moved, before a message that could
     CacheBreakEvent e = break_event(before, after);
     CHECK(cause(e, after) == "instruction_moved");
     // B is at a message start and the old text occurs later in the new render: message_inserted fits too.
+    REQUIRE(e.old_side.segment.has_value());
+    if (!e.old_side.segment) {
+        std::abort();
+    }
     e.old_side.segment->kind = "user";
     CHECK(cause(e, after) == "message_inserted");
 }
@@ -415,6 +448,9 @@ TEST_CASE("classify_break: history compacted inside the first message, at its da
     const Rendered next_day = compacted("2026-11-30", "/repo");
     const CacheBreakEvent e = break_event(old_r, next_day);
     REQUIRE(e.old_side.segment);
+    if (!(e.old_side.segment)) {
+        std::abort();
+    }
     CHECK(e.old_side.segment->message == 1);
     CHECK(e.old_side.char_offset > 8);  // inside the message, past <｜User｜>
     CHECK(e.new_side.after.starts_with("30;"));
@@ -457,10 +493,16 @@ TEST_CASE("classify_break: a token merged across a message join is token_merge")
     CacheBreakEvent e = break_event(old_r, new_r, {".\n\n"});
     e.kind = "branch";
     REQUIRE(e.old_side.segment);
+    if (!(e.old_side.segment)) {
+        std::abort();
+    }
     CHECK(e.old_side.segment->kind == "user");
     CHECK(e.old_side.segment->message == 2);
     CHECK(e.old_side.token_offset > 0);
     REQUIRE(e.new_side.segment);
+    if (!(e.new_side.segment)) {
+        std::abort();
+    }
     CHECK(e.new_side.segment->kind == "user");
     CHECK(e.new_side.segment->message == 3);
     CHECK(e.new_side.token_offset == 0);
@@ -475,16 +517,22 @@ TEST_CASE("classify_break: a token merged across a message join is token_merge")
 
 TEST_CASE("classify_break: a tool result's end merged with the user message after it is token_merge") {
     const auto chat = [](Message last) {
-        return render(
-            tool_chat({msg(Role::system, "S"), msg(Role::user, "Q1"), calling("{}"), tool("c1", "ok"), last}));
+        return render(tool_chat(
+            {msg(Role::system, "S"), msg(Role::user, "Q1"), calling("{}"), tool("c1", "ok"), std::move(last)}));
     };
     const Rendered old_r = chat(assistant("Done."));
     const Rendered new_r = chat(msg(Role::user, "Next."));
     CacheBreakEvent e = break_event(old_r, new_r, {"</tool_result>\n\n"});
     e.kind = "branch";  // the E2E record was a fork
     REQUIRE(e.old_side.segment);
+    if (!(e.old_side.segment)) {
+        std::abort();
+    }
     CHECK(e.old_side.segment->kind == "tool_result");
     REQUIRE(e.new_side.segment);
+    if (!(e.new_side.segment)) {
+        std::abort();
+    }
     CHECK(e.new_side.segment->kind == "user");
     CHECK(e.new_side.token_offset == 0);
     CHECK(cause(e, new_r) == "token_merge");
@@ -513,11 +561,17 @@ TEST_CASE("classify_break: a side Request dropping the newest turn pair for a us
     const Rendered side = render(tool_chat({sys, msg(Role::user, "Q1."), msg(Role::user, SUMMARIZE)}));
     const CacheBreakEvent e = break_event(old_r, side);
     REQUIRE(e.old_side.segment);
+    if (!(e.old_side.segment)) {
+        std::abort();
+    }
     CHECK(e.old_side.segment->message == 2);
     CHECK(cause(e, side) == "side_request");
     // The merge shift: B a token earlier, at the "." that ends the previous message on the old side.
     const CacheBreakEvent merged = break_event(old_r, side, {".\n\n"});
     REQUIRE(merged.old_side.segment);
+    if (!(merged.old_side.segment)) {
+        std::abort();
+    }
     CHECK(merged.old_side.segment->message == 1);
     CHECK(merged.old_side.segment->kind == "user");
     CHECK(cause(merged, side) == "side_request");
@@ -528,6 +582,9 @@ TEST_CASE("classify_break: a side Request dropping the newest turn pair for a us
         render(tool_chat({sys, msg(Role::user, "Q1."), calling("{}"), tool("c1", "ok"), msg(Role::user, SUMMARIZE)}));
     const CacheBreakEvent joined = break_event(longer, after_result, {"</tool_result>", "</tool_result>\n\n"});
     REQUIRE(joined.old_side.segment);
+    if (!(joined.old_side.segment)) {
+        std::abort();
+    }
     CHECK(joined.old_side.segment->kind == "tool_result");
     CHECK(cause(joined, after_result) == "side_request");
     // A fork (a branch event) of the same shape is not.
@@ -551,6 +608,9 @@ TEST_CASE("classify_break: the turn after a side Request is side_request/branch"
         const Rendered next = chat({assistant("Done."), msg(Role::user, "Task 2: fix the parser.")});
         const CacheBreakEvent e = break_event_generated(side, summary, next, specials);
         REQUIRE(e.old_side.segment);
+        if (!(e.old_side.segment)) {
+            std::abort();
+        }
         CHECK(e.old_side.segment->kind == "user");
         CHECK(e.old_side.char_offset == 8);  // <｜User｜>
         CHECK(cause(e, next) == "side_request/branch");
@@ -563,6 +623,9 @@ TEST_CASE("classify_break: the turn after a side Request is side_request/branch"
         const Rendered next = chat({msg(Role::user, "Today: x.")});
         const CacheBreakEvent e = break_event_generated(side, summary, next, specials);
         REQUIRE(e.old_side.segment);
+        if (!(e.old_side.segment)) {
+            std::abort();
+        }
         CHECK(e.old_side.segment->kind == "user");
         CHECK(e.old_side.char_offset > 8);
         CHECK(cause(e, next) == "side_request/branch");
@@ -573,6 +636,9 @@ TEST_CASE("classify_break: the turn after a side Request is side_request/branch"
         const Rendered next = chat({calling(R"({"n": 2})"), tool("c1", "ok2"), msg(Role::user, "Q2.")});
         const CacheBreakEvent e = break_event_generated(side, summary, next, specials);
         REQUIRE(e.old_side.segment);
+        if (!(e.old_side.segment)) {
+            std::abort();
+        }
         CHECK(e.old_side.segment->kind == "user");
         CHECK(e.old_side.token_offset == 0);
         CHECK(cause(e, next) == "side_request/branch");

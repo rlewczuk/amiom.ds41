@@ -4,6 +4,7 @@
 // integration suite.
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <array>
@@ -699,6 +700,9 @@ TEST_SUITE("host") {
         // A prefilling Session alternates with ready decoders: chunk next after the window turn above.
         const auto pref_opt = sched.admit(3, 16, 0);
         REQUIRE(pref_opt.has_value());
+        if (!(pref_opt)) {
+            std::abort();
+        }
         const std::int32_t pref = *pref_opt;
         CHECK_FALSE(sched.is_ready_decoder(pref));
         CHECK(sched.next_step_is_chunk());
@@ -1013,6 +1017,9 @@ std::int32_t admit_attach_prefill(
     DeviceRig& rig, DsparkEngineRunner& runner, std::uint64_t request_id, const DsparkSessionConfig& scfg, bool prime) {
     const auto s_opt = rig.sched.admit(request_id, static_cast<std::int64_t>(scfg.prompt_tokens.size()), 0);
     REQUIRE(s_opt.has_value());
+    if (!(s_opt)) {
+        std::abort();
+    }
     const std::int32_t s = *s_opt;
     runner.attach_session(s, scfg);
     run_until_prompt_done(rig, runner, s, static_cast<std::int64_t>(scfg.prompt_tokens.size()));
@@ -1041,6 +1048,9 @@ std::vector<std::int32_t> run_single_session(
         rig.dev);
     const auto s_opt = rig.sched.admit(1, static_cast<std::int64_t>(scfg.prompt_tokens.size()), 0);
     REQUIRE(s_opt.has_value());
+    if (!(s_opt)) {
+        std::abort();
+    }
     const std::int32_t s = *s_opt;
     runner.attach_session(s, scfg);
     std::vector<std::int32_t> emitted;
@@ -1501,6 +1511,9 @@ TEST_SUITE("device") {
             cfg1.prompt_tokens = make_prompt(16, 32);
             const auto s1_opt = rig.sched.admit(2, 16, 0);
             REQUIRE(s1_opt.has_value());
+            if (!(s1_opt)) {
+                std::abort();
+            }
             const std::int32_t s1 = *s1_opt;
             runner.attach_session(s1, cfg1);
 
@@ -1667,6 +1680,9 @@ TEST_SUITE("device") {
             sc0.max_new_tokens = 8;
             const auto s0_opt = rig.sched.admit(1, static_cast<std::int64_t>(prompt.size()), 0);
             REQUIRE(s0_opt.has_value());
+            if (!(s0_opt)) {
+                std::abort();
+            }
             const std::int32_t s0 = *s0_opt;
             runner.attach_session(s0, sc0);
             CHECK(dpc.lookup_and_restore(s0, prompt).restored_tokens == 0);
@@ -1681,6 +1697,9 @@ TEST_SUITE("device") {
             rig.runner.reset_session(1);
             const auto s1_opt = rig.sched.admit(2, static_cast<std::int64_t>(prompt2.size()), 128);
             REQUIRE(s1_opt.has_value());
+            if (!(s1_opt)) {
+                std::abort();
+            }
             const std::int32_t s1 = *s1_opt;
             DsparkSessionConfig sc1;
             sc1.prompt_tokens = prompt2;
@@ -1755,6 +1774,9 @@ TEST_SUITE("device") {
                 &rig.streamer);
             const auto s_opt = rig.sched.admit(1, static_cast<std::int64_t>(scfg.prompt_tokens.size()), 0);
             REQUIRE(s_opt.has_value());
+            if (!(s_opt)) {
+                std::abort();
+            }
             const std::int32_t s = *s_opt;
             rig.streamer.reset_session(s);
             runner.attach_session(s, scfg);
@@ -1859,6 +1881,9 @@ TEST_SUITE("device") {
                                             std::vector<std::int32_t>& emitted_out) {
                 const auto s_opt = rig.sched.admit(req_id, static_cast<std::int64_t>(scfg.prompt_tokens.size()), 0);
                 REQUIRE(s_opt.has_value());
+                if (!(s_opt)) {
+                    std::abort();
+                }
                 const std::int32_t s = *s_opt;
                 rig.streamer.reset_session(s);
                 runner.attach_session(s, scfg);

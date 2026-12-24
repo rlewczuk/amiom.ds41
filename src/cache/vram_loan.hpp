@@ -40,7 +40,7 @@ struct LoanPlan {
 // Active-state idempotency, statistics/timers, and the exact yield callback order.
 class LoanLifecycle {
 public:
-    explicit LoanLifecycle(VramLoanConfig cfg = {});
+    explicit LoanLifecycle(const VramLoanConfig& cfg = {});
 
     [[nodiscard]] const VramLoanConfig& config() const noexcept { return config_; }
     [[nodiscard]] bool is_active() const noexcept { return active_; }

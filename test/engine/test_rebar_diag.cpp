@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <array>
 #include <nlohmann/json.hpp>
@@ -40,6 +41,9 @@ TEST_SUITE("rebar_diag") {
         CHECK(rebar.at("large_bar") == json::array({false, false, false, false}));
         CHECK(rebar.at("p2p_transport") == "coherent_shm");
         REQUIRE(report.warning_message.has_value());
+        if (!(report.warning_message)) {
+            std::abort();
+        }
         CHECK(report.warning_message->find('\n') == std::string::npos);
         CHECK(report.warning_message->find("Resizable BAR") != std::string::npos);
         CHECK(report.warning_message->find("BIOS") != std::string::npos);
@@ -55,6 +59,9 @@ TEST_SUITE("rebar_diag") {
         CHECK(rebar.at("large_bar") == json::array({true, false, true, true}));
         CHECK(rebar.at("p2p_transport") == "coherent_shm");
         REQUIRE(report.warning_message.has_value());
+        if (!(report.warning_message)) {
+            std::abort();
+        }
         CHECK(report.warning_message->find('\n') == std::string::npos);
         CHECK(report.warning_message->find("Resizable BAR") != std::string::npos);
     }
@@ -68,6 +75,9 @@ TEST_SUITE("rebar_diag") {
         CHECK(rebar.at("all_large_bar") == true);
         CHECK(rebar.at("p2p_transport") == "coherent_shm");
         REQUIRE(report.warning_message.has_value());
+        if (!(report.warning_message)) {
+            std::abort();
+        }
         CHECK(report.warning_message->find('\n') == std::string::npos);
         CHECK(report.warning_message->find("PeerVramUncached") != std::string::npos);
     }

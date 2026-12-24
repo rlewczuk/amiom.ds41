@@ -7,6 +7,7 @@
 // exclusive residency: no Hot Expert in the Host Cache). Fixture-sized expert records (3 small MXFP4 matrices).
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -259,6 +260,9 @@ TEST_SUITE("device") {
         CHECK(host_reads.bytes().count(last_idx) == 0);  // still queued behind the one lane
         const auto last_slot = host_cache.find(last.layer, last.expert);
         REQUIRE(last_slot.has_value());
+        if (!(last_slot)) {
+            std::abort();
+        }
         CHECK(host_cache.state(*last_slot) == hostcache::HostCache::State::loading);
         host_cache.demand(*last_slot);
         CHECK(host_reads.demanded().count(last_idx) == 1);
@@ -275,6 +279,9 @@ TEST_SUITE("device") {
         for (const placement::Prefetch& p : pl.host_loads) {
             const auto s = host_cache.find(p.layer, p.expert);
             REQUIRE(s.has_value());
+            if (!(s)) {
+                std::abort();
+            }
             CHECK(host_cache.state(*s) == hostcache::HostCache::State::resident);
             CHECK(check_pattern({s->data, expert_bytes}, std::uint64_t{p.layer} * kExperts + p.expert));
         }
@@ -329,7 +336,7 @@ TEST_SUITE("device") {
 
         PromotionPacingGate gate;
         ExpertCacheConfig cfg{};
-        cfg.promotion_chunk_bytes = 64 * 1024;
+        cfg.promotion_chunk_bytes = std::size_t{64} * 1024;
         cfg.copies_feed_promotions = true;
         ExpertCache cache({&dev}, table, &host_cache, &reader, gate, cfg, records);
         cache.mark_compute_step_complete(0);

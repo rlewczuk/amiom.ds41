@@ -29,7 +29,7 @@ public:
         emit_alignment_ = true;
     }
 
-    void add_string(std::string key, std::string value) {
+    void add_string(std::string key, const std::string& value) {
         std::vector<std::byte> raw;
         append_string(raw, value);
         kvs_.push_back({std::move(key), gguf::ValueType::STRING, std::move(raw)});

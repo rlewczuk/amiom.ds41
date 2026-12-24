@@ -105,7 +105,7 @@ using amiom::test::top1_match;
     if (auto p = env_path("AMIOM_ENGRAM_FILE"); p.has_value()) {
         return *p;
     }
-    const fs::path staged = data_dir / "models/engram/deepseek-v4.1-flash-1214-engram-fp8.gguf";
+    fs::path staged = data_dir / "models/engram/deepseek-v4.1-flash-1214-engram-fp8.gguf";
     if (fs::exists(staged)) {
         return staged;
     }
@@ -114,10 +114,9 @@ using amiom::test::top1_match;
 
 [[nodiscard]] std::optional<fs::path> resolve_iq3_model(const fs::path& data_dir) {
     if (auto p = env_path("AMIOM_IQ3_MODEL"); p.has_value()) {
-        return *p;
+        return p;
     }
-    const fs::path staged =
-        data_dir / "models/unsloth-ud-iq3-xxs/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00001-of-00007.gguf";
+    fs::path staged = data_dir / "models/unsloth-ud-iq3-xxs/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00001-of-00007.gguf";
     if (fs::exists(staged)) {
         return staged;
     }
@@ -130,7 +129,7 @@ using amiom::test::top1_match;
     for (int l = 0; l < n_layers; ++l) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), "L%02d.safetensors", l);
-        paths.push_back(step_dir / buf);
+        paths.push_back(step_dir / std::string(buf));
     }
     return RefDump::open_all(paths, 8u);
 }
@@ -283,6 +282,7 @@ Gate1PerLayerSummary run_1214_s1_per_layer(
             .token_ids = ids.prompt,
             .start_pos = 0,
             .update_kv_reach = true,
+            .prompt_tokens = static_cast<int>(T),
         },
         &hook);
 
@@ -330,7 +330,7 @@ Gate1PerLayerSummary run_1214_s1_per_layer(
               << ") kv_l2=" << summary.worst_kv_l2 << " rw_l2=" << summary.worst_router_w_l2
               << " rpick_untied=" << summary.router_pick_untied << "/" << summary.router_pick_rows
               << " taps_cos=" << summary.taps_cos << " last_cos=" << summary.last_logit_cos
-              << " last_kl=" << summary.last_logit_kl << " last_top1=" << summary.last_top1 << std::endl;
+              << " last_kl=" << summary.last_logit_kl << " last_top1=" << summary.last_top1 << '\n';
     return summary;
 }
 
@@ -478,6 +478,7 @@ Gate1PromptSummary run_1214_prompt_parity(
                 .token_ids = std::span<const std::int32_t>{ids.prompt.data() + pos, cnt},
                 .start_pos = static_cast<std::int64_t>(pos),
                 .update_kv_reach = true,
+                .prompt_tokens = static_cast<int>(cnt),
             },
             head_out,
             tap_cfg,
@@ -605,7 +606,7 @@ Gate1PromptSummary run_1214_prompt_parity(
     if (summary.cand_checked) {
         std::cout << " L20_cand_agree=" << summary.cand_agree_frac;
     }
-    std::cout << std::endl;
+    std::cout << '\n';
     return summary;
 }
 
@@ -618,9 +619,12 @@ TEST_SUITE("model") {
         const auto data_opt = env_path("AMIOM_DATA_DIR");
         REQUIRE_MESSAGE(model_opt.has_value(), "AMIOM_MODEL must be set");
         REQUIRE_MESSAGE(data_opt.has_value(), "AMIOM_DATA_DIR must be set");
+        if (!model_opt.has_value() || !data_opt.has_value()) {
+            return;
+        }
 
-        const fs::path model_path = *model_opt;
-        const fs::path data_dir = *data_opt;
+        const fs::path& model_path = *model_opt;
+        const fs::path& data_dir = *data_opt;
         const fs::path engram_path = resolve_engram_file(data_dir);
         const bool has_engram = !engram_path.empty() && fs::exists(engram_path);
         REQUIRE_MESSAGE(has_engram, "Standalone Engram GGUF not found");
@@ -863,14 +867,14 @@ TEST_SUITE("model") {
                           << " tap_rel_l2=" << rel_l2(ced_taps, full_taps)
                           << " tap_cos=" << cosine_sim(ced_taps, full_taps) << " full_ms=" << full_ms
                           << " ced2560_ms=" << ced_ms << " speedup=" << (full_ms / std::max(ced_ms, 1e-3)) << "x"
-                          << std::endl;
+                          << '\n';
                 for (std::size_t r :
                      {std::size_t{0}, std::size_t{63}, std::size_t{105}, std::size_t{110}, std::size_t{127}}) {
                     const std::span<const float> ct{ced_taps.data() + r * (3u * D), 3u * D};
                     const std::span<const float> ft{full_taps.data() + r * (3u * D), 3u * D};
                     std::cout << "  [Gate2 tap row " << r << " (pos=" << (cs1.prompt.size() - 128u + r)
                               << ")] max_abs=" << max_abs(ct, ft) << " rel_l2=" << rel_l2(ct, ft)
-                              << " cos=" << cosine_sim(ct, ft) << std::endl;
+                              << " cos=" << cosine_sim(ct, ft) << '\n';
                 }
 
                 CHECK(ced_logit_max <= 1e-3);
@@ -886,7 +890,7 @@ TEST_SUITE("model") {
                 std::cout << "[Gate2 CED cs1 keep=140] skipped=" << k140_stats.skipped_rows
                           << " logit_max_abs=" << k140_logit_max << " logit_kl=" << k140_logit_kl
                           << " keep140_ms=" << k140_ms << " speedup=" << (full_ms / std::max(k140_ms, 1e-3)) << "x"
-                          << std::endl;
+                          << '\n';
             }
 
             // -----------------------------------------------------------------
@@ -1016,7 +1020,7 @@ TEST_SUITE("model") {
                     const double diff = max_abs(graph_l[s], eager_l[s]);
                     const double kl = kl_divergence(eager_l[s], graph_l[s]);
                     std::cout << "[Gate3 Graph vs Eager s1 step=" << s << "] max_abs=" << diff << " kl=" << kl
-                              << " argmax=" << graph_a[s] << "/" << eager_a[s] << std::endl;
+                              << " argmax=" << graph_a[s] << "/" << eager_a[s] << '\n';
                     CHECK(std::isfinite(diff));
                     CHECK(diff <= 1e-3);
                     CHECK(graph_a[s] == eager_a[s]);
@@ -1030,7 +1034,7 @@ TEST_SUITE("model") {
         // =====================================================================
         const auto iq3_opt = resolve_iq3_model(data_dir);
         if (iq3_opt.has_value()) {
-            const fs::path iq3_path = *iq3_opt;
+            const fs::path& iq3_path = *iq3_opt;
             const std::string fname = iq3_path.filename().string();
             const auto pos = fname.find("-00001-of-00007.gguf");
             REQUIRE_MESSAGE(pos != std::string::npos, "Unexpected UD-IQ3_XXS shard filename: " << fname);
@@ -1136,6 +1140,7 @@ TEST_SUITE("model") {
                     .token_ids = s1.prompt,
                     .start_pos = 0,
                     .update_kv_reach = true,
+                    .prompt_tokens = static_cast<int>(s1.prompt.size()),
                 },
                 HeadOutputs{
                     .logit_start_row = static_cast<std::uint32_t>(s1.prompt.size() - 1u),
@@ -1147,6 +1152,9 @@ TEST_SUITE("model") {
 
             const std::vector<float> prefill_l = RefCompareDriver::download_tensor_as_float(iq3_logit, 1u);
             REQUIRE(iq3_argmax.size() == 1u);
+            if (iq3_argmax.empty()) {
+                return;
+            }
             CHECK(iq3_argmax[0] >= 0);
             CHECK(iq3_argmax[0] < iq3_bw.args.vocab_size);
             bool all_finite = true;
@@ -1189,7 +1197,7 @@ TEST_SUITE("model") {
             }
             CHECK(dec_finite);
             std::cout << "[Gate4 UD-IQ3_XXS smoke] 7 quants verified, prefill_argmax=" << next_tok[0]
-                      << " dec_argmax=" << iq3_argmax[0] << " all_finite=" << (all_finite && dec_finite) << std::endl;
+                      << " dec_argmax=" << iq3_argmax[0] << " all_finite=" << (all_finite && dec_finite) << '\n';
         }
     }
 }

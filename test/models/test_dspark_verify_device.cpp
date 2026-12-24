@@ -179,14 +179,14 @@ TEST_CASE("device_dspark_verify: DSpark-on vs DSpark-off parity with greedy and 
                 REQUIRE(k == 5);
                 std::vector<std::int32_t> drafts(draft.tokens.begin(), draft.tokens.end());
                 std::vector<std::pair<std::int64_t, std::int32_t>> rows;
-                rows.reserve(static_cast<std::size_t>(k + 1));
+                rows.reserve(static_cast<std::size_t>(k) + 1u);
                 for (int i = 0; i <= k; ++i) {
                     rows.push_back({pos + i, i == 0 ? prev : drafts[static_cast<std::size_t>(i - 1)]});
                 }
                 const std::vector<float> logits = lm_head_logits(backbone, bufs, dev, fx.backbone, out_buf, rows);
                 std::vector<std::vector<std::uint64_t>> mask_storage(static_cast<std::size_t>(k + 1));
                 std::vector<std::span<const std::uint64_t>> mask_spans;
-                mask_spans.reserve(static_cast<std::size_t>(k + 1));
+                mask_spans.reserve(static_cast<std::size_t>(k) + 1u);
                 for (int i = 0; i <= k; ++i) {
                     mask_storage[static_cast<std::size_t>(i)] = mask_for_position(pos + i, vocab);
                     mask_spans.emplace_back(mask_storage[static_cast<std::size_t>(i)]);
@@ -297,7 +297,7 @@ TEST_CASE("device_dspark_verify: explicit full, partial and zero acceptance roll
 
             std::vector<std::vector<std::uint64_t>> mask_storage(static_cast<std::size_t>(k + 1));
             std::vector<std::span<const std::uint64_t>> mask_spans;
-            mask_spans.reserve(static_cast<std::size_t>(k + 1));
+            mask_spans.reserve(static_cast<std::size_t>(k) + 1u);
             for (int i = 0; i <= k; ++i) {
                 mask_storage[static_cast<std::size_t>(i)] = mask_for_position(pos + i, vocab);
                 mask_spans.emplace_back(mask_storage[static_cast<std::size_t>(i)]);

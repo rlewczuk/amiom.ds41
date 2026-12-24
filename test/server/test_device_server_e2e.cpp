@@ -5,6 +5,7 @@
 // synthetic 4-layer DS4.1-geometry GGUF with DeepSeek special tokens. Strictly HIP-free test binary.
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <openssl/ssl.h>
 #include <signal.h>
@@ -62,8 +63,8 @@ std::vector<std::byte> make_f32_payload(std::size_t n, float val) {
 std::vector<std::byte> make_bf16_payload(std::size_t n, float scale, int seed) {
     std::vector<std::byte> out(n * 2u);
     for (std::size_t i = 0; i < n; ++i) {
-        const std::uint32_t h =
-            static_cast<std::uint32_t>((i * 2654435761u) ^ (static_cast<std::uint32_t>(seed) * 2246822519u));
+        const std::uint32_t h = static_cast<std::uint32_t>(
+            (i * 2654435761ULL) ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(seed)) * 2246822519ULL));
         const float v = (static_cast<float>(h & 0xFFFFu) / 32768.0f - 1.0f) * scale;
         const std::uint16_t bits = BFloat16::from_float_rne(v).bits;
         std::memcpy(out.data() + i * 2u, &bits, 2u);
@@ -346,6 +347,7 @@ std::uint16_t parse_port_from_addr(const std::string& addr) {
 }  // namespace
 
 TEST_SUITE("device") {
+    // Disk writes (~64 MiB): ROCm libamd_comgr fatbin/JIT temp files in $TMPDIR on build/amiom child hipBLASLt init.
     TEST_CASE("device_server_e2e: 1-GPU HTTP & OpenSSL TLS end-to-end against real build/amiom") {
         // Note: synthetic 4-layer DS4.1 GGUF is < 2 MiB; ROCm amd_comgr JIT may write ~60 MiB on cold compile
         // into $TMPDIR/comgr-* (within docs/TESTING_MANUAL.md's 64 MiB cap with reason).
@@ -420,6 +422,9 @@ TEST_SUITE("device") {
                 },
                 startup_deadline);
             REQUIRE_MESSAGE(line.has_value(), "amiom-server did not reach ready in time");
+            if (!(line)) {
+                std::abort();
+            }
             const json j = json::parse(line->text, nullptr, false);
             if (!j.is_object()) {
                 continue;
@@ -710,6 +715,7 @@ TEST_SUITE("device") {
         }
     }
 
+    // Disk writes (~64 MiB): ROCm libamd_comgr fatbin/JIT temp files in $TMPDIR on build/amiom child hipBLASLt init.
     TEST_CASE("device_server_e2e: Open Responses dialect streaming over HTTP") {
         // Note: synthetic 4-layer DS4.1 GGUF is < 2 MiB; ROCm amd_comgr JIT may write ~60 MiB on cold compile
         // into $TMPDIR/comgr-* (within docs/TESTING_MANUAL.md's 64 MiB cap with reason).
@@ -755,6 +761,9 @@ TEST_SUITE("device") {
                 },
                 deadline);
             REQUIRE(line.has_value());
+            if (!(line)) {
+                std::abort();
+            }
             const json j = json::parse(line->text, nullptr, false);
             if (j.value("type", "") == "listening") {
                 port = parse_port_from_addr(j.value("address", ""));

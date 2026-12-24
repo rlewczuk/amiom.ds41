@@ -224,9 +224,9 @@ MtpMetadata inspect_mtp(const gguf::Reader& reader) {
 MtpMetadata inspect_mtp(const GgufSet& set) {
     std::vector<const gguf::TensorInfo*> ptrs;
     for (std::uint32_t s = 0; s < set.shard_count(); ++s) {
-        const auto ts = set.shard_header(s).tensors();
-        ptrs.reserve(ptrs.size() + ts.size());
-        for (const auto& t : ts) {
+        const auto& shard = set.shard_header(s);
+        ptrs.reserve(ptrs.size() + shard.tensors().size());
+        for (const auto& t : shard.tensors()) {
             ptrs.push_back(&t);
         }
     }

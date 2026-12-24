@@ -517,9 +517,9 @@ TEST_SUITE("score") {
     TEST_CASE("fail while a score line is being written: the final's positions equal the score lines written") {
         // Regression: the rows' lines were written before positions was published, so a fail() between the two
         // reported fewer positions than the score lines already on stdout.
-        EngineHarness h;
+        EngineHarness h({"fake.step_ms=5"});
         // stdout's second line, the first window's first row, after the admission's progress
-        h.out().slow_next_line(std::chrono::milliseconds(300), 1);
+        h.out().slow_next_line(std::chrono::milliseconds(300 * std::min(AMIOM_TEST_TIMEOUT_FACTOR, 5)), 1);
         h.start();
         h.send(score("s", sequence(200)));
         REQUIRE(h.out().wait_slow_started());

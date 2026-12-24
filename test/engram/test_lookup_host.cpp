@@ -100,7 +100,7 @@ HashTables make_test_tables() {
         h.tables[t].rows = 1000;
         for (int c = 0; c < kColumns; ++c) {
             h.tables[t].primes[c] = 31 + c * 2 + t * 5;
-            h.tables[t].offsets[c] = c * 17;
+            h.tables[t].offsets[c] = static_cast<std::int64_t>(c) * 17;
         }
         for (int m = 0; m < kMultipliers; ++m) {
             h.tables[t].multipliers[m] = 1009LL * (m + 1) + t * 37LL;
@@ -176,7 +176,7 @@ TEST_SUITE("host") {
         seeded.seed(R, std::span(seq).subspan(R - kHistory, kHistory));
         CHECK(seeded.next_position() == R);
         const auto suffix = seeded.hash(Step{Mode::Prefill, std::span(seq).subspan(R), R, Logits::None});
-        const std::size_t stride = static_cast<std::size_t>(kEngramLayers * kColumns);
+        const std::size_t stride = static_cast<std::size_t>(kEngramLayers) * static_cast<std::size_t>(kColumns);
         CHECK(std::equal(suffix.begin(), suffix.end(), expected.begin() + static_cast<std::ptrdiff_t>(R * stride)));
 
         // reset() restarts at 0; wrong start_pos or out-of-range token throws without mutating state.
@@ -255,7 +255,7 @@ TEST_SUITE("host") {
             for (int b = 0; b < 8; ++b) {
                 const std::uint16_t d16 = fp64_to_fp16(0.05 * (b + 1));
                 const double d = fp16_to_fp64(d16);
-                std::memcpy(raw.data() + b * 34, &d16, 2);
+                std::memcpy(raw.data() + static_cast<std::ptrdiff_t>(b) * 34, &d16, 2);
                 for (int i = 0; i < 32; ++i) {
                     const auto q = static_cast<std::int8_t>(static_cast<int>(rng() % 255) - 127);
                     raw[b * 34 + 2 + i] = static_cast<std::byte>(static_cast<std::uint8_t>(q));
@@ -333,8 +333,8 @@ TEST_SUITE("host") {
             std::vector<std::byte> raw(144, std::byte{0});
             const std::uint16_t fp16_one = 0x3C00u;       // +1.0
             const std::uint16_t fp16_neg_half = 0xB800u;  // -0.5
-            std::memcpy(raw.data() + 0 * 18, &fp16_one, 2);
-            std::memcpy(raw.data() + 7 * 18, &fp16_neg_half, 2);
+            std::memcpy(raw.data() + std::ptrdiff_t{0} * 18, &fp16_one, 2);
+            std::memcpy(raw.data() + std::ptrdiff_t{7} * 18, &fp16_neg_half, 2);
 
             // Block 0 (d = +1.0): encode all 16 LUT indices across qs[0..7] (lo=j, hi=8+j) plus qs[15]=0xC3.
             for (int j = 0; j < 8; ++j) {
@@ -479,7 +479,7 @@ TEST_SUITE("host") {
                 }
                 const std::uint16_t d16 = fp64_to_fp16(amax / 127.0);
                 const double d_actual = fp16_to_fp64(d16);
-                std::memcpy(raw.data() + b * 34, &d16, 2);
+                std::memcpy(raw.data() + static_cast<std::ptrdiff_t>(b) * 34, &d16, 2);
                 for (int i = 0; i < 32; ++i) {
                     const int q = std::clamp(static_cast<int>(std::llround(signal[b * 32 + i] / d_actual)), -127, 127);
                     raw[b * 34 + 2 + i] =
@@ -538,8 +538,8 @@ TEST_SUITE("host") {
             double max_range = 0.0;
             double max_min = 0.0;
             for (int g = 0; g < 8; ++g) {
-                double lo = signal[g * 32];
-                double hi = signal[g * 32];
+                double lo = signal[static_cast<std::size_t>(g) * 32u];
+                double hi = signal[static_cast<std::size_t>(g) * 32u];
                 for (int i = 1; i < 32; ++i) {
                     lo = std::min(lo, signal[g * 32 + i]);
                     hi = std::max(hi, signal[g * 32 + i]);
@@ -625,7 +625,7 @@ TEST_SUITE("host") {
                 }
                 const std::uint16_t d16 = fp64_to_fp16(d_est);
                 const double d_actual = fp16_to_fp64(d16);
-                std::memcpy(raw.data() + b * 18, &d16, 2);
+                std::memcpy(raw.data() + static_cast<std::ptrdiff_t>(b) * 18, &d16, 2);
                 for (int j = 0; j < 16; ++j) {
                     const std::uint8_t lo = nearest(d_actual, signal[b * 32 + j]);
                     const std::uint8_t hi = nearest(d_actual, signal[b * 32 + 16 + j]);

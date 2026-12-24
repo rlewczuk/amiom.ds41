@@ -126,10 +126,11 @@ std::size_t parse_smaps_anon_huge(std::istream& smaps, std::uintptr_t range_star
         if (dash != std::string_view::npos && dash < sp && (colon == std::string_view::npos || colon > dash)) {
             std::uintptr_t vma_start = 0;
             std::uintptr_t vma_end = 0;
-            const auto r1 = std::from_chars(sv.data(), sv.data() + dash, vma_start, 16);
-            const auto r2 = std::from_chars(sv.data() + dash + 1, sv.data() + sp, vma_end, 16);
-            if (r1.ec == std::errc{} && r1.ptr == sv.data() + dash && r2.ec == std::errc{} &&
-                r2.ptr == sv.data() + sp && vma_end > vma_start) {
+            const char* const p = line.data();
+            const auto r1 = std::from_chars(p, p + dash, vma_start, 16);
+            const auto r2 = std::from_chars(p + dash + 1, p + sp, vma_end, 16);
+            if (r1.ec == std::errc{} && r1.ptr == p + dash && r2.ec == std::errc{} && r2.ptr == p + sp &&
+                vma_end > vma_start) {
                 if (vma_end > range_start && vma_start < range_end) {
                     const std::uintptr_t ov_start = std::max(vma_start, range_start);
                     const std::uintptr_t ov_end = std::min(vma_end, range_end);
@@ -215,19 +216,20 @@ ThpPinnedPool::ThpPinnedPool(const ThpPoolConfig& cfg) {
         throw std::runtime_error("thp_pool: mmap of " + std::to_string(raw_bytes) + " B failed: " + std::strerror(err));
     }
 
-    const auto raw_addr = reinterpret_cast<std::uintptr_t>(raw);
-    const std::uintptr_t aligned_addr =
-        (raw_addr + detail::kHugePageSize - 1) & ~static_cast<std::uintptr_t>(detail::kHugePageSize - 1);
-    if (aligned_addr > raw_addr) {
-        (void)munmap(raw, static_cast<std::size_t>(aligned_addr - raw_addr));
+    auto* const raw_ptr = static_cast<std::byte*>(raw);
+    const auto raw_addr = reinterpret_cast<std::uintptr_t>(raw_ptr);
+    const std::size_t rem = raw_addr % detail::kHugePageSize;
+    const std::size_t lead_slack = (rem == 0) ? 0 : (detail::kHugePageSize - rem);
+    if (lead_slack > 0) {
+        (void)munmap(raw_ptr, lead_slack);
     }
-    const std::uintptr_t raw_end = raw_addr + raw_bytes;
-    const std::uintptr_t aligned_end = aligned_addr + mapped_bytes;
-    if (raw_end > aligned_end) {
-        (void)munmap(reinterpret_cast<void*>(aligned_end), static_cast<std::size_t>(raw_end - aligned_end));
+    std::byte* const aligned_ptr = raw_ptr + lead_slack;
+    const std::size_t tail_slack = raw_bytes - lead_slack - mapped_bytes;
+    if (tail_slack > 0) {
+        (void)munmap(aligned_ptr + mapped_bytes, tail_slack);
     }
 
-    data_ = reinterpret_cast<std::byte*>(aligned_addr);
+    data_ = aligned_ptr;
     bytes_ = mapped_bytes;
 
     try {

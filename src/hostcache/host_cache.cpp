@@ -455,7 +455,8 @@ struct HostCache::Impl {
                 continue;
             }
             const ExpertIndex e = expert_of[s];
-            if (best == kNone || heat[e] < heat[best_e] || (heat[e] == heat[best_e] && e < best_e)) {
+            const float he = heat[e];
+            if (best == kNone || he < heat[best_e] || (he == heat[best_e] && e < best_e)) {
                 best = s;
                 best_e = e;
             }
@@ -1570,7 +1571,9 @@ void HostCache::start_fill(
         throw std::logic_error("host_cache: start_fill after a lease");
     }
     std::vector<std::uint32_t> ids;
+    ids.reserve(host_loads.size());
     std::vector<std::uint32_t> pending_ids;
+    pending_ids.reserve(m.pending.size());
     for (const placement::Prefetch& p : host_loads) {
         (void)m.expert_index(p.layer, p.expert);
         ids.push_back(p.id);
@@ -1752,7 +1755,7 @@ void HostCache::Impl::fill_run(
     sh.cv.notify_all();
 }
 
-void HostCache::wait_fill(std::function<void()> on_progress) {
+void HostCache::wait_fill(const std::function<void()>& on_progress) {
     Impl& m = *impl_;
     if (!m.fill_started) {
         throw std::logic_error("host_cache: wait_fill before start_fill");

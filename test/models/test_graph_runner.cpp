@@ -176,9 +176,9 @@ EngramColdFixture make_engram_cold_fixture(amiom::Device& dev) {
     for (int i = 0; i < args.vocab_size; ++i) {
         token_map[static_cast<std::size_t>(i)] = i * 3 + 1;
     }
-    std::vector<std::int64_t> primes(2u * amiom::engram::kColumns);
-    std::vector<std::int64_t> offsets(2u * amiom::engram::kColumns);
-    std::vector<std::int64_t> mults(2u * amiom::engram::kMultipliers);
+    std::vector<std::int64_t> primes(std::size_t{2} * amiom::engram::kColumns);
+    std::vector<std::int64_t> offsets(std::size_t{2} * amiom::engram::kColumns);
+    std::vector<std::int64_t> mults(std::size_t{2} * amiom::engram::kMultipliers);
     for (std::size_t t = 0u; t < 2u; ++t) {
         const std::int64_t rows = (t == 0u) ? kEngramRows0 : kEngramRows1;
         for (int c = 0; c < amiom::engram::kColumns; ++c) {
@@ -368,7 +368,8 @@ EngramColdFixture make_engram_cold_fixture(amiom::Device& dev) {
             .matrix_dtypes = {amiom::DataType::MXFP4, amiom::DataType::MXFP4, amiom::DataType::MXFP4},
             .matrix_slice_bytes = {w1_slice, w3_slice, w2_slice},
         });
-    bw.expert_slots.map.resize(static_cast<std::size_t>(args.n_layers * args.n_routed_experts));
+    bw.expert_slots.map.resize(
+        static_cast<std::size_t>(args.n_layers) * static_cast<std::size_t>(args.n_routed_experts));
     bw.expert_slots.pools.resize(1);
     bw.expert_slots.pools[0].resize(static_cast<std::size_t>(args.n_layers));
     for (int l = 0; l < args.n_layers; ++l) {
@@ -377,13 +378,13 @@ EngramColdFixture make_engram_cold_fixture(amiom::Device& dev) {
         pool.w3 = exp_w3_hot;
         pool.w2 = exp_w2_hot;
         pool.expert_ids = {0, 1};
-        bw.expert_slots.map[static_cast<std::size_t>(l * args.n_routed_experts + 0)] =
+        bw.expert_slots.map[static_cast<std::size_t>(l) * static_cast<std::size_t>(args.n_routed_experts) + 0u] =
             amiom::model::ExpertSlot{.rank = 0, .slot = 0};
-        bw.expert_slots.map[static_cast<std::size_t>(l * args.n_routed_experts + 1)] =
+        bw.expert_slots.map[static_cast<std::size_t>(l) * static_cast<std::size_t>(args.n_routed_experts) + 1u] =
             amiom::model::ExpertSlot{.rank = 0, .slot = 1};
-        bw.expert_slots.map[static_cast<std::size_t>(l * args.n_routed_experts + 2)] =
+        bw.expert_slots.map[static_cast<std::size_t>(l) * static_cast<std::size_t>(args.n_routed_experts) + 2u] =
             amiom::model::ExpertSlot{.rank = -1, .slot = -1};
-        bw.expert_slots.map[static_cast<std::size_t>(l * args.n_routed_experts + 3)] =
+        bw.expert_slots.map[static_cast<std::size_t>(l) * static_cast<std::size_t>(args.n_routed_experts) + 3u] =
             amiom::model::ExpertSlot{.rank = -1, .slot = -1};
     }
     fx.weights = std::move(bw);
@@ -637,7 +638,7 @@ TEST_SUITE("host") {
         picks[3] = 2;
         picks[4] = 1;
         picks[5] = 0;
-        for (std::size_t i = 3u * kTopK; i < kR * kTopK; ++i) {
+        for (std::size_t i = std::size_t{3} * kTopK; i < kR * kTopK; ++i) {
             picks[i] = 0;  // valid hot ID on padded row — must still be masked to -1
         }
         std::array<std::vector<std::int32_t>, 4> hot_vecs;
@@ -657,7 +658,7 @@ TEST_SUITE("host") {
         CHECK(hot_vecs[2][3] == kSkipRowSentinel);
         CHECK(hot_vecs[3][3] == kSkipRowSentinel);
         for (std::size_t r = 0u; r < 4u; ++r) {
-            for (std::size_t i = 3u * kTopK; i < kR * kTopK; ++i) {
+            for (std::size_t i = std::size_t{3} * kTopK; i < kR * kTopK; ++i) {
                 CHECK(hot_vecs[r][i] == kSkipRowSentinel);
             }
         }
@@ -2012,6 +2013,7 @@ TEST_SUITE("device") {
     }
 
     // Disk writes: 8-64 MiB transient amd_comgr Tensile .co unpack on first M > 8 hipBLASLt BF16/F32 dispatch.
+    // Disk writes (~61 MiB): ROCm libamd_comgr fatbin/JIT temp files in $TMPDIR on first hipBLASLt/rocBLAS init.
     TEST_CASE("prefill prompt extent reaches cold hook per chunk and drives threshold isolation") {
         amiom::Device dev(0);
         const amiom::model::BackboneWeights bw = make_synthetic_40l_weights(dev);

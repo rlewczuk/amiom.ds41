@@ -123,8 +123,8 @@ ordered_json response_object(const gen::CacheIdentity& id, const gen::Usage& usa
         return nullptr;
     }
     const ordered_json& f = usage.cache.final;
-    const auto from_final = [&](const char* key, ordered_json fallback) {
-        return f.is_object() && f.contains(key) ? f[key] : std::move(fallback);
+    const auto from_final = [&](const char* key, const ordered_json& fallback) {
+        return f.is_object() && f.contains(key) ? f[key] : fallback;
     };
     return {
         {"entry", from_final("entry", id.entry ? ordered_json(*id.entry) : ordered_json(nullptr))},
@@ -178,7 +178,7 @@ void relay(Log& log, Response& r, const Answer& answer, ordered_json head) {
 // The path's {entry}: a valid name, or (anonymous) a `~` name; else 400 invalid_value.
 std::optional<std::string> path_entry(Log& log, const Request& q, Response& r, bool anonymous) {
     const auto it = q.params.find("entry");
-    const std::string entry = it == q.params.end() ? "" : it->second;
+    std::string entry = it == q.params.end() ? "" : it->second;
     if (valid_entry_name(entry) || (anonymous && anonymous_name(entry))) {
         return entry;
     }

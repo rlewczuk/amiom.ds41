@@ -40,6 +40,7 @@ TEST_CASE("hold: a held object is never evicted; allocate fails while held and l
     REQUIRE(m->cached_tokens == 32);
     REQUIRE(m->hold.objects().size() == 5);  // Blocks 1..4 and the point: Block 5 is free
     std::vector<Buffer> live;
+    live.reserve(5);
     for (int i = 0; i < 5; ++i) {
         live.push_back(buffer(s));  // the last one evicts Block 5
     }
@@ -65,6 +66,7 @@ TEST_CASE("eviction: a pool of 40 objects filled with 200 over 5 chains evicts L
     Recorder hooks;
     s.set_hooks(&hooks);
     std::vector<Chain> chains;
+    chains.reserve(5);
     for (int i = 0; i < 5; ++i) {
         chains.emplace_back(test_ns(), ids(4 * 72, 100000 * (i + 1)));
     }
@@ -171,9 +173,9 @@ TEST_CASE("publish_pinned: atomically pins below min_tokens, survives pressure, 
     CHECK(s.entries().empty());
     CHECK(hooks.stored_count == 2);
     REQUIRE(s.object(ObjectKind::block, c.at(512)).has_value());
-    CHECK(s.object(ObjectKind::block, c.at(512))->pinned);
+    CHECK(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, c.at(512))).pinned);
     REQUIRE(s.object(ObjectKind::point, c.at(512)).has_value());
-    CHECK(s.object(ObjectKind::point, c.at(512))->pinned);
+    CHECK(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::point, c.at(512))).pinned);
 
     // Unrelated allocations/commits fill the remaining 2 slots and try to force eviction:
     // pinned block@512 and point@512 stay resident and untouched.
@@ -205,9 +207,9 @@ TEST_CASE("publish_pinned: atomically pins below min_tokens, survives pressure, 
     // Release Hold: objects unpin and become immediately evictable.
     hold.reset();
     REQUIRE(s.object(ObjectKind::block, c.at(512)).has_value());
-    CHECK_FALSE(s.object(ObjectKind::block, c.at(512))->pinned);
+    CHECK_FALSE(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, c.at(512))).pinned);
     REQUIRE(s.object(ObjectKind::point, c.at(512)).has_value());
-    CHECK_FALSE(s.object(ObjectKind::point, c.at(512))->pinned);
+    CHECK_FALSE(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::point, c.at(512))).pinned);
 
     live.push_back(buffer(s));
     live.push_back(buffer(s));
@@ -246,9 +248,9 @@ TEST_CASE("publish_pinned: reuses already-stored prefix blocks and pins full ran
     // Dropping h1 leaves block@8 still pinned by h2.
     h1 = Hold{};
     REQUIRE(s.object(ObjectKind::block, c.at(B)).has_value());
-    CHECK(s.object(ObjectKind::block, c.at(B))->pinned);
+    CHECK(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, c.at(B))).pinned);
     h2 = Hold{};
-    CHECK_FALSE(s.object(ObjectKind::block, c.at(B))->pinned);
+    CHECK_FALSE(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, c.at(B))).pinned);
 }
 
 TEST_CASE("publish_pinned: rejects SSD-only records without host payload and leaves zero orphans on incomplete chain") {
@@ -261,7 +263,7 @@ TEST_CASE("publish_pinned: rejects SSD-only records without host payload and lea
     // Insert an SSD-only block@B with no host payload.
     s.insert_lower(Tier::ssd, ObjectKind::block, c.at(B), B, 1, clock.t);
     REQUIRE(s.object(ObjectKind::block, c.at(B)).has_value());
-    CHECK(s.object(ObjectKind::block, c.at(B))->object.host == nullptr);
+    CHECK(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, c.at(B))).object.host == nullptr);
 
     // Passing only point@B must fail (SSD-only block has no host payload) and must not insert point@B.
     {

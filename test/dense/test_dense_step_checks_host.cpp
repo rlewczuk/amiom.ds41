@@ -543,14 +543,14 @@ TEST_SUITE("perf_breakdown") {
         lo.add(std::numeric_limits<double>::quiet_NaN());
         CHECK(lo.count() == 3);
         REQUIRE(lo.p50().has_value());
-        CHECK(*lo.p50() == doctest::Approx(perf::LatencyHistogram::kMinMs));
+        CHECK(lo.p50().value_or(-1.0) == doctest::Approx(perf::LatencyHistogram::kMinMs));
 
         perf::LatencyHistogram hi;
         hi.add(perf::LatencyHistogram::kMaxMs);
         hi.add(1e9);
         CHECK(hi.count() == 2);
         REQUIRE(hi.p50().has_value());
-        CHECK(*hi.p50() == doctest::Approx(perf::LatencyHistogram::kMaxMs));
+        CHECK(hi.p50().value_or(-1.0) == doctest::Approx(perf::LatencyHistogram::kMaxMs));
 
         perf::LatencyHistogram a;
         for (int i = 0; i < 5; ++i) {
@@ -558,7 +558,7 @@ TEST_SUITE("perf_breakdown") {
         }
         REQUIRE(a.p50().has_value());
         // Within 2^(1/64) (~1.1%) of 4.0 ms.
-        CHECK(*a.p50() == doctest::Approx(4.0).epsilon(0.012));
+        CHECK(a.p50().value_or(-1.0) == doctest::Approx(4.0).epsilon(0.012));
 
         perf::LatencyHistogram b;
         for (int i = 0; i < 6; ++i) {
@@ -568,12 +568,12 @@ TEST_SUITE("perf_breakdown") {
         CHECK(sum.count() == 11);
         REQUIRE(sum.p50().has_value());
         // Rank 6 of 11 falls in the 16.0 ms bin.
-        CHECK(*sum.p50() == doctest::Approx(16.0).epsilon(0.012));
+        CHECK(sum.p50().value_or(-1.0) == doctest::Approx(16.0).epsilon(0.012));
 
         const perf::LatencyHistogram diff = sum - b;
         CHECK(diff.count() == 5);
         REQUIRE(diff.p50().has_value());
-        CHECK(*diff.p50() == doctest::Approx(4.0).epsilon(0.012));
+        CHECK(diff.p50().value_or(-1.0) == doctest::Approx(4.0).epsilon(0.012));
     }
 
     TEST_CASE("Breakdown: exclusive Scope nesting, untimed mode, Totals + and -") {

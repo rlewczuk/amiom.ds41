@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <cmath>
@@ -38,6 +39,9 @@ pc::Key test_ns() {
 pc::Buffer make_buf(pc::Store& store, std::uint64_t bytes, std::uint8_t fill) {
     auto buf = store.allocate(bytes);
     REQUIRE(buf.has_value());
+    if (!(buf)) {
+        std::abort();
+    }
     for (std::byte& b : buf->span()) {
         b = static_cast<std::byte>(fill);
     }
@@ -111,7 +115,7 @@ TEST_CASE("mixed text and visual-span sequences round-trip through Chain and Sto
     CHECK(text_chain.at(kBlock) != mixed_chain.at(kBlock));
     CHECK(text_chain.at(kLen) != mixed_chain.at(kLen));
 
-    pc::Store store(ns, {.host_bytes = 64u * 1024 * 1024, .block_tokens = kBlock, .sweeper = false});
+    pc::Store store(ns, {.host_bytes = 64ULL * 1024 * 1024, .block_tokens = kBlock, .sweeper = false});
     CHECK(store.block_tokens() == kBlock);
 
     auto commit_seq = [&](const std::string& id, const pc::Chain& chain, std::uint8_t tag) {
@@ -182,6 +186,9 @@ TEST_CASE("PointKind smart values preserve ordinals and round-trip through ssd_f
     const std::vector<std::byte> bytes = pc::ssd::encode_entry(e);
     const auto decoded = pc::ssd::decode_entry(bytes);
     REQUIRE(decoded.has_value());
+    if (!(decoded)) {
+        std::abort();
+    }
     REQUIRE(decoded->points.size() == e.points.size());
     for (std::size_t i = 0; i < e.points.size(); ++i) {
         CHECK(decoded->points[i].position == e.points[i].position);
@@ -191,6 +198,7 @@ TEST_CASE("PointKind smart values preserve ordinals and round-trip through ssd_f
 
     // Corrupt a point kind to 8 (out of range) and re-sign? Instead encode a bogus cast and ensure decode rejects it.
     pc::Entry bad = e;
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange) -- intentional out-of-range enum test
     bad.points = {{.position = 1, .kind = static_cast<pc::PointKind>(8), .turn = 0}};
     const std::vector<std::byte> bad_bytes = pc::ssd::encode_entry(bad);
     CHECK_FALSE(pc::ssd::decode_entry(bad_bytes).has_value());
@@ -281,6 +289,9 @@ TEST_CASE("RestorePointDag protects smart ancestors under host pressure until de
 
     const auto head_dag = store.point_dag(head_key);
     REQUIRE(head_dag.has_value());
+    if (!(head_dag)) {
+        std::abort();
+    }
     CHECK(head_dag->key == head_key);
     CHECK(head_dag->position == 1024);
     CHECK(head_dag->kind == pc::PointKind::head);
@@ -292,15 +303,27 @@ TEST_CASE("RestorePointDag protects smart ancestors under host pressure until de
 
     const auto desc_a_dag = store.point_dag(desc_a_key);
     REQUIRE(desc_a_dag.has_value());
+    if (!(desc_a_dag)) {
+        std::abort();
+    }
     REQUIRE(desc_a_dag->parent.has_value());
-    CHECK(*desc_a_dag->parent == head_key);
+    CHECK(desc_a_dag->parent.has_value());
+    if (desc_a_dag->parent.has_value()) {
+        CHECK(*desc_a_dag->parent == head_key);
+    }
     CHECK(desc_a_dag->below.empty());
     CHECK_FALSE(desc_a_dag->dag_protected);
 
     const auto desc_b_dag = store.point_dag(desc_b_key);
     REQUIRE(desc_b_dag.has_value());
+    if (!(desc_b_dag)) {
+        std::abort();
+    }
     REQUIRE(desc_b_dag->parent.has_value());
-    CHECK(*desc_b_dag->parent == head_key);
+    CHECK(desc_b_dag->parent.has_value());
+    if (desc_b_dag->parent.has_value()) {
+        CHECK(*desc_b_dag->parent == head_key);
+    }
     CHECK_FALSE(desc_b_dag->dag_protected);
 
     // Inspect eviction order: desc_a (unprotected kept) must come BEFORE head (dag_protected kept),
@@ -338,6 +361,9 @@ TEST_CASE("RestorePointDag protects smart ancestors under host pressure until de
     CHECK_FALSE(store.is_dag_protected(head_key));
     const auto head_after = store.point_dag(head_key);
     REQUIRE(head_after.has_value());
+    if (!(head_after)) {
+        std::abort();
+    }
     CHECK(head_after->descendant_count == 0);
     CHECK(head_after->below.empty());
     CHECK_FALSE(head_after->dag_protected);
@@ -411,6 +437,9 @@ TEST_CASE("RestorePointDag tracks fork lineage and unprotects when descendant en
     CHECK(store.is_dag_protected(fork_key));
     const auto dag = store.point_dag(fork_key);
     REQUIRE(dag.has_value());
+    if (!(dag)) {
+        std::abort();
+    }
     CHECK(dag->kind == pc::PointKind::fork);
     REQUIRE(dag->below.size() == 1);
     CHECK(dag->below[0] == child_key);
@@ -421,6 +450,9 @@ TEST_CASE("RestorePointDag tracks fork lineage and unprotects when descendant en
     CHECK_FALSE(store.is_dag_protected(fork_key));
     const auto dag_after = store.point_dag(fork_key);
     REQUIRE(dag_after.has_value());
+    if (!(dag_after)) {
+        std::abort();
+    }
     CHECK(dag_after->below.empty());
     CHECK(dag_after->descendant_count == 0);
 }
@@ -486,6 +518,9 @@ TEST_CASE("RestorePointDag handles SSD-only boundary links, multi-ref PointKind 
     {
         const auto dag = store.point_dag(key1024);
         REQUIRE(dag.has_value());
+        if (!(dag)) {
+            std::abort();
+        }
         CHECK(dag->kind == pc::PointKind::head);
         REQUIRE(dag->below.size() == 1);
         CHECK(dag->below[0] == key1536);
@@ -499,6 +534,9 @@ TEST_CASE("RestorePointDag handles SSD-only boundary links, multi-ref PointKind 
     {
         const auto dag = store.point_dag(key1024);
         REQUIRE(dag.has_value());
+        if (!(dag)) {
+            std::abort();
+        }
         CHECK(dag->kind == pc::PointKind::head);
         CHECK(dag->descendant_count == 1);
         CHECK(dag->dag_protected);
@@ -529,6 +567,9 @@ TEST_CASE("RestorePointDag handles SSD-only boundary links, multi-ref PointKind 
     {
         const auto dag512 = store.point_dag(key512);
         REQUIRE(dag512.has_value());
+        if (!(dag512)) {
+            std::abort();
+        }
         REQUIRE(dag512->below.size() == 1);
         CHECK(dag512->below[0] == key1024);
         CHECK(dag512->descendant_count == 3);  // 1024, 1536, 2048
@@ -536,6 +577,9 @@ TEST_CASE("RestorePointDag handles SSD-only boundary links, multi-ref PointKind 
 
         const auto dag1024 = store.point_dag(key1024);
         REQUIRE(dag1024.has_value());
+        if (!(dag1024)) {
+            std::abort();
+        }
         REQUIRE(dag1024->below.size() == 1);
         CHECK(dag1024->below[0] == key1536);
         CHECK(dag1024->descendant_count == 2);  // 1536, 2048
@@ -549,6 +593,9 @@ TEST_CASE("RestorePointDag handles SSD-only boundary links, multi-ref PointKind 
     {
         const auto dag1024 = store.point_dag(key1024);
         REQUIRE(dag1024.has_value());
+        if (!(dag1024)) {
+            std::abort();
+        }
         REQUIRE(dag1024->below.size() == 1);
         CHECK(dag1024->below[0] == key1536);
         CHECK(dag1024->descendant_count == 1);
@@ -560,6 +607,9 @@ TEST_CASE("RestorePointDag handles SSD-only boundary links, multi-ref PointKind 
     {
         const auto dag1024 = store.point_dag(key1024);
         REQUIRE(dag1024.has_value());
+        if (!(dag1024)) {
+            std::abort();
+        }
         CHECK(dag1024->below.empty());
         CHECK(dag1024->descendant_count == 0);
         CHECK_FALSE(dag1024->dag_protected);
@@ -696,7 +746,7 @@ TEST_CASE("ExactnessGuard enforces alignment, capture boundaries, and zero-hole 
     // Zero-hole pinning and resume clamping with compact_device_layout (kv_format = 2).
     const Format1Policy policy(compact_device_layout());
     const pc::Key ns = test_ns();
-    pc::Store store(ns, {.host_bytes = 64u * 1024 * 1024, .block_tokens = 512, .sweeper = false});
+    pc::Store store(ns, {.host_bytes = 64ULL * 1024 * 1024, .block_tokens = 512, .sweeper = false});
     std::vector<std::int32_t> toks(1600);
     for (std::int32_t i = 0; i < 1600; ++i) {
         toks[static_cast<std::size_t>(i)] = 10 + i;
@@ -875,7 +925,7 @@ TEST_CASE("cache_lookup enforces M-alignment clamping, zero-hole fallback, and i
     const pc::Key ns = test_ns();
     double now_s = 100.0;
     pc::Store store(
-        ns, {.host_bytes = 64u * 1024 * 1024, .block_tokens = 512, .now = [&] { return now_s; }, .sweeper = false});
+        ns, {.host_bytes = 64ULL * 1024 * 1024, .block_tokens = 512, .now = [&] { return now_s; }, .sweeper = false});
 
     std::vector<std::int32_t> toks(1600);
     for (std::int32_t i = 0; i < 1600; ++i) {
@@ -925,7 +975,13 @@ TEST_CASE("cache_lookup enforces M-alignment clamping, zero-hole fallback, and i
         const auto p1024 = store.object(pc::ObjectKind::point, chain.at(1024));
         const auto p1030 = store.object(pc::ObjectKind::point, chain.at(1030));
         REQUIRE(p1024.has_value());
+        if (!(p1024)) {
+            std::abort();
+        }
         REQUIRE(p1030.has_value());
+        if (!(p1030)) {
+            std::abort();
+        }
         CHECK(p1024->last_used == doctest::Approx(200.0));
         CHECK(p1030->last_used == doctest::Approx(100.0));
     }
@@ -935,7 +991,10 @@ TEST_CASE("cache_lookup enforces M-alignment clamping, zero-hole fallback, and i
         double miss_now = 50.0;
         pc::Store unaligned_store(
             ns,
-            {.host_bytes = 64u * 1024 * 1024, .block_tokens = 512, .now = [&] { return miss_now; }, .sweeper = false});
+            {.host_bytes = 64ULL * 1024 * 1024,
+             .block_tokens = 512,
+             .now = [&] { return miss_now; },
+             .sweeper = false});
         pc::Turn t;
         t.id = "only-unaligned";
         t.chain = &chain;
@@ -963,6 +1022,9 @@ TEST_CASE("cache_lookup enforces M-alignment clamping, zero-hole fallback, and i
         CHECK(st.cached_tokens == 0);
         const auto p1030 = unaligned_store.object(pc::ObjectKind::point, chain.at(1030));
         REQUIRE(p1030.has_value());
+        if (!(p1030)) {
+            std::abort();
+        }
         CHECK(p1030->last_used == doctest::Approx(50.0));
     }
 
@@ -1115,6 +1177,9 @@ TEST_CASE("Engine captures head, pre_answer (surviving think stripping), and lea
 
         const auto entry1 = h.engine().prompt_cache()->entry("conv1");
         REQUIRE(entry1.has_value());
+        if (!(entry1)) {
+            std::abort();
+        }
         bool has_head = false;
         bool has_pre_answer = false;
         for (const pc::PointRef& pr : entry1->entry.points) {
@@ -1220,6 +1285,9 @@ TEST_CASE("Engine captures head, pre_answer (surviving think stripping), and lea
         const pc::Key fork_key = chain_b.at(1280);
         const auto fork_dag = store.point_dag(fork_key);
         REQUIRE(fork_dag.has_value());
+        if (!(fork_dag)) {
+            std::abort();
+        }
         CHECK(fork_dag->kind == pc::PointKind::fork);
         CHECK(fork_dag->position == 1280);
         CHECK(fork_dag->below.size() >= 1);
@@ -1266,7 +1334,7 @@ TEST_CASE("PromptCache Options::smart_points enforces M-align in admit/targets a
     const amiom::engine::ByteCodec codec(amiom::test::engine::deepseek_fake());
 
     PromptCache::Options opts;
-    opts.host_bytes = 64u * 1024 * 1024;
+    opts.host_bytes = 64ULL * 1024 * 1024;
     opts.ns = test_ns();
     opts.retention.min_tokens = 16;  // overridden by smart_points->prefix_min_tokens = 1024
     opts.sessions = 1;
@@ -1388,7 +1456,7 @@ TEST_CASE("PromptCache Options::smart_points enforces M-align in admit/targets a
 TEST_CASE("Store lazy point_dag preserves exact DAG state across fork, overwrite, remove, and 1,000 forks") {
     const pc::Key ns = test_ns();
     constexpr std::int32_t kBlock = 512;
-    pc::Store store(ns, {.host_bytes = 64u * 1024 * 1024, .block_tokens = kBlock, .sweeper = false});
+    pc::Store store(ns, {.host_bytes = 64ULL * 1024 * 1024, .block_tokens = kBlock, .sweeper = false});
 
     std::vector<std::int32_t> tok_root(1024);
     for (std::int32_t i = 0; i < 1024; ++i) {
@@ -1461,6 +1529,9 @@ TEST_CASE("Store lazy point_dag preserves exact DAG state across fork, overwrite
     {
         const auto node = store.point_dag(head_key);
         REQUIRE(node.has_value());
+        if (!(node)) {
+            std::abort();
+        }
         CHECK(node->descendant_count == 2);
         CHECK(node->dag_protected);
         CHECK(node->below == std::vector<pc::Key>{desc_a_key, desc_b_key});
@@ -1472,11 +1543,17 @@ TEST_CASE("Store lazy point_dag preserves exact DAG state across fork, overwrite
     {
         const auto node = store.point_dag(head_key);
         REQUIRE(node.has_value());
+        if (!(node)) {
+            std::abort();
+        }
         CHECK(node->descendant_count == 2);
         CHECK(node->dag_protected);
         CHECK(node->below == std::vector<pc::Key>{desc_a_key, desc_b_key});
         const auto info = store.entry("fork-a");
         REQUIRE(info.has_value());
+        if (!(info)) {
+            std::abort();
+        }
         REQUIRE(info->entry.below_links.size() == 2);
         CHECK(info->entry.below_links[0].parent == head_key);
         CHECK(info->entry.below_links[0].child == desc_a_key);
@@ -1489,6 +1566,9 @@ TEST_CASE("Store lazy point_dag preserves exact DAG state across fork, overwrite
     {
         const auto node = store.point_dag(head_key);
         REQUIRE(node.has_value());
+        if (!(node)) {
+            std::abort();
+        }
         CHECK(node->descendant_count == 1);
         CHECK(node->dag_protected);
         CHECK(node->below == std::vector<pc::Key>{desc_a_key});
@@ -1501,6 +1581,9 @@ TEST_CASE("Store lazy point_dag preserves exact DAG state across fork, overwrite
     {
         const auto node = store.point_dag(head_key);
         REQUIRE(node.has_value());
+        if (!(node)) {
+            std::abort();
+        }
         CHECK(node->descendant_count == 0);
         CHECK_FALSE(node->dag_protected);
         CHECK(node->below.empty());
@@ -1541,6 +1624,9 @@ TEST_CASE("Store lazy point_dag preserves exact DAG state across fork, overwrite
 
     const auto scale_node = store.point_dag(scale_head);
     REQUIRE(scale_node.has_value());
+    if (!(scale_node)) {
+        std::abort();
+    }
     CHECK(scale_node->descendant_count == 1);
     CHECK(scale_node->dag_protected);
     CHECK(scale_node->below == std::vector<pc::Key>{scale_end});

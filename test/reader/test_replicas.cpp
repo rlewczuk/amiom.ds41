@@ -301,8 +301,8 @@ TEST_SUITE("reader") {
         fs::create_directories(r2);
 
         const auto mshards = write_synthetic_multi(primary, "main");
-        const fs::path m0 = mshards[0];
-        const fs::path m1 = mshards[1];
+        const fs::path& m0 = mshards[0];
+        const fs::path& m1 = mshards[1];
 
         const fs::path h0 = primary / "host-iq2.gguf";
         {

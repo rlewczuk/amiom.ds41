@@ -104,13 +104,13 @@ PromotionPipeline::PromotionPipeline(
     PromotionPacingGate& pacing_gate,
     reader::Reader* reader,
     std::span<Device* const> devices) :
-    world_size_(world_size),
     chunk_bytes_(config.promotion_chunk_bytes),
-    cpus_(config.cpus),
-    upload_(config.upload),
     writer_(writer),
     pacing_gate_(pacing_gate),
     reader_(reader),
+    cpus_(config.cpus),
+    upload_(config.upload),
+    world_size_(world_size),
     register_staging_with_hip_(!devices.empty()) {
     if (world_size != 1 && world_size != 2 && world_size != 4) {
         throw std::invalid_argument(
@@ -240,8 +240,11 @@ void PromotionPipeline::loads_progress(bool ok, std::unique_lock<std::mutex>& lo
         return;
     }
     ++(ok ? loads_report_.experts : loads_report_.failed);
-    if (loads_left_ > 0u && --loads_left_ == 0u) {
-        report_loads(lock);
+    if (loads_left_ > 0u) {
+        --loads_left_;
+        if (loads_left_ == 0u) {
+            report_loads(lock);
+        }
     }
 }
 
@@ -331,7 +334,7 @@ void PromotionPipeline::run_rank(RankWorker& worker) {
             if (staging_used[static_cast<std::size_t>(b)] && staging_events[static_cast<std::size_t>(b)]) {
                 try {
                     staging_events[static_cast<std::size_t>(b)]->synchronize();
-                } catch (...) {
+                } catch (...) {  // NOLINT(bugprone-empty-catch) -- destructor teardown path
                     // Destructor teardown path: swallow synchronize errors after stop.
                 }
             }
@@ -534,7 +537,7 @@ void PromotionPipeline::execute_job(
                             for (const auto& p : pending) {
                                 try {
                                     reader.cancel(p.ticket);
-                                } catch (...) {
+                                } catch (...) {  // NOLINT(bugprone-empty-catch) -- noexcept destructor cleanup
                                 }
                             }
                             for (auto& p : pending) {
@@ -703,7 +706,7 @@ void PromotionPipeline::execute_job(
     if (uploading && upload_) {
         try {
             upload_(rank, false);
-        } catch (...) {
+        } catch (...) {  // NOLINT(bugprone-empty-catch) -- best-effort upload callback reset
         }
     }
 

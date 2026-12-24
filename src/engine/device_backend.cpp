@@ -947,7 +947,7 @@ struct DeviceBackend::Impl {
             sessions[static_cast<std::size_t>(s)].last_logits.resize(static_cast<std::size_t>(args.vocab_size), 0.0f);
             sessions[static_cast<std::size_t>(s)].picks.dspark_gate_reason = last_dspark_gate_reason;
             if (s < scheduler->config().max_sessions) {
-                (void)scheduler->admit(static_cast<std::uint64_t>(s + 1), context_length, 0);
+                (void)scheduler->admit(static_cast<std::uint64_t>(s) + 1u, context_length, 0);
             }
         }
     }
@@ -957,7 +957,7 @@ struct DeviceBackend::Impl {
             if (d != nullptr) {
                 try {
                     d->synchronize();
-                } catch (...) {
+                } catch (...) {  // NOLINT(bugprone-empty-catch) -- noexcept destructor cleanup
                 }
             }
         }
@@ -1059,6 +1059,7 @@ struct DeviceBackend::Impl {
             if (n_acc > 0) {
                 std::vector<std::int32_t> tail;
                 const auto& prev = *st.saved_engram_state;
+                tail.reserve(static_cast<std::size_t>(prev.tail_len) + static_cast<std::size_t>(n_acc));
                 for (std::uint8_t i = 0; i < prev.tail_len; ++i) {
                     tail.push_back(prev.tail[i]);
                 }
@@ -1117,7 +1118,7 @@ struct DeviceBackend::Impl {
                     scheduler->advance_restored(s, pos);
                 } else {
                     scheduler->release(s);
-                    const auto admitted = scheduler->admit(static_cast<std::uint64_t>(s + 1), context_length, pos);
+                    const auto admitted = scheduler->admit(static_cast<std::uint64_t>(s) + 1u, context_length, pos);
                     if (!admitted || *admitted != s) {
                         throw DeviceError("MultiSessionScheduler: failed to re-admit session " + std::to_string(s));
                     }

@@ -188,7 +188,7 @@ json run_scenario(const json& first, const json& second, const std::string& sess
     const auto breaks = c.breaks();
     INFO(c.log_text());
     REQUIRE(breaks.size() == 1);
-    const json b = breaks[0];
+    const json& b = breaks[0];
     const Expected e = expected(old_tokens, *server_render(second));
     CAPTURE(b);
     CHECK(b["kind"] == "break");

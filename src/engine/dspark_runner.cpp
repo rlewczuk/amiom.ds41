@@ -142,12 +142,12 @@ struct DsparkEngineRunner::Impl {
                 std::string(kPrefix) + caller + ": session " + std::to_string(session) + " outside [0, " +
                 std::to_string(max_sessions) + ")");
         }
-        Session& st = *sessions[static_cast<std::size_t>(session)];
-        if (!st.attached) {
+        auto& slot = sessions[static_cast<std::size_t>(session)];
+        if (!slot.has_value() || !slot->attached) {
             throw std::invalid_argument(
                 std::string(kPrefix) + caller + ": session " + std::to_string(session) + " is not attached");
         }
-        return st;
+        return *slot;
     }
 
     std::optional<std::size_t> find_decision(const DsparkBatchPlan& plan, std::int32_t session) const noexcept {
@@ -230,7 +230,7 @@ struct DsparkEngineRunner::Impl {
         }
         std::vector<std::uint64_t> mask_storage;
         std::vector<std::span<const std::uint64_t>> mask_spans;
-        if (st.matcher) {
+        if (st.matcher && st.config.vocabulary.has_value()) {
             mask_storage.assign(st.config.vocabulary->words(), 0);
             build_grammar_row_mask(*st.matcher, *st.config.vocabulary, mask_storage);
             mask_spans.emplace_back(mask_storage);
@@ -248,7 +248,7 @@ struct DsparkEngineRunner::Impl {
         if (outcome.emitted_tokens.empty()) {
             throw std::logic_error(std::string(kPrefix) + "final prefill chunk emitted no token");
         }
-        if (st.matcher) {
+        if (st.matcher && st.config.vocabulary.has_value()) {
             commit_verified_tokens(*st.matcher, outcome.emitted_tokens, st.config.vocabulary->end_ids());
         }
         st.emitted_count += static_cast<std::int32_t>(outcome.emitted_tokens.size());
@@ -366,7 +366,7 @@ struct DsparkEngineRunner::Impl {
             }
             mask_spans.clear();
             if (st.matcher) {
-                if (st.prepared_trim.row_masks.size() < static_cast<std::size_t>(1 + d)) {
+                if (st.prepared_trim.row_masks.size() < std::size_t{1} + static_cast<std::size_t>(d)) {
                     throw std::logic_error(std::string(kPrefix) + "grammar row masks shorter than Verify Window");
                 }
                 for (std::int32_t r = 0; r <= d; ++r) {
@@ -551,7 +551,8 @@ void DsparkEngineRunner::attach_session(std::int32_t session, DsparkSessionConfi
             std::string(kPrefix) + "attach_session: session " + std::to_string(session) + " outside [0, " +
             std::to_string(m.max_sessions) + ")");
     }
-    if (m.sessions[static_cast<std::size_t>(session)] && m.sessions[static_cast<std::size_t>(session)]->attached) {
+    const auto& existing = m.sessions[static_cast<std::size_t>(session)];
+    if (existing.has_value() && existing->attached) {
         throw std::invalid_argument(
             std::string(kPrefix) + "attach_session: session " + std::to_string(session) + " already attached");
     }
@@ -568,7 +569,7 @@ void DsparkEngineRunner::attach_session(std::int32_t session, DsparkSessionConfi
     Impl::Session st;
     st.attached = true;
     st.effective_stop = cfg.stop_tokens;
-    if (cfg.vocabulary) {
+    if (cfg.vocabulary.has_value() && cfg.grammar.has_value()) {
         append_unique(st.effective_stop, cfg.vocabulary->end_ids());
         st.matcher = std::make_unique<grammar::Matcher>(*cfg.grammar);
     }
@@ -672,7 +673,11 @@ DsparkRunnerStepResult DsparkEngineRunner::run_next_step() {
             m.draft_requests.clear();
             if (!gate_blocked) {
                 for (const std::int32_t s : ready_sessions) {
-                    const Impl::Session& st = *m.sessions[static_cast<std::size_t>(s)];
+                    const auto& slot = m.sessions[static_cast<std::size_t>(s)];
+                    if (!slot.has_value()) {
+                        continue;
+                    }
+                    const Impl::Session& st = *slot;
                     if (st.pending_token < 0 || m.rings.cursor(s).valid_len <= 0) {
                         continue;
                     }
@@ -697,7 +702,11 @@ DsparkRunnerStepResult DsparkEngineRunner::run_next_step() {
 
             m.signals.clear();
             for (const std::int32_t s : ready_sessions) {
-                Impl::Session& st = *m.sessions[static_cast<std::size_t>(s)];
+                auto& slot = m.sessions[static_cast<std::size_t>(s)];
+                if (!slot.has_value()) {
+                    continue;
+                }
+                Impl::Session& st = *slot;
                 DsparkDraftSignal sig;
                 sig.session = s;
                 sig.ring_primed = m.rings.cursor(s).valid_len > 0;
@@ -711,7 +720,7 @@ DsparkRunnerStepResult DsparkEngineRunner::run_next_step() {
                 }
                 if (request_idx) {
                     const model::DsparkDraftResult& result = m.draft_results[*request_idx];
-                    if (st.matcher) {
+                    if (st.matcher && st.config.vocabulary.has_value()) {
                         st.prepared_trim = trim_drafts_nonblocking(
                             *st.matcher,
                             *st.config.vocabulary,
@@ -733,7 +742,7 @@ DsparkRunnerStepResult DsparkEngineRunner::run_next_step() {
                     sig.top2_margins = result.top2_margins;
                 } else {
                     st.prepared_drafts.clear();
-                    if (st.matcher) {
+                    if (st.matcher && st.config.vocabulary.has_value()) {
                         st.prepared_trim = trim_drafts_nonblocking(
                             *st.matcher, *st.config.vocabulary, std::span<const std::int32_t>{}, st.config.stop_tokens);
                     } else {

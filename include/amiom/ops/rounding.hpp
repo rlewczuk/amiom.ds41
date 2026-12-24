@@ -27,7 +27,7 @@ inline constexpr std::size_t kCompressedKvFp4RowBytes = 288;
 
 [[nodiscard]] constexpr std::size_t default_block_size(RoundingMode mode) noexcept {
     switch (mode) {
-        case RoundingMode::Fp8E8m0: return 32u;
+        case RoundingMode::Fp8E8m0:
         case RoundingMode::Fp4E8m0: return 32u;
         case RoundingMode::Fp4E4m3: return 16u;
     }

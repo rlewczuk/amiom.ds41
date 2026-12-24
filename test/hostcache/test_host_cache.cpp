@@ -609,8 +609,8 @@ TEST_SUITE("host") {
         cfg.bytes = 0;
         cfg.register_with_hip = false;
         ThpPinnedPool pool(cfg);
-        CHECK(pool.data() == nullptr);
-        CHECK(pool.bytes() == 0);
+        CHECK(pool.data() == nullptr);  // NOLINT(bugprone-use-after-move) -- testing moved-from invariant
+        CHECK(pool.bytes() == 0);       // NOLINT(bugprone-use-after-move) -- testing moved-from invariant
         CHECK_FALSE(pool.hip_registered());
         CHECK(pool.pre_register_anon_huge_bytes() == 0);
         CHECK(pool.collapse_chunks_ok() == 0);
@@ -704,8 +704,8 @@ TEST_SUITE("host") {
         ThpPinnedPool moved(std::move(pool));
         CHECK(moved.data() == orig_ptr);
         CHECK(moved.bytes() == orig_bytes);
-        CHECK(pool.data() == nullptr);
-        CHECK(pool.bytes() == 0);
+        CHECK(pool.data() == nullptr);  // NOLINT(bugprone-use-after-move) -- testing moved-from invariant
+        CHECK(pool.bytes() == 0);       // NOLINT(bugprone-use-after-move) -- testing moved-from invariant
     }
 
     TEST_CASE("HostCache Size Class validation rejects malformed MXFP4 and multi-class configs") {
@@ -848,6 +848,7 @@ TEST_SUITE("host") {
             b.classes = {{kMxfp4ExpertBytes, 2, 1}};
             b.record_class.assign(4, 0);
             std::vector<FileRange> recs;
+            recs.reserve(4);
             for (std::uint32_t e = 0; e < 4; ++e) {
                 recs.push_back(
                     {static_cast<std::uint32_t>(reader::Pack::host), e * kMxfp4ExpertBytes, kMxfp4ExpertBytes});
@@ -943,7 +944,7 @@ TEST_SUITE("host") {
         HostCache& hc = f.c();
 
         // Set heat so expert 0 < expert 1 < expert 2.
-        std::vector<float> heat(kLayers * kExperts, 10.0f);
+        std::vector<float> heat(static_cast<std::size_t>(kLayers) * static_cast<std::size_t>(kExperts), 10.0f);
         heat[0] = 1.0f;
         heat[1] = 2.0f;
         heat[2] = 3.0f;
@@ -1191,8 +1192,10 @@ TEST_SUITE("host") {
 
         placement::HostBudget uniform;
         uniform.classes = {{4096, 2, 1}};
-        uniform.record_class.assign(kLayers * kExperts, 0);
-        std::vector<FileRange> recs(kLayers * kExperts, {static_cast<std::uint32_t>(reader::Pack::host), 0, 4000});
+        uniform.record_class.assign(static_cast<std::size_t>(kLayers) * static_cast<std::size_t>(kExperts), 0);
+        std::vector<FileRange> recs(
+            static_cast<std::size_t>(kLayers) * static_cast<std::size_t>(kExperts),
+            {static_cast<std::uint32_t>(reader::Pack::host), 0, 4000});
         FakeReads reads;
         HostCacheConfig cfg;
         cfg.layers = kLayers;
@@ -1484,7 +1487,7 @@ TEST_SUITE("host") {
         Fixture f({5, 2, 2}, {1, 1, 1});
         HostCache& hc = f.c();
 
-        std::vector<float> heat(kLayers * kExperts, 10.0f);
+        std::vector<float> heat(static_cast<std::size_t>(kLayers) * static_cast<std::size_t>(kExperts), 10.0f);
         heat[0] = 5.0f;
         heat[1] = 1.0f;  // coldest, lower ExpertIndex tie-break
         heat[2] = 3.0f;
@@ -1528,7 +1531,7 @@ TEST_SUITE("host") {
         Fixture f({5, 2, 2}, {1, 1, 1});
         HostCache& hc = f.c();
 
-        std::vector<float> heat(kLayers * kExperts, 10.0f);
+        std::vector<float> heat(static_cast<std::size_t>(kLayers) * static_cast<std::size_t>(kExperts), 10.0f);
         heat[0] = 1.0f;
         heat[1] = 0.5f;  // coldest overall, but Tail Duplicate (protected)
         heat[2] = 4.0f;  // warmer backup Duplicate
@@ -2165,6 +2168,7 @@ TEST_SUITE("device") {
         b.classes = {{kMxfp4ExpertBytes, 15, 2}};  // 15 * 18,800,640 B = 282,009,600 B -> 270 MiB THP pool
         b.record_class.assign(16, 0);
         std::vector<FileRange> recs;
+        recs.reserve(16);
         for (std::uint32_t e = 0; e < 16; ++e) {
             recs.push_back({static_cast<std::uint32_t>(reader::Pack::host), e * kMxfp4ExpertBytes, kMxfp4ExpertBytes});
         }

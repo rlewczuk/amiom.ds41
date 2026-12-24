@@ -516,7 +516,7 @@ void add_rounding_benches(Table& out) {
         Bench{
             .name = "rounding/pack_swa_kv-16384x512",
             .reps = kKvReps,
-            .bytes = static_cast<double>(kKvRows * (512u * 2u + amiom::ops::kSwaKvFp8RowBytes)),
+            .bytes = static_cast<double>(kKvRows * (std::size_t{512} * 2u + amiom::ops::kSwaKvFp8RowBytes)),
             .flops = 0.0,
             .make =
                 [](amiom::Device& dev) {
@@ -534,7 +534,7 @@ void add_rounding_benches(Table& out) {
         Bench{
             .name = "rounding/pack_index_k-16384x128",
             .reps = kKvReps,
-            .bytes = static_cast<double>(kKvRows * (128u * 2u + amiom::ops::kIndexKFp4RowBytes)),
+            .bytes = static_cast<double>(kKvRows * (std::size_t{128} * 2u + amiom::ops::kIndexKFp4RowBytes)),
             .flops = 0.0,
             .make =
                 [](amiom::Device& dev) {
@@ -552,7 +552,7 @@ void add_rounding_benches(Table& out) {
         Bench{
             .name = "rounding/pack_compressed_kv-16384x512",
             .reps = kKvReps,
-            .bytes = static_cast<double>(kKvRows * (512u * 2u + amiom::ops::kCompressedKvFp4RowBytes)),
+            .bytes = static_cast<double>(kKvRows * (std::size_t{512} * 2u + amiom::ops::kCompressedKvFp4RowBytes)),
             .flops = 0.0,
             .make =
                 [](amiom::Device& dev) {
@@ -737,19 +737,19 @@ void add_rmsnorm_benches(Table& out) {
 void add_topk_benches(Table& out) {
     struct TopkBenchSpec {
         const char* name;
-        amiom::DataType dtype;
         std::size_t rows;
         std::size_t cols;
         std::size_t k;
-        bool masked;
         int reps;
+        amiom::DataType dtype;
+        bool masked;
     };
     constexpr TopkBenchSpec kSpecs[] = {
-        {"topk/f32-1x4096-k512", amiom::DataType::F32, 1u, 4096u, 512u, false, 100},
-        {"topk/f32-1x65536-k512", amiom::DataType::F32, 1u, 65536u, 512u, false, 50},
-        {"topk/f32-1x131072-k512", amiom::DataType::F32, 1u, 131072u, 512u, false, 50},
-        {"topk/f32_masked-1x131072-k512", amiom::DataType::F32, 1u, 131072u, 512u, true, 50},
-        {"topk/bf16-64x4096-k512", amiom::DataType::BF16, 64u, 4096u, 512u, false, 20},
+        {"topk/f32-1x4096-k512", 1u, 4096u, 512u, 100, amiom::DataType::F32, false},
+        {"topk/f32-1x65536-k512", 1u, 65536u, 512u, 50, amiom::DataType::F32, false},
+        {"topk/f32-1x131072-k512", 1u, 131072u, 512u, 50, amiom::DataType::F32, false},
+        {"topk/f32_masked-1x131072-k512", 1u, 131072u, 512u, 50, amiom::DataType::F32, true},
+        {"topk/bf16-64x4096-k512", 64u, 4096u, 512u, 20, amiom::DataType::BF16, false},
     };
 
     for (const TopkBenchSpec& s : kSpecs) {
@@ -935,7 +935,8 @@ void add_moe_mxfp4_benches(Table& out) {
     };
 
     for (const GemmSpec& s : kGemmSpecs) {
-        const double w_bytes = static_cast<double>(s.n * (s.k / kMxfp4BlkElems) * kMxfp4BlkBytes);
+        const std::size_t w_sz = s.n * (s.k / kMxfp4BlkElems) * kMxfp4BlkBytes;
+        const double w_bytes = static_cast<double>(w_sz);
         const double bytes = s.is_decode ? (2.0 * static_cast<double>(s.m * s.k + s.m * s.n) + w_bytes) : 0.0;
         const double flops =
             s.is_decode ? 0.0 : (2.0 * static_cast<double>(s.m) * static_cast<double>(s.n) * static_cast<double>(s.k));
@@ -980,7 +981,8 @@ void add_moe_mxfp4_benches(Table& out) {
     };
 
     for (const MoeSpec& s : kMoeSpecs) {
-        const double expert_bytes = 3.0 * static_cast<double>(kInter * (kDim / kMxfp4BlkElems) * kMxfp4BlkBytes);
+        const std::size_t expert_sz = kInter * (kDim / kMxfp4BlkElems) * kMxfp4BlkBytes;
+        const double expert_bytes = 3.0 * static_cast<double>(expert_sz);
         const double bytes =
             s.is_decode ? (static_cast<double>(kTopK) * expert_bytes + 4.0 * static_cast<double>(s.m * kDim)) : 0.0;
         const double flops = s.is_decode ? 0.0
@@ -1233,7 +1235,8 @@ void add_moe_ggml_benches(Table& out) {
 
     for (const FmtSpec& f : kFormats) {
         const amiom::DTypeInfo& info = amiom::dtype_info(f.dt);
-        const double w_bytes = static_cast<double>(kN * (kK / info.block_elements) * info.block_bytes);
+        const std::size_t w_sz = kN * (kK / info.block_elements) * info.block_bytes;
+        const double w_bytes = static_cast<double>(w_sz);
 
         // Decode GEMV (M = 1): report GB/s.
         out.push_back(
@@ -1291,10 +1294,10 @@ void add_moe_ggml_benches(Table& out) {
     constexpr std::size_t kTopK = 6u;
     const auto& iq2s_info = amiom::dtype_info(amiom::DataType::IQ2_S);
     const auto& iq3xxs_info = amiom::dtype_info(amiom::DataType::IQ3_XXS);
-    const double w13_expert_bytes =
-        static_cast<double>(kInter * (kDim / iq2s_info.block_elements) * iq2s_info.block_bytes);
-    const double w2_expert_bytes =
-        static_cast<double>(kDim * (kInter / iq3xxs_info.block_elements) * iq3xxs_info.block_bytes);
+    const std::size_t w13_expert_sz = kInter * (kDim / iq2s_info.block_elements) * iq2s_info.block_bytes;
+    const std::size_t w2_expert_sz = kDim * (kInter / iq3xxs_info.block_elements) * iq3xxs_info.block_bytes;
+    const double w13_expert_bytes = static_cast<double>(w13_expert_sz);
+    const double w2_expert_bytes = static_cast<double>(w2_expert_sz);
     const double moe_bytes = static_cast<double>(kTopK) * (2.0 * w13_expert_bytes + w2_expert_bytes) + 4.0 * kDim;
 
     out.push_back(

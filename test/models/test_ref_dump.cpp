@@ -218,7 +218,7 @@ TEST_SUITE("host") {
         } catch (const std::runtime_error& e) {
             const std::string msg = e.what();
             CHECK(msg.find(valid.string()) != std::string::npos);
-            CHECK(msg.find("w") != std::string::npos);
+            CHECK(msg.find('w') != std::string::npos);
         }
         try {
             (void)dump.dtype("absent_tensor");

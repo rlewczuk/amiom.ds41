@@ -190,8 +190,9 @@ std::optional<Key> parse_key(std::string_view s) {
         return std::nullopt;
     }
     Key k;
-    std::from_chars(s.data(), s.data() + 16, k.hi, 16);
-    std::from_chars(s.data() + 16, s.data() + 32, k.lo, 16);
+    const char* const p = &s[0];
+    std::from_chars(p, p + 16, k.hi, 16);
+    std::from_chars(p + 16, p + 32, k.lo, 16);
     return k;
 }
 

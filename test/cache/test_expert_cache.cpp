@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -337,7 +338,7 @@ private:
 std::vector<std::byte> make_pattern_bytes(std::size_t size, std::uint32_t seed) {
     std::vector<std::byte> out(size);
     for (std::size_t i = 0; i < size; ++i) {
-        out[i] = static_cast<std::byte>(((i * 131u) + seed * 37u + 19u) & 0xFFu);
+        out[i] = static_cast<std::byte>(((i * 131u) + std::size_t{seed} * 37u + 19u) & 0xFFu);
     }
     return out;
 }
@@ -397,7 +398,8 @@ model::ExpertSlotTable make_host_slot_table(
             DataType::MXFP4, DataType::MXFP4, DataType::MXFP4};
         t.layer_formats[static_cast<std::size_t>(l)].matrix_slice_bytes = slice_bytes;
     }
-    t.map.assign(static_cast<std::size_t>(num_layers * num_experts), model::ExpertSlot{-1, -1});
+    t.map.assign(
+        static_cast<std::size_t>(num_layers) * static_cast<std::size_t>(num_experts), model::ExpertSlot{-1, -1});
     t.pools.resize(static_cast<std::size_t>(world_size));
     for (int r = 0; r < world_size; ++r) {
         t.pools[static_cast<std::size_t>(r)].resize(static_cast<std::size_t>(num_layers));
@@ -447,12 +449,13 @@ struct HostCacheFixture {
         host_slots(slots),
         reserve_floor(floor) {
         const std::uint64_t slot_bytes = ((expert_bytes + 4095u) / 4096u) * 4096u;
-        const std::size_t total = static_cast<std::size_t>(num_layers * num_experts);
+        const std::size_t total = static_cast<std::size_t>(num_layers) * static_cast<std::size_t>(num_experts);
         records.resize(total);
         const std::uint32_t fid = reader::file_id(reader::Pack::coded, 0);
         for (int l = 0; l < num_layers; ++l) {
             for (int e = 0; e < num_experts; ++e) {
-                const std::size_t idx = static_cast<std::size_t>(l * num_experts + e);
+                const std::size_t idx =
+                    static_cast<std::size_t>(l) * static_cast<std::size_t>(num_experts) + static_cast<std::size_t>(e);
                 const std::uint64_t base = static_cast<std::uint64_t>(idx) * slot_bytes;
                 records[idx] = {
                     FileRange{fid, base, slice_bytes[0]},
@@ -466,7 +469,7 @@ struct HostCacheFixture {
             const std::uint32_t idx = static_cast<std::uint32_t>(fr.offset / slot_bytes);
             const std::size_t rel = static_cast<std::size_t>(fr.offset % slot_bytes);
             for (std::size_t i = 0; i < dst.size(); ++i) {
-                dst[i] = static_cast<std::byte>(((rel + i) * 17u + idx * 53u + 9u) & 0xFFu);
+                dst[i] = static_cast<std::byte>(((rel + i) * 17u + std::size_t{idx} * 53u + 9u) & 0xFFu);
             }
         });
 
@@ -488,7 +491,7 @@ struct HostCacheFixture {
         const std::uint32_t idx = static_cast<std::uint32_t>(layer * num_experts + expert);
         std::vector<std::byte> out(expert_bytes);
         for (std::size_t i = 0; i < expert_bytes; ++i) {
-            out[i] = static_cast<std::byte>((i * 17u + idx * 53u + 9u) & 0xFFu);
+            out[i] = static_cast<std::byte>((i * 17u + std::size_t{idx} * 53u + 9u) & 0xFFu);
         }
         return out;
     }
@@ -572,6 +575,9 @@ TEST_SUITE("host") {
         CHECK(pool.lowest_free_slot(2, 0) == std::optional<std::int32_t>{0});
         const auto found = pool.lookup(0, 5);
         REQUIRE(found.has_value());
+        if (!(found)) {
+            std::abort();
+        }
         CHECK(found->rank == 2);
         CHECK(found->slot == 1);
         CHECK(found->generation == g1);
@@ -582,6 +588,9 @@ TEST_SUITE("host") {
         CHECK_FALSE(pool.lookup(0, 5).has_value());
         const auto found6 = pool.lookup(0, 6);
         REQUIRE(found6.has_value());
+        if (!(found6)) {
+            std::abort();
+        }
         CHECK(found6->slot == 1);
         CHECK(found6->generation == g2);
 
@@ -591,6 +600,9 @@ TEST_SUITE("host") {
         CHECK(g3 > g2);
         const auto moved6 = pool.lookup(0, 6);
         REQUIRE(moved6.has_value());
+        if (!(moved6)) {
+            std::abort();
+        }
         CHECK(moved6->rank == 3);
         CHECK(moved6->slot == 0);
 
@@ -680,7 +692,8 @@ TEST_SUITE("host") {
             t.num_layers = layers;
             t.num_experts = experts;
             t.layer_formats.resize(static_cast<std::size_t>(layers));
-            t.map.assign(static_cast<std::size_t>(layers * experts), model::ExpertSlot{-1, -1});
+            t.map.assign(
+                static_cast<std::size_t>(layers) * static_cast<std::size_t>(experts), model::ExpertSlot{-1, -1});
             t.pools.resize(static_cast<std::size_t>(ws));
             for (int r = 0; r < ws; ++r) {
                 t.pools[static_cast<std::size_t>(r)].resize(static_cast<std::size_t>(layers));
@@ -716,6 +729,9 @@ TEST_SUITE("host") {
         // Free slot on (rank=2, layer=0) is slot 1 (slot 0 is occupied by expert 3).
         const auto s1 = res.take_free(2, 0);
         REQUIRE(s1.has_value());
+        if (!(s1)) {
+            std::abort();
+        }
         CHECK(*s1 == 1);
         CHECK_FALSE(res.take_free(2, 0).has_value());
 
@@ -734,6 +750,9 @@ TEST_SUITE("host") {
         // Evicting expert 3 frees slot 0 and clears reservation; overwriting with expert 7 increments generation to 2.
         const auto evicted = res.evict(0, 3);
         REQUIRE(evicted.has_value());
+        if (!(evicted)) {
+            std::abort();
+        }
         CHECK(evicted->rank == 2);
         CHECK(evicted->slot == 0);
         CHECK_FALSE(res.hot(0, 3));
@@ -749,9 +768,10 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("PromotionPipeline slices 512 KiB H2D/D2H chunks and preempts on PromotionPacingGate") {
-        constexpr std::size_t kChunk = 512 * 1024;
+        constexpr std::size_t kChunk = std::size_t{512} * 1024;
         // Total per matrix: w1 = 1.25 MiB (3 chunks), w3 = 512 KiB (1 chunk), w2 = 768 KiB (2 chunks).
-        const std::array<std::size_t, 3> slices{kChunk * 2 + 128 * 1024, kChunk, kChunk + 256 * 1024};
+        const std::array<std::size_t, 3> slices{
+            kChunk * 2 + std::size_t{128} * 1024, kChunk, kChunk + std::size_t{256} * 1024};
         const std::size_t total = slices[0] + slices[1] + slices[2];
 
         FakeSlotWriter writer;
@@ -850,8 +870,8 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("PromotionPipeline streams cold-start reads via Reader and THP staging ring") {
-        constexpr std::size_t kChunk = 16 * 1024;
-        const std::array<std::size_t, 3> slices{40 * 1024, 20 * 1024, 32 * 1024};
+        constexpr std::size_t kChunk = std::size_t{16} * 1024;
+        const std::array<std::size_t, 3> slices{std::size_t{40} * 1024, std::size_t{20} * 1024, std::size_t{32} * 1024};
         const std::size_t total = slices[0] + slices[1] + slices[2];
         const auto file_bytes = make_pattern_bytes(total, 77);
 
@@ -926,7 +946,7 @@ TEST_SUITE("host") {
         hfix.prefetch_resident(placement::kFirstPrefetchId + 3, 0, 3);
 
         // One permanent slot holds permanent Hot Expert 0; the loaned pool has two metadata slots.
-        model::ExpertSlotTable table = make_host_slot_table(1, 1, 6, /*slots=*/2, slices);
+        model::ExpertSlotTable table = make_host_slot_table(1, 1, 6, /*slots_per_rank_layer=*/2, slices);
         table.map[0] = model::ExpertSlot{0, 0};
         table.pools[0][0].expert_ids[0] = 0;
         FakeSlotWriter writer;
@@ -970,6 +990,9 @@ TEST_SUITE("host") {
         }
         auto loaned1 = cache.loaned_pool().lookup(0, 1);
         REQUIRE(loaned1.has_value());
+        if (!(loaned1)) {
+            std::abort();
+        }
         CHECK(loaned1->rank == 0);
         CHECK(loaned1->slot == 0);
         CHECK(cache.slot(0, 1).rank == -1);  // permanent residency untouched
@@ -990,6 +1013,9 @@ TEST_SUITE("host") {
         // Loaned commit keeps the Host copy resident, pinned (non-reclaimable), and marked duplicate.
         const auto hc1 = hfix.host_cache->find(0, 1);
         REQUIRE(hc1.has_value());
+        if (!(hc1)) {
+            std::abort();
+        }
         CHECK(hfix.host_cache->state(*hc1) == hostcache::HostCache::State::resident);
         CHECK((hfix.host_cache->flags(*hc1) & hostcache::HostCache::Flag::duplicate) != 0);
         CHECK((hfix.host_cache->flags(*hc1) & hostcache::HostCache::Flag::pinned) != 0);
@@ -1013,6 +1039,9 @@ TEST_SUITE("host") {
         CHECK_FALSE(cache.loaned_pool().lookup(0, 1).has_value());
         const auto loaned2 = cache.loaned_pool().lookup(0, 2);
         REQUIRE(loaned2.has_value());
+        if (!(loaned2)) {
+            std::abort();
+        }
         CHECK(loaned2->slot == 0);
         CHECK_FALSE(writer.loaned_wait_free_calls().empty());
         CHECK(cache.stats().done == 2);
@@ -1021,6 +1050,9 @@ TEST_SUITE("host") {
         CHECK(cache.stats().ssd_promotion_bytes == 0);
         const auto hc_victim = hfix.host_cache->find(0, 1);
         REQUIRE(hc_victim.has_value());
+        if (!(hc_victim)) {
+            std::abort();
+        }
         CHECK(hfix.host_cache->state(*hc_victim) == hostcache::HostCache::State::resident);
         CHECK((hfix.host_cache->flags(*hc_victim) & hostcache::HostCache::Flag::duplicate) == 0);
         CHECK((hfix.host_cache->flags(*hc_victim) & hostcache::HostCache::Flag::pinned) == 0);
@@ -1050,6 +1082,9 @@ TEST_SUITE("host") {
             CHECK(cache.slot(0, 0).rank == 0);    // permanent Expert 0 untouched
             const auto hc2 = hfix.host_cache->find(0, 2);
             REQUIRE(hc2.has_value());
+            if (!(hc2)) {
+                std::abort();
+            }
             CHECK(hfix.host_cache->state(*hc2) == hostcache::HostCache::State::resident);
             CHECK((hfix.host_cache->flags(*hc2) & hostcache::HostCache::Flag::pinned) == 0);
         }
@@ -1086,7 +1121,7 @@ TEST_SUITE("host") {
         hfix.host_cache->set_heat(std::vector<float>{50.0f, 0.0f, 50.0f, 10.0f, 50.0f, 50.0f});
 
         // Permanent slot 0 holds unique expert 0 (absent from HostCache); slot 1 is free. Loaned pool has one slot.
-        model::ExpertSlotTable table = make_host_slot_table(1, 1, 6, /*slots=*/2, slices);
+        model::ExpertSlotTable table = make_host_slot_table(1, 1, 6, /*slots_per_rank_layer=*/2, slices);
         table.map[0] = model::ExpertSlot{0, 0};
         table.pools[0][0].expert_ids[0] = 0;
         FakeSlotWriter writer;
@@ -1113,6 +1148,9 @@ TEST_SUITE("host") {
         {
             const auto hc1 = hfix.host_cache->find(0, 1);
             REQUIRE(hc1.has_value());
+            if (!(hc1)) {
+                std::abort();
+            }
             CHECK((hfix.host_cache->flags(*hc1) & hostcache::HostCache::Flag::pinned) != 0);
             CHECK((hfix.host_cache->flags(*hc1) & hostcache::HostCache::Flag::duplicate) != 0);
         }
@@ -1135,12 +1173,21 @@ TEST_SUITE("host") {
         // The loaned expert's Host copy stayed resident and pinned; the unpinned duplicate expert 3 was reclaimed.
         const auto hc1_after = hfix.host_cache->find(0, 1);
         REQUIRE(hc1_after.has_value());
+        if (!(hc1_after)) {
+            std::abort();
+        }
         CHECK(hfix.host_cache->state(*hc1_after) == hostcache::HostCache::State::resident);
         CHECK((hfix.host_cache->flags(*hc1_after) & hostcache::HostCache::Flag::pinned) != 0);
+        if (!hc_before || !hc1_after) {
+            std::abort();
+        }
         CHECK(std::equal(hc_before->data, hc_before->data + total, hc1_after->data));
         CHECK_FALSE(hfix.host_cache->find(0, 3).has_value());
         const auto demoted0 = hfix.host_cache->find(0, 0);
         REQUIRE(demoted0.has_value());
+        if (!(demoted0)) {
+            std::abort();
+        }
         CHECK(hfix.host_cache->state(*demoted0) == hostcache::HostCache::State::resident);
 
         // Detaching the loaned pool releases the retained Host pin and clears the duplicate/hot flag, so the
@@ -1149,6 +1196,9 @@ TEST_SUITE("host") {
         CHECK_FALSE(cache.loaned_pool().lookup(0, 1).has_value());
         const auto hc1_detached = hfix.host_cache->find(0, 1);
         REQUIRE(hc1_detached.has_value());
+        if (!(hc1_detached)) {
+            std::abort();
+        }
         CHECK((hfix.host_cache->flags(*hc1_detached) & hostcache::HostCache::Flag::pinned) == 0);
         CHECK((hfix.host_cache->flags(*hc1_detached) & hostcache::HostCache::Flag::duplicate) == 0);
     }
@@ -1161,7 +1211,7 @@ TEST_SUITE("host") {
             hfix.prefetch_resident(placement::kFirstPrefetchId + static_cast<std::uint32_t>(e), 0, e);
         }
 
-        model::ExpertSlotTable table = make_host_slot_table(4, 2, 8, /*slots=*/2, slices);
+        model::ExpertSlotTable table = make_host_slot_table(4, 2, 8, /*slots_per_rank_layer=*/2, slices);
         FakeSlotWriter writer;
         for (int r = 0; r < 4; ++r) {
             for (int l = 0; l < 2; ++l) {
@@ -1281,7 +1331,7 @@ TEST_SUITE("host") {
         hfix.host_cache->tail_set(0, 2);
 
         // 1-rank table with 2 slots on layer 0: pre-populate slot 0 with unique expert 0.
-        model::ExpertSlotTable table = make_host_slot_table(1, 1, 6, /*slots=*/2, slices);
+        model::ExpertSlotTable table = make_host_slot_table(1, 1, 6, /*slots_per_rank_layer=*/2, slices);
         table.map[0] = model::ExpertSlot{0, 0};
         table.pools[0][0].expert_ids[0] = 0;
 
@@ -1330,6 +1380,9 @@ TEST_SUITE("host") {
         // Victim 0 must now be Resident in HostCache (not duplicate) with byte-exact demoted contents!
         const auto demoted = hfix.host_cache->find(0, 0);
         REQUIRE(demoted.has_value());
+        if (!(demoted)) {
+            std::abort();
+        }
         CHECK(hfix.host_cache->state(*demoted) == hostcache::HostCache::State::resident);
         CHECK((hfix.host_cache->flags(*demoted) & hostcache::HostCache::Flag::duplicate) == 0);
         CHECK(std::equal(unique_bytes.begin(), unique_bytes.end(), demoted->data));
@@ -1347,6 +1400,9 @@ TEST_SUITE("host") {
         }
         const auto tail_slot = hfix.host_cache->find(0, 2);
         REQUIRE(tail_slot.has_value());
+        if (!(tail_slot)) {
+            std::abort();
+        }
         CHECK(hfix.host_cache->state(*tail_slot) == hostcache::HostCache::State::resident);
         CHECK((hfix.host_cache->flags(*tail_slot) & hostcache::HostCache::Flag::tail) != 0);
         CHECK((hfix.host_cache->flags(*tail_slot) & hostcache::HostCache::Flag::duplicate) != 0);
@@ -1371,6 +1427,9 @@ TEST_SUITE("host") {
         // Expert 2's duplicate flag was cleared on eviction while its RAM Tail copy remains resident.
         const auto tail_after = hfix.host_cache->find(0, 2);
         REQUIRE(tail_after.has_value());
+        if (!(tail_after)) {
+            std::abort();
+        }
         CHECK((hfix.host_cache->flags(*tail_after) & hostcache::HostCache::Flag::duplicate) == 0);
         // Verify expert 0 bytes in VRAM match original unique_bytes!
         const std::int32_t s0 = cache.slot(0, 0).slot;
@@ -1409,7 +1468,7 @@ TEST_SUITE("host") {
             hfix.prefetch_resident(placement::kFirstPrefetchId + static_cast<std::uint32_t>(e), 0, e);
         }
 
-        model::ExpertSlotTable table = make_host_slot_table(2, 1, 6, /*slots=*/2, slices);
+        model::ExpertSlotTable table = make_host_slot_table(2, 1, 6, /*slots_per_rank_layer=*/2, slices);
         FakeSlotWriter writer;
         for (int r = 0; r < 2; ++r) {
             for (int s = 0; s < 2; ++s) {
@@ -1461,7 +1520,7 @@ TEST_SUITE("host") {
         hfix.prefetch_resident(placement::kFirstPrefetchId + 1, 0, 1);
 
         // 1-slot layer (zero spare) with unique VRAM victim 0.
-        model::ExpertSlotTable table = make_host_slot_table(1, 1, 4, /*slots=*/1, slices);
+        model::ExpertSlotTable table = make_host_slot_table(1, 1, 4, /*slots_per_rank_layer=*/1, slices);
         table.map[0] = model::ExpertSlot{0, 0};
         table.pools[0][0].expert_ids[0] = 0;
 
@@ -1551,7 +1610,7 @@ TEST_SUITE("host") {
         hfix.prefetch_resident(placement::kFirstPrefetchId + 3, 0, 3);
 
         // 1-rank, 3 slots on layer 0: slot 0 holds unique victim 0; slots 1 and 2 are free spares.
-        model::ExpertSlotTable table = make_host_slot_table(1, 1, 6, /*slots=*/3, slices);
+        model::ExpertSlotTable table = make_host_slot_table(1, 1, 6, /*slots_per_rank_layer=*/3, slices);
         table.map[0] = model::ExpertSlot{0, 0};
         table.pools[0][0].expert_ids[0] = 0;
 
@@ -1642,7 +1701,7 @@ TEST_SUITE("host") {
         hfix.prefetch_resident(placement::kFirstPrefetchId + 1, 0, 1);
 
         // 2 slots on layer 0: slot 0 holds unique VRAM victim 0; slot 1 is a free spare slot.
-        model::ExpertSlotTable table = make_host_slot_table(1, 1, 4, /*slots=*/2, slices);
+        model::ExpertSlotTable table = make_host_slot_table(1, 1, 4, /*slots_per_rank_layer=*/2, slices);
         table.map[0] = model::ExpertSlot{0, 0};
         table.pools[0][0].expert_ids[0] = 0;
 
@@ -1708,7 +1767,7 @@ TEST_SUITE("host") {
         hfix.host_cache->tail_set(0, 2);
 
         // Zero-spare layer: 1 slot on rank 0, layer 0, initially holding unique VRAM victim 0.
-        model::ExpertSlotTable table = make_host_slot_table(1, 1, 5, /*slots=*/1, slices);
+        model::ExpertSlotTable table = make_host_slot_table(1, 1, 5, /*slots_per_rank_layer=*/1, slices);
         table.map[0] = model::ExpertSlot{0, 0};
         table.pools[0][0].expert_ids[0] = 0;
 
@@ -1780,6 +1839,9 @@ TEST_SUITE("host") {
         {
             const auto hc0 = hfix.host_cache->find(0, 0);
             REQUIRE(hc0.has_value());
+            if (!(hc0)) {
+                std::abort();
+            }
             CHECK(hfix.host_cache->state(*hc0) == hostcache::HostCache::State::loading);
         }
 
@@ -1798,6 +1860,9 @@ TEST_SUITE("host") {
         {
             const auto hc0 = hfix.host_cache->find(0, 0);
             REQUIRE(hc0.has_value());
+            if (!(hc0)) {
+                std::abort();
+            }
             CHECK(hfix.host_cache->state(*hc0) == hostcache::HostCache::State::resident);
             CHECK((hfix.host_cache->flags(*hc0) & hostcache::HostCache::Flag::duplicate) == 0);
             CHECK(std::equal(v0_bytes.begin(), v0_bytes.end(), hc0->data));
@@ -1857,7 +1922,12 @@ TEST_SUITE("host") {
         CHECK(cache.slot(0, 2).rank == -1);
         CHECK(cache.slot(0, 0).rank == -1);
         CHECK(writer.record_free_calls().size() > free_calls_before);
-        CHECK((hfix.host_cache->flags(*hfix.host_cache->find(0, 2)) & hostcache::HostCache::Flag::duplicate) == 0);
+        const auto found_02 = hfix.host_cache->find(0, 2);
+        REQUIRE(found_02.has_value());
+        if (!found_02) {
+            std::abort();
+        }
+        CHECK((hfix.host_cache->flags(*found_02) & hostcache::HostCache::Flag::duplicate) == 0);
 
         {
             const std::lock_guard lock(gate_mu);
@@ -1901,8 +1971,8 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("PromotionPipeline drains in-flight Reader requests when H2D throws") {
-        constexpr std::size_t kChunk = 16 * 1024;
-        const std::array<std::size_t, 3> slices{32 * 1024, 32 * 1024, 32 * 1024};
+        constexpr std::size_t kChunk = std::size_t{16} * 1024;
+        const std::array<std::size_t, 3> slices{std::size_t{32} * 1024, std::size_t{32} * 1024, std::size_t{32} * 1024};
         const std::size_t total = slices[0] + slices[1] + slices[2];
         const auto file_bytes = make_pattern_bytes(total, 88);
 
@@ -2074,7 +2144,7 @@ TEST_SUITE("host") {
             HostCacheFixture hfix(1, 4, slices, /*slots=*/4, /*floor=*/1);
             hfix.prefetch_resident(placement::kFirstPrefetchId + 1, 0, 1);
 
-            model::ExpertSlotTable table = make_host_slot_table(1, 1, 4, /*slots=*/2, slices);
+            model::ExpertSlotTable table = make_host_slot_table(1, 1, 4, /*slots_per_rank_layer=*/2, slices);
             table.map[0] = model::ExpertSlot{0, 0};
             table.pools[0][0].expert_ids[0] = 0;
 
@@ -2098,6 +2168,9 @@ TEST_SUITE("host") {
             // HostCache pin on expert 1 and demotion lease on victim 0 were both released cleanly!
             const auto hc1 = hfix.host_cache->find(0, 1);
             REQUIRE(hc1.has_value());
+            if (!(hc1)) {
+                std::abort();
+            }
             CHECK((hfix.host_cache->flags(*hc1) & hostcache::HostCache::Flag::pinned) == 0);
             CHECK_FALSE(hfix.host_cache->find(0, 0).has_value());
         }
@@ -2128,7 +2201,7 @@ TEST_SUITE("host") {
         budgets.layers = kLayers;
         budgets.experts = kExperts;
         budgets.picks = 1;
-        budgets.cards.push_back({3u * 10u * kLayers, std::vector<std::uint64_t>(kLayers, 10u)});
+        budgets.cards.push_back({3ULL * 10ULL * kLayers, std::vector<std::uint64_t>(kLayers, 10u)});
         budgets.host.copies_feed_promotions = true;
         budgets.host.bytes = static_cast<std::uint64_t>(kHostSlots) * total;
         budgets.host.classes.push_back(placement::HostClass{total, kHostSlots, kFloor});
@@ -2158,7 +2231,7 @@ TEST_SUITE("host") {
         REQUIRE(hc_init_results.size() == kHostSlots - kFloor);
 
         // Populate ExpertSlotTable with the 4 initial unique VRAM residents and distinct byte patterns.
-        model::ExpertSlotTable table = make_host_slot_table(1, kLayers, kExperts, /*slots=*/3, slices);
+        model::ExpertSlotTable table = make_host_slot_table(1, kLayers, kExperts, /*slots_per_rank_layer=*/3, slices);
         FakeSlotWriter writer;
         for (int l = 0; l < kLayers; ++l) {
             for (int s = 0; s < 3; ++s) {
@@ -2259,6 +2332,9 @@ TEST_SUITE("host") {
             CHECK(cache.slot(p.layer, p.replaces).rank == -1);
             const auto demoted = hfix.host_cache->find(p.layer, p.replaces);
             REQUIRE(demoted.has_value());
+            if (!(demoted)) {
+                std::abort();
+            }
             CHECK(hfix.host_cache->state(*demoted) == hostcache::HostCache::State::resident);
             CHECK((hfix.host_cache->flags(*demoted) & hostcache::HostCache::Flag::duplicate) == 0);
             const auto& want = initial_vram_bytes.at({p.layer, p.replaces});
@@ -2342,13 +2418,15 @@ TEST_SUITE("device") {
         constexpr std::uint32_t kSlotsPerClass = 4;
         constexpr std::uint32_t kFloor = 1;
 
-        std::vector<std::array<FileRange, 3>> records(kLayers * kExperts);
+        std::vector<std::array<FileRange, 3>> records(
+            static_cast<std::size_t>(kLayers) * static_cast<std::size_t>(kExperts));
         const std::uint32_t fid = reader::file_id(reader::Pack::coded, 0);
         const std::uint64_t stride = l0_slot_bytes;
         for (int l = 0; l < kLayers; ++l) {
             const auto& sl = (l == 0) ? l0_slices : l1_slices;
             for (int e = 0; e < kExperts; ++e) {
-                const std::size_t idx = static_cast<std::size_t>(l * kExperts + e);
+                const std::size_t idx =
+                    static_cast<std::size_t>(l) * static_cast<std::size_t>(kExperts) + static_cast<std::size_t>(e);
                 const std::uint64_t base = static_cast<std::uint64_t>(idx) * stride;
                 records[idx] = {
                     FileRange{fid, base, sl[0]},
@@ -2403,7 +2481,8 @@ TEST_SUITE("device") {
             model::LayerExpertFormat{l0_dtypes, l0_slices},
             model::LayerExpertFormat{l1_dtypes, l1_slices},
         };
-        table.map.assign(kLayers * kExperts, model::ExpertSlot{-1, -1});
+        table.map.assign(
+            static_cast<std::size_t>(kLayers) * static_cast<std::size_t>(kExperts), model::ExpertSlot{-1, -1});
         table.pools.resize(1);
         table.pools[0].resize(kLayers);
 
@@ -2441,7 +2520,7 @@ TEST_SUITE("device") {
 
         PromotionPacingGate gate;
         ExpertCacheConfig cfg{};
-        cfg.promotion_chunk_bytes = 512 * 1024;
+        cfg.promotion_chunk_bytes = std::size_t{512} * 1024;
         cfg.enable_d2h_demotion = true;
         cfg.copies_feed_promotions = true;
 
@@ -2475,6 +2554,9 @@ TEST_SUITE("device") {
         // Verify unique victim (0, 0) was D2H demoted byte-exactly into HostCache.
         const auto demoted_v0 = host_cache.find(0, 0);
         REQUIRE(demoted_v0.has_value());
+        if (!(demoted_v0)) {
+            std::abort();
+        }
         CHECK(host_cache.state(*demoted_v0) == hostcache::HostCache::State::resident);
         CHECK(verify_expert_pattern({demoted_v0->data, l0_bytes}, kUniqueTag, 0));
 
@@ -2518,6 +2600,9 @@ TEST_SUITE("device") {
 
             const auto loaned = cache.loaned_pool().lookup(1, 3);
             REQUIRE(loaned.has_value());
+            if (!(loaned)) {
+                std::abort();
+            }
             CHECK(loaned->rank == 0);
             CHECK(loaned->slot == 1);
             CHECK(loaned->w1.buffer() == backing);
@@ -2576,7 +2661,7 @@ TEST_SUITE("device") {
 
         placement::HostBudget budget{};
         budget.copies_feed_promotions = true;
-        budget.classes = {placement::HostClass{slot_bytes, /*slots=*/4, /*reserve_floor=*/1}};
+        budget.classes = {placement::HostClass{slot_bytes, /*slots_per_rank_layer=*/4, /*reserve_floor=*/1}};
         budget.bytes = 4 * slot_bytes;
         budget.record_class.assign(kExperts, 0);
 
@@ -2627,7 +2712,7 @@ TEST_SUITE("device") {
 
         PromotionPacingGate gate;
         ExpertCacheConfig cfg{};
-        cfg.promotion_chunk_bytes = 512 * 1024;
+        cfg.promotion_chunk_bytes = std::size_t{512} * 1024;
         cfg.enable_d2h_demotion = true;
         cfg.copies_feed_promotions = true;
 
@@ -2651,6 +2736,9 @@ TEST_SUITE("device") {
                 saw_victim_evicted_before_done = true;
                 const auto hc0 = host_cache.find(0, 0);
                 REQUIRE(hc0.has_value());
+                if (!(hc0)) {
+                    std::abort();
+                }
                 CHECK(host_cache.state(*hc0) == hostcache::HostCache::State::resident);
                 CHECK(verify_expert_pattern({hc0->data, expert_bytes}, kUniqueTag, 0));
             }
@@ -2706,11 +2794,13 @@ TEST_SUITE("device") {
         const std::size_t expert_bytes = slices[0] + slices[1] + slices[2];
         const std::uint64_t slot_bytes = ((expert_bytes + 4095u) / 4096u) * 4096u;
 
-        std::vector<std::array<FileRange, 3>> records(kLayers * kExperts);
+        std::vector<std::array<FileRange, 3>> records(
+            static_cast<std::size_t>(kLayers) * static_cast<std::size_t>(kExperts));
         const std::uint32_t fid = reader::file_id(reader::Pack::coded, 0);
         for (int l = 0; l < kLayers; ++l) {
             for (int e = 0; e < kExperts; ++e) {
-                const std::size_t idx = static_cast<std::size_t>(l * kExperts + e);
+                const std::size_t idx =
+                    static_cast<std::size_t>(l) * static_cast<std::size_t>(kExperts) + static_cast<std::size_t>(e);
                 const std::uint64_t base = static_cast<std::uint64_t>(idx) * slot_bytes;
                 records[idx] = {
                     FileRange{fid, base, slices[0]},
@@ -2728,9 +2818,9 @@ TEST_SUITE("device") {
 
         placement::HostBudget budget{};
         budget.copies_feed_promotions = true;
-        budget.classes = {placement::HostClass{slot_bytes, /*slots=*/6, /*reserve_floor=*/1}};
+        budget.classes = {placement::HostClass{slot_bytes, /*slots_per_rank_layer=*/6, /*reserve_floor=*/1}};
         budget.bytes = 6 * slot_bytes;
-        budget.record_class.assign(kLayers * kExperts, 0);
+        budget.record_class.assign(static_cast<std::size_t>(kLayers) * static_cast<std::size_t>(kExperts), 0);
 
         hostcache::HostCacheConfig hcfg{};
         hcfg.layers = kLayers;
@@ -2761,7 +2851,8 @@ TEST_SUITE("device") {
             model::LayerExpertFormat{dtypes, slices},
             model::LayerExpertFormat{dtypes, slices},
         };
-        table.map.assign(kLayers * kExperts, model::ExpertSlot{-1, -1});
+        table.map.assign(
+            static_cast<std::size_t>(kLayers) * static_cast<std::size_t>(kExperts), model::ExpertSlot{-1, -1});
         table.pools.resize(1);
         table.pools[0].resize(kLayers);
         for (int l = 0; l < kLayers; ++l) {
@@ -2790,7 +2881,7 @@ TEST_SUITE("device") {
 
         PromotionPacingGate gate;
         ExpertCacheConfig cfg{};
-        cfg.promotion_chunk_bytes = 64 * 1024;
+        cfg.promotion_chunk_bytes = std::size_t{64} * 1024;
         cfg.enable_d2h_demotion = true;
         cfg.copies_feed_promotions = true;
         cfg.upload = [&](int, bool active) {
@@ -2884,11 +2975,17 @@ TEST_SUITE("device") {
 
         const auto demoted_v0 = host_cache.find(0, 0);
         REQUIRE(demoted_v0.has_value());
+        if (!(demoted_v0)) {
+            std::abort();
+        }
         CHECK(host_cache.state(*demoted_v0) == hostcache::HostCache::State::resident);
         CHECK(verify_expert_pattern({demoted_v0->data, expert_bytes}, kUniqueTag, 0));
 
         const auto loaned_l1e2 = cache.loaned_pool().lookup(1, 2);
         REQUIRE(loaned_l1e2.has_value());
+        if (!(loaned_l1e2)) {
+            std::abort();
+        }
         std::vector<std::byte> loaned_bytes(expert_bytes);
         copy_to_host(dev.compute_stream(), loaned_l1e2->w1, 0, {loaned_bytes.data(), slices[0]}, /*blocking=*/false);
         copy_to_host(
@@ -2972,7 +3069,7 @@ TEST_SUITE("device_multigpu") {
 
         placement::HostBudget budget{};
         budget.copies_feed_promotions = true;
-        budget.classes = {placement::HostClass{slot_bytes, /*slots=*/6, /*reserve_floor=*/1}};
+        budget.classes = {placement::HostClass{slot_bytes, /*slots_per_rank_layer=*/6, /*reserve_floor=*/1}};
         budget.bytes = 6 * slot_bytes;
         budget.record_class.assign(kExperts, 0);
 
@@ -3030,7 +3127,7 @@ TEST_SUITE("device_multigpu") {
 
         PromotionPacingGate gate;
         ExpertCacheConfig cfg{};
-        cfg.promotion_chunk_bytes = 512 * 1024;
+        cfg.promotion_chunk_bytes = std::size_t{512} * 1024;
         cfg.enable_d2h_demotion = true;
         cfg.copies_feed_promotions = true;
 
@@ -3071,7 +3168,13 @@ TEST_SUITE("device_multigpu") {
         const auto hc0 = host_cache.find(0, 0);
         const auto hc1 = host_cache.find(0, 1);
         REQUIRE(hc0.has_value());
+        if (!(hc0)) {
+            std::abort();
+        }
         REQUIRE(hc1.has_value());
+        if (!(hc1)) {
+            std::abort();
+        }
         CHECK(verify_expert_pattern({hc0->data, expert_bytes}, 100, 0));
         CHECK(verify_expert_pattern({hc1->data, expert_bytes}, 200, 0));
 

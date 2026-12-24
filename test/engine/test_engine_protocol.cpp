@@ -1018,8 +1018,6 @@ TEST_SUITE("protocol") {
                         .thp_mapped_bytes = 64ULL << 20,
                         .anon_huge_bytes = 64ULL << 20});
             }
-            EngineHarness& h_;
-            ThpBackend(EngineHarness& harness) : Forwarding(harness), h_(harness) {}
         };
         ThpBackend backend(h);
         serve(h, {}, &backend);
@@ -1057,6 +1055,7 @@ TEST_SUITE("protocol") {
                  "fake.eos_after=-1",
                  "fake.step_ms=0"});
             std::vector<json> reqs;
+            reqs.reserve(4);
             for (int i = 0; i < 4; ++i) {
                 reqs.push_back(
                     gen("r" + std::to_string(i),
@@ -1081,6 +1080,7 @@ TEST_SUITE("protocol") {
              "fake.eos_after=-1",
              "fake.step_ms=0"});
         std::vector<json> reqs;
+        reqs.reserve(4);
         for (int i = 0; i < 4; ++i) {
             reqs.push_back(
                 gen("c" + std::to_string(i),

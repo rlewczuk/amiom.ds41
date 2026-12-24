@@ -588,7 +588,7 @@ struct ExpertCache::State {
                     const int expert = static_cast<int>(key % experts);
                     host_cache->set_hot(layer, expert, false);
                     host_cache->unpin(slot);
-                } catch (...) {
+                } catch (...) {  // NOLINT(bugprone-empty-catch) -- noexcept teardown
                 }
             }
         }
@@ -715,7 +715,7 @@ struct ExpertCache::State {
 
         for (const placement::Eviction& e : pending_evictions) {
             if (const auto loaned_slot = loaned.lookup(e.layer, e.expert); loaned_slot.has_value()) {
-                const int rank = loaned_slot->rank;
+                const int rank = static_cast<int>(static_cast<unsigned char>(loaned_slot->rank));
                 const std::int32_t slot = loaned_slot->slot;
                 if (loaned.evict(e.layer, e.expert)) {
                     writer->record_free_loaned(rank, e.layer, slot);
@@ -728,7 +728,8 @@ struct ExpertCache::State {
                 continue;
             }
             const model::ExpertSlot cur = residency.slot(e.layer, e.expert);
-            if (cur.rank == e.card && !residency.is_victim_slot_reserved(cur.rank, e.layer, cur.slot)) {
+            if (cur.rank >= 0 && static_cast<unsigned char>(cur.rank) == e.card &&
+                !residency.is_victim_slot_reserved(cur.rank, e.layer, cur.slot)) {
                 (void)residency.evict(e.layer, e.expert);
                 writer->record_free(cur.rank, e.layer, cur.slot);
                 ++stats.evictions;
@@ -1012,26 +1013,26 @@ ExpertCache::~ExpertCache() {
     if (s.writer != nullptr) {
         try {
             s.writer->finish();
-        } catch (...) {
+        } catch (...) {  // NOLINT(bugprone-empty-catch) -- noexcept destructor cleanup
         }
     }
     for (const auto& [id, p] : s.pending) {
         if (p.pinned_source.has_value() && s.host_cache != nullptr) {
             try {
                 s.host_cache->unpin(*p.pinned_source);
-            } catch (...) {
+            } catch (...) {  // NOLINT(bugprone-empty-catch) -- noexcept destructor cleanup
             }
         }
         if (p.demotion_slot.has_value() && s.host_cache != nullptr) {
             try {
                 s.host_cache->commit_demotion(*p.demotion_slot, false);
-            } catch (...) {
+            } catch (...) {  // NOLINT(bugprone-empty-catch) -- noexcept destructor cleanup
             }
         }
         if (s.writer != nullptr) {
             try {
                 s.writer->drop_ready(p.rank, id);
-            } catch (...) {
+            } catch (...) {  // NOLINT(bugprone-empty-catch) -- noexcept destructor cleanup
             }
         }
     }
@@ -1040,7 +1041,7 @@ ExpertCache::~ExpertCache() {
     s.release_all_loaned_host_pins();
     try {
         s.loaned.detach_all();
-    } catch (...) {
+    } catch (...) {  // NOLINT(bugprone-empty-catch) -- noexcept destructor cleanup
     }
     s.owned_writer.reset();
 }

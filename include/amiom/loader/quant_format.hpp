@@ -17,7 +17,7 @@ namespace amiom {
 
 // Unscoped bitmask flags for QuantFormatDescriptor::static_caps and
 // QuantFormatRegistry::capabilities().
-enum QuantCapability : std::uint32_t {
+enum QuantCapability : std::uint8_t {
     kNone = 0,
     kRoutedExpert = 1u << 0,
     kDenseWeight = 1u << 1,
@@ -95,7 +95,7 @@ private:
 // RAII guards for test/scoped kernel registration.
 class ScopedCpuKernel {
 public:
-    ScopedCpuKernel(gguf::Type type, KernelBinding binding);
+    ScopedCpuKernel(gguf::Type type, const KernelBinding& binding);
     ~ScopedCpuKernel();
     ScopedCpuKernel(ScopedCpuKernel&& other) noexcept;
     ScopedCpuKernel& operator=(ScopedCpuKernel&& other) noexcept;
@@ -109,7 +109,7 @@ private:
 
 class ScopedGpuKernel {
 public:
-    ScopedGpuKernel(gguf::Type type, KernelBinding binding);
+    ScopedGpuKernel(gguf::Type type, const KernelBinding& binding);
     ~ScopedGpuKernel();
     ScopedGpuKernel(ScopedGpuKernel&& other) noexcept;
     ScopedGpuKernel& operator=(ScopedGpuKernel&& other) noexcept;

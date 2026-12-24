@@ -222,7 +222,7 @@ public:
         sup_(supervisor_options(sets), log_, [this](srv::EngineState s, const srv::EngineInfo* i) {
             scheduler_->on_engine_state(s, i);
         }) {
-        scheduler_ = std::make_unique<srv::Scheduler>(with_names(so, cfg_), sup_, log_);
+        scheduler_ = std::make_unique<srv::Scheduler>(with_names(std::move(so), cfg_), sup_, log_);
         generation_ = std::make_unique<gen::Generation>(cfg_, *scheduler_, log_);
         sup_.start();
         if (wait_ready) {

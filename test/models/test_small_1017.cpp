@@ -317,7 +317,8 @@ struct SmallModelFixture {
     bw.expert_slots.num_experts = orig.n_routed_experts;
     bw.expert_slots.world_size = 1;
     bw.expert_slots.layer_formats.resize(static_cast<std::size_t>(orig.n_layers));
-    bw.expert_slots.map.resize(static_cast<std::size_t>(orig.n_layers * orig.n_routed_experts));
+    bw.expert_slots.map.resize(
+        static_cast<std::size_t>(orig.n_layers) * static_cast<std::size_t>(orig.n_routed_experts));
     bw.expert_slots.pools.resize(1u);
     bw.expert_slots.pools[0].resize(static_cast<std::size_t>(orig.n_layers));
 
@@ -658,7 +659,7 @@ struct LoadedStepDumps {
     for (int l = 0; l < n_layers; ++l) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), "L%02d.safetensors", l);
-        paths.push_back(step_dir / buf);
+        paths.push_back(step_dir / std::string(buf));
     }
     paths.push_back(step_dir / "top.safetensors");
     auto all = RefDump::open_all(paths, 4u);
@@ -824,6 +825,7 @@ void run_small_prompt_mode(
             .start_pos = start_pos,
             .update_kv_reach = true,
             .skipped_for_ced = false,
+            .prompt_tokens = is_decode ? 0 : static_cast<int>(toks.size()),
         };
         const HeadOutputs head_out{
             .logit_start_row = 0u,

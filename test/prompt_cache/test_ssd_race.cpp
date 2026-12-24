@@ -42,11 +42,12 @@ struct Gate {
 
 Gate alloc_gate, rank_gate;
 thread_local bool pause_alloc = false, pause_rank = false;
+thread_local bool probe_alloc = false, probe_hit = false;
 
 // Store::rank under the Store's lock: the thread marked pause_rank holds that lock at rank_gate.
 struct PausingPolicy : Policy {
     RetentionPolicy p;
-    explicit PausingPolicy(RetentionConfig c) : p(c) {}
+    explicit PausingPolicy(const RetentionConfig& c) : p(c) {}
     bool stores(std::int32_t n) const override { return p.stores(n); }
     double expires_at(const Entry& e) const override { return p.expires_at(e); }
     double drop_at(const ObjectFacts& f) const override { return p.drop_at(f); }
@@ -63,6 +64,9 @@ struct PausingPolicy : Policy {
 
 // The fetch thread marked pause_alloc stops at its first aligned_alloc (Store::allocate's), at alloc_gate.
 extern "C" void* aligned_alloc(size_t alignment, size_t bytes) {
+    if (probe_alloc) {
+        probe_hit = true;
+    }
     if (pause_alloc && alloc_gate.armed.exchange(false)) {
         alloc_gate.pass();
     }
@@ -75,6 +79,19 @@ TEST_SUITE("ssd") {
         // Regression (Review R2-1): fetch B, between its allocate and its second lock, replaced fetch C's read
         // while that read attached; cancel(C) then returned at once, and C's read attached into C's Hold and called
         // C's done afterwards.
+        // Probe whether this binary's aligned_alloc override is active (Valgrind's vg_replace_malloc intercepts it,
+        // which would otherwise deadlock alloc_gate.wait_arrived()).
+        {
+            probe_alloc = true;
+            probe_hit = false;
+            void* probe_ptr = std::aligned_alloc(64, 64);
+            probe_alloc = false;
+            std::free(probe_ptr);
+            if (!probe_hit) {
+                MESSAGE("skipping forced aligned_alloc interleaving: aligned_alloc is interposed by runtime");
+                return;
+            }
+        }
         TempDir tmp;
         Clock clock;
         Warnings w;

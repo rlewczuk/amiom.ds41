@@ -370,24 +370,28 @@ Outcome failing(const Engine& e, const std::vector<std::string>& sets) {
 // b's arrival checks must end before the throw: a generate still in its checks gets no final (docs/ENGINE-JSONL.md
 // § Exit codes). Steps 0-1 sleep step_ms; step 2 throws before its sleep.
 Outcome exit4(const Engine& e) { return failing(e, {"fake.throw_at_step=2", "fake.step_ms=100"}); }
-Outcome exit5(const Engine& e) { return failing(e, {"fake.hang_at_step=2", "step_timeout_ms=1000"}); }
+std::string scaled_step_timeout_set(int base_ms) {
+    return "step_timeout_ms=" + std::to_string(static_cast<long long>(static_cast<double>(base_ms) * timeout_factor()));
+}
+
+Outcome exit5(const Engine& e) { return failing(e, {"fake.hang_at_step=2", scaled_step_timeout_set(1000)}); }
 
 // A hangs in its first step; once its admission's progress shows, stdout is held and 400 requests are queued in one
 // write: their finals (with A's) exceed the 64 KiB pipe, so only the 5 s exit deadline ends the process.
 Outcome exit5_unread(const Engine& e) {
-    Run r(e, {"fake.hang_at_step=0", "step_timeout_ms=1000"});
+    std::string input;
+    for (int k = 0; k < 400; ++k) {
+        p::Generate q = gen("q" + std::to_string(k));
+        q.max_tokens = 8;
+        input += p::serialize(q);
+    }
+    Run r(e, {"fake.hang_at_step=0", scaled_step_timeout_set(1000)});
     if (r.wait(Stream::err, ready, 10, "ready")) {
         p::Generate a = gen("a");
         a.max_tokens = 8;
         r.send(a);
         if (r.wait(Stream::out, has({{"type", "progress"}, {"id", "a"}}), 10, "a's admission progress")) {
             r.hold_stdout();
-            std::string input;
-            for (int k = 0; k < 400; ++k) {
-                p::Generate q = gen("q" + std::to_string(k));
-                q.max_tokens = 8;
-                input += p::serialize(q);
-            }
             r.send_raw(input);
             r.mark("written");
         }
@@ -439,7 +443,8 @@ Outcome grammar(const Engine& e) {
 // The Prompt Cache commands and generate.cache, using only what holds once the cache is on: no Entry named nope-*
 // exists, and a hit never changes what a generate's lines are.
 Outcome cache_off(const Engine& e) {
-    Run r(e, {"sessions=1", "fake.step_ms=50"});
+    const int step_ms = 50 * std::min(AMIOM_TEST_TIMEOUT_FACTOR, 4);
+    Run r(e, {"sessions=1", "fake.step_ms=" + std::to_string(step_ms)});
     if (r.wait(Stream::err, ready, 10, "ready")) {
         r.send(p::CacheStats{"k-stats"});
         r.send(p::CacheGet{.id = "k-get", .entry = "nope-1"});

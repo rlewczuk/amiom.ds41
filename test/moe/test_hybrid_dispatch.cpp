@@ -337,8 +337,9 @@ TEST_SUITE("host") {
         slots.world_size = 4;
         slots.map.assign(16, amiom::model::ExpertSlot{.rank = -1, .slot = -1});
         auto set_slot = [&](int layer, int expert, std::int8_t rank, std::int32_t slot) {
-            slots.map[static_cast<std::size_t>(layer * slots.num_experts + expert)] =
-                amiom::model::ExpertSlot{rank, slot};
+            slots.map
+                [static_cast<std::size_t>(layer) * static_cast<std::size_t>(slots.num_experts) +
+                 static_cast<std::size_t>(expert)] = amiom::model::ExpertSlot{rank, slot};
         };
         set_slot(1, 0, 0, 0);
         set_slot(1, 1, 1, 3);
@@ -421,7 +422,8 @@ TEST_SUITE("host") {
     TEST_CASE("HybridColdExpertHook constructor rejects bad config, world size, devices, and null dependencies") {
         const MoeShape shape{1, 4, 2, 32, 32, 10.0f};
         const HybridDispatchConfig base{};
-        const std::array<amiom::Device*, 1> fake{reinterpret_cast<amiom::Device*>(static_cast<std::uintptr_t>(1))};
+        int dummy_dev = 0;
+        const std::array<amiom::Device*, 1> fake{reinterpret_cast<amiom::Device*>(&dummy_dev)};
 
         HybridDispatchConfig bad = base;
         bad.max_rows = 0;
@@ -1122,7 +1124,7 @@ struct TinyHookFixture {
             policy_override,
             hot_expert_zero,
             seeds_override,
-            host_budget,
+            std::move(host_budget),
             std::move(step_progress)) {}
 
     TinyHookFixture(
@@ -1240,9 +1242,10 @@ struct TinyHookFixture {
             table.pools[0][0].expert_ids.assign(2, -1);
             table.pools[0][0].expert_ids[0] = 0;
         }
-        amiom::cache::SlotWriter& slot_writer_used = custom_writer != nullptr ? *custom_writer : slot_writer;
+        amiom::cache::SlotWriter* const slot_writer_ptr = custom_writer != nullptr ? custom_writer : &slot_writer;
+        const amiom::cache::ExpertCacheConfig cache_cfg{};
         expert_cache = std::make_unique<amiom::cache::ExpertCache>(
-            table, slot_writer_used, host_cache.get(), nullptr, gate, amiom::cache::ExpertCacheConfig{});
+            table, *slot_writer_ptr, host_cache.get(), nullptr, gate, cache_cfg);
 
         cfg.max_rows = bucket_rows;
         cfg.worker_threads = 2;
@@ -1436,6 +1439,9 @@ struct TinyHookFixture {
         pool.attach(0, 0, loan_backing, 0u, count, fmt, per_expert);
         auto tensors = pool.pool_tensors(0, 0);
         REQUIRE(tensors.has_value());
+        if (!(tensors)) {
+            std::abort();
+        }
         amiom::Stream& xfer = dev.transfer_stream();
         for (int e = 0; e < count; ++e) {
             const std::size_t off0 = static_cast<std::size_t>(e) * slice_bytes[0];
@@ -1641,6 +1647,9 @@ struct TinyHookFixture {
         const std::size_t R = static_cast<std::size_t>(bucket_rows);
         const auto slot = host_cache->find(0, expert);
         REQUIRE(slot.has_value());
+        if (!(slot)) {
+            std::abort();
+        }
         std::vector<float> xf(static_cast<std::size_t>(R) * dim);
         for (std::size_t i = 0; i < xf.size(); ++i) {
             xf[i] = amiom::BFloat16{x_host[i]}.to_float();
@@ -1775,7 +1784,8 @@ TEST_SUITE("device") {
             const std::vector<std::int32_t> picks = fx.default_picks();
             const std::vector<float> weights = fx.default_weights();
             const amiom::Tensor ref = fx.reference_output(picks, weights);
-            const std::uint64_t live = static_cast<std::uint64_t>(fx.active_rows * fx.top_k);
+            const std::uint64_t live =
+                static_cast<std::uint64_t>(fx.active_rows) * static_cast<std::uint64_t>(fx.top_k);
             const std::uint64_t slice_sum = fx.slice_bytes[0] + fx.slice_bytes[1] + fx.slice_bytes[2];
 
             for (const DispatchMode mode : {DispatchMode::hybrid, DispatchMode::all_cpu, DispatchMode::all_pcie}) {
@@ -1851,7 +1861,12 @@ TEST_SUITE("device") {
         for (auto type :
              {Type::MXFP4, Type::IQ3_XXS, Type::IQ2_S, Type::IQ2_XS, Type::IQ2_XXS, Type::IQ3_S, Type::Q3_K}) {
             CAPTURE(static_cast<int>(type));
-            TinyHookFixture fx(dev, type, *amiom::gguf_to_dtype(type), 512, 256, 2, 1, 3, 4);
+            const auto dt_opt = amiom::gguf_to_dtype(type);
+            REQUIRE(dt_opt.has_value());
+            if (!dt_opt) {
+                std::abort();
+            }
+            TinyHookFixture fx(dev, type, *dt_opt, 512, 256, 2, 1, 3, 4);
             for (std::size_t i = 0; i < fx.x_host.size(); ++i) {
                 fx.x_host[i] = amiom::BFloat16::from_float_rne(std::sin(static_cast<float>(i) * 0.13f)).bits;
             }
@@ -1923,7 +1938,9 @@ TEST_SUITE("device") {
         // 2) Second split with the same experts (all_pcie) folds the same expert order on the GPU lane.
         const amiom::Tensor det_pcie = fx.dispatch_mode(DispatchMode::all_pcie, picks, weights, true);
         CHECK(fx.hook->telemetry().host_cpu_picks == 0u);
-        CHECK(fx.hook->telemetry().host_pcie_picks == static_cast<std::uint64_t>(fx.active_rows * fx.top_k));
+        CHECK(
+            fx.hook->telemetry().host_pcie_picks ==
+            static_cast<std::uint64_t>(fx.active_rows) * static_cast<std::uint64_t>(fx.top_k));
         CHECK(det_pcie.to_vector<std::uint16_t>() == fold_expected({false, false, false, false}));
         fx.hook->end_step();
 
@@ -1955,7 +1972,7 @@ TEST_SUITE("device") {
         const std::vector<std::int32_t> picks = fx.default_picks();
         const std::vector<float> weights = fx.default_weights();
         const amiom::Tensor ref = fx.reference_output(picks, weights);
-        const std::uint64_t live = static_cast<std::uint64_t>(fx.active_rows * fx.top_k);
+        const std::uint64_t live = static_cast<std::uint64_t>(fx.active_rows) * static_cast<std::uint64_t>(fx.top_k);
 
         // Idle H2D queue: IQ3_XXS is GPU-first with no CPU overflow.
         const amiom::Tensor idle = fx.dispatch_mode(DispatchMode::hybrid, picks, weights);
@@ -2019,7 +2036,7 @@ TEST_SUITE("device") {
         budgets.layers = 1;
         budgets.experts = 4;
         budgets.picks = 2;
-        budgets.cards.push_back({4u * 4096u, std::vector<std::uint64_t>{4096u}});
+        budgets.cards.push_back({4ULL * 4096u, std::vector<std::uint64_t>{4096u}});
         (void)hyst.initial(budgets, profile);
         RecordingPolicy rec(hyst);
         TinyHookFixture fx(
@@ -2040,7 +2057,8 @@ TEST_SUITE("device") {
             /*h2d_saturation_queue_us=*/500.0,
             /*policy_override=*/&rec);
         const std::vector<float> weights = fx.default_weights();
-        std::vector<std::int32_t> no_cold(static_cast<std::size_t>(fx.bucket_rows * fx.top_k), -1);
+        std::vector<std::int32_t> no_cold(
+            static_cast<std::size_t>(fx.bucket_rows) * static_cast<std::size_t>(fx.top_k), -1);
 
         // Long prompt chunk: prompt_tokens = 64, active_rows = 8 -> pos = 56, tick tokens = 64, bypass taken.
         fx.dispatch_mode(
@@ -2079,7 +2097,7 @@ TEST_SUITE("device") {
 
     TEST_CASE("isolated prefill streams offline misses through one reusable reserve slot") {
         amiom::Device dev(0);
-        LivePolicySetup live(/*experts=*/2, /*top_k=*/2);
+        LivePolicySetup live(/*experts_in=*/2, /*top_k_in=*/2);
         RecordingPolicy rec(*live.policy);
         TinyHookFixture fx(
             dev,
@@ -2087,10 +2105,10 @@ TEST_SUITE("device") {
             amiom::DataType::MXFP4,
             256,
             256,
-            /*experts=*/2,
-            /*top_k=*/2,
-            /*active=*/2,
-            /*bucket=*/4,
+            /*experts_in=*/2,
+            /*top_k_in=*/2,
+            /*active_in=*/2,
+            /*bucket_in=*/4,
             0x123456789ABCDEF0ULL,
             /*has_free_slot=*/false,
             /*custom_writer=*/nullptr,
@@ -2169,6 +2187,9 @@ TEST_SUITE("device") {
         {
             const auto reusable = fx.host_cache->stream_slot(0);
             REQUIRE(reusable.has_value());
+            if (!(reusable)) {
+                std::abort();
+            }
             const std::array<amiom::hostcache::HostSlot, 1> end_probe{*reusable};
             fx.host_cache->end_stream(end_probe, false);
         }
@@ -2187,7 +2208,7 @@ TEST_SUITE("device") {
 
     TEST_CASE("isolated prefill preserves resident hits and does not admit streamed records") {
         amiom::Device dev(0);
-        LivePolicySetup live(/*experts=*/2, /*top_k=*/2);
+        LivePolicySetup live(/*experts_in=*/2, /*top_k_in=*/2);
         RecordingPolicy rec(*live.policy);
         TinyHookFixture fx(
             dev,
@@ -2195,10 +2216,10 @@ TEST_SUITE("device") {
             amiom::DataType::MXFP4,
             256,
             256,
-            /*experts=*/2,
-            /*top_k=*/2,
-            /*active=*/2,
-            /*bucket=*/2,
+            /*experts_in=*/2,
+            /*top_k_in=*/2,
+            /*active_in=*/2,
+            /*bucket_in=*/2,
             0x123456789ABCDEF0ULL,
             /*has_free_slot=*/false,
             /*custom_writer=*/nullptr,
@@ -2216,6 +2237,9 @@ TEST_SUITE("device") {
         }
         const auto resident = fx.host_cache->find(0, 0);
         REQUIRE(resident.has_value());
+        if (!(resident)) {
+            std::abort();
+        }
         REQUIRE(fx.host_cache->state(*resident) == amiom::hostcache::HostCache::State::resident);
         const amiom::hostcache::HostCache::Digest digest_before = fx.host_cache->resident_digest();
         const std::uint8_t flags_before = fx.host_cache->flags(*resident);
@@ -2253,6 +2277,9 @@ TEST_SUITE("device") {
         CHECK(stream_submits == 3u);
         const auto after_find = fx.host_cache->find(0, 0);
         REQUIRE(after_find.has_value());
+        if (!(after_find)) {
+            std::abort();
+        }
         CHECK(*after_find == *resident);
         CHECK(fx.host_cache->state(*after_find) == amiom::hostcache::HostCache::State::resident);
         CHECK(fx.host_cache->flags(*after_find) == flags_before);
@@ -2261,6 +2288,9 @@ TEST_SUITE("device") {
         fx.hook->end_step();
         const auto after_step = fx.host_cache->find(0, 0);
         REQUIRE(after_step.has_value());
+        if (!(after_step)) {
+            std::abort();
+        }
         CHECK(*after_step == *resident);
         CHECK(fx.host_cache->state(*after_step) == amiom::hostcache::HostCache::State::resident);
         CHECK(fx.host_cache->flags(*after_step) == flags_before);
@@ -2269,6 +2299,9 @@ TEST_SUITE("device") {
         {
             const auto reusable = fx.host_cache->stream_slot(0);
             REQUIRE(reusable.has_value());
+            if (!(reusable)) {
+                std::abort();
+            }
             const std::array<amiom::hostcache::HostSlot, 1> end_probe{*reusable};
             fx.host_cache->end_stream(end_probe, false);
         }
@@ -2276,7 +2309,7 @@ TEST_SUITE("device") {
 
     TEST_CASE("isolated prefill releases stream slots and preserves output on read failure") {
         amiom::Device dev(0);
-        LivePolicySetup live(/*experts=*/2, /*top_k=*/2);
+        LivePolicySetup live(/*experts_in=*/2, /*top_k_in=*/2);
         RecordingPolicy rec(*live.policy);
         TinyHookFixture fx(
             dev,
@@ -2284,10 +2317,10 @@ TEST_SUITE("device") {
             amiom::DataType::MXFP4,
             256,
             256,
-            /*experts=*/2,
-            /*top_k=*/2,
-            /*active=*/2,
-            /*bucket=*/2,
+            /*experts_in=*/2,
+            /*top_k_in=*/2,
+            /*active_in=*/2,
+            /*bucket_in=*/2,
             0x123456789ABCDEF0ULL,
             /*has_free_slot=*/false,
             /*custom_writer=*/nullptr,
@@ -2306,7 +2339,8 @@ TEST_SUITE("device") {
                 fx.dev);
         };
         const auto run_dispatch = [&](amiom::Tensor& out) {
-            std::vector<std::int32_t> local_hot(static_cast<std::size_t>(fx.bucket_rows * fx.top_k), 99);
+            std::vector<std::int32_t> local_hot(
+                static_cast<std::size_t>(fx.bucket_rows) * static_cast<std::size_t>(fx.top_k), 99);
             std::array<std::span<std::int32_t>, 1> hot_spans{local_hot};
             std::array<amiom::Tensor, 1> outputs{out};
             std::array<amiom::Tensor, 1> xs{fx.x_dev};
@@ -2350,6 +2384,9 @@ TEST_SUITE("device") {
         {
             const auto reusable = fx.host_cache->stream_slot(0);
             REQUIRE(reusable.has_value());
+            if (!(reusable)) {
+                std::abort();
+            }
             const std::array<amiom::hostcache::HostSlot, 1> end_probe{*reusable};
             fx.host_cache->end_stream(end_probe, false);
         }
@@ -2389,6 +2426,9 @@ TEST_SUITE("device") {
         {
             const auto reusable = fx.host_cache->stream_slot(0);
             REQUIRE(reusable.has_value());
+            if (!(reusable)) {
+                std::abort();
+            }
             const std::array<amiom::hostcache::HostSlot, 1> end_probe{*reusable};
             fx.host_cache->end_stream(end_probe, false);
         }
@@ -2397,7 +2437,7 @@ TEST_SUITE("device") {
 
     TEST_CASE("isolated prefill ends every batch stream slot when a stream read submit throws") {
         amiom::Device dev(0);
-        LivePolicySetup live(/*experts=*/2, /*top_k=*/2);
+        LivePolicySetup live(/*experts_in=*/2, /*top_k_in=*/2);
         RecordingPolicy rec(*live.policy);
         TinyHookFixture fx(
             dev,
@@ -2405,10 +2445,10 @@ TEST_SUITE("device") {
             amiom::DataType::MXFP4,
             256,
             256,
-            /*experts=*/2,
-            /*top_k=*/2,
-            /*active=*/2,
-            /*bucket=*/2,
+            /*experts_in=*/2,
+            /*top_k_in=*/2,
+            /*active_in=*/2,
+            /*bucket_in=*/2,
             0x123456789ABCDEF0ULL,
             /*has_free_slot=*/false,
             /*custom_writer=*/nullptr,
@@ -2427,7 +2467,8 @@ TEST_SUITE("device") {
                 fx.dev);
         };
         const auto run_dispatch = [&](amiom::Tensor& out) {
-            std::vector<std::int32_t> local_hot(static_cast<std::size_t>(fx.bucket_rows * fx.top_k), 99);
+            std::vector<std::int32_t> local_hot(
+                static_cast<std::size_t>(fx.bucket_rows) * static_cast<std::size_t>(fx.top_k), 99);
             std::array<std::span<std::int32_t>, 1> hot_spans{local_hot};
             std::array<amiom::Tensor, 1> outputs{out};
             std::array<amiom::Tensor, 1> xs{fx.x_dev};
@@ -2471,8 +2512,14 @@ TEST_SUITE("device") {
             {
                 const auto first = fx.host_cache->stream_slot(0);
                 REQUIRE(first.has_value());
+                if (!(first)) {
+                    std::abort();
+                }
                 const auto second = fx.host_cache->stream_slot(0);
                 REQUIRE(second.has_value());
+                if (!(second)) {
+                    std::abort();
+                }
                 const std::array<amiom::hostcache::HostSlot, 2> end_probe{*first, *second};
                 fx.host_cache->end_stream(end_probe, false);
             }
@@ -2495,7 +2542,7 @@ TEST_SUITE("device") {
 
     TEST_CASE("isolated prefill streams mixed-class misses with actual MADV_COLD accounting") {
         amiom::Device dev(0);
-        LivePolicySetup live(/*experts=*/2, /*top_k=*/2);
+        LivePolicySetup live(/*experts_in=*/2, /*top_k_in=*/2);
         RecordingPolicy rec(*live.policy);
         const std::uint64_t class0_bytes = 2ull << 20;
         const std::uint64_t class1_bytes = 4ull << 20;
@@ -2511,10 +2558,10 @@ TEST_SUITE("device") {
             amiom::DataType::MXFP4,
             256,
             256,
-            /*experts=*/2,
-            /*top_k=*/2,
-            /*active=*/2,
-            /*bucket=*/2,
+            /*experts_in=*/2,
+            /*top_k_in=*/2,
+            /*active_in=*/2,
+            /*bucket_in=*/2,
             0x123456789ABCDEF0ULL,
             /*has_free_slot=*/false,
             /*custom_writer=*/nullptr,
@@ -2577,7 +2624,7 @@ TEST_SUITE("device") {
                 INFO(
                     "prompt_tokens=" << prompt_tokens << " expect_isolated=" << expect_isolated
                                      << " expect_pos=" << expect_pos << " bypass_tokens=" << bypass_tokens);
-                LivePolicySetup live(/*experts=*/2, /*top_k=*/2, bypass_tokens);
+                LivePolicySetup live(/*experts_in=*/2, /*top_k_in=*/2, bypass_tokens);
                 RecordingPolicy rec(*live.policy);
                 TinyHookFixture fx(
                     dev,
@@ -2585,10 +2632,10 @@ TEST_SUITE("device") {
                     amiom::DataType::MXFP4,
                     256,
                     256,
-                    /*experts=*/2,
-                    /*top_k=*/2,
-                    /*active=*/8,
-                    /*bucket=*/8,
+                    /*experts_in=*/2,
+                    /*top_k_in=*/2,
+                    /*active_in=*/8,
+                    /*bucket_in=*/8,
                     0x123456789ABCDEF0ULL,
                     /*has_free_slot=*/false,
                     /*custom_writer=*/nullptr,
@@ -2666,7 +2713,7 @@ TEST_SUITE("device") {
 
     TEST_CASE("ordinary decode stays off the stream slot path") {
         amiom::Device dev(0);
-        LivePolicySetup live(/*experts=*/2, /*top_k=*/2);
+        LivePolicySetup live(/*experts_in=*/2, /*top_k_in=*/2);
         RecordingPolicy rec(*live.policy);
         TinyHookFixture fx(
             dev,
@@ -2674,10 +2721,10 @@ TEST_SUITE("device") {
             amiom::DataType::MXFP4,
             256,
             256,
-            /*experts=*/2,
-            /*top_k=*/2,
-            /*active=*/8,
-            /*bucket=*/8,
+            /*experts_in=*/2,
+            /*top_k_in=*/2,
+            /*active_in=*/8,
+            /*bucket_in=*/8,
             0x123456789ABCDEF0ULL,
             /*has_free_slot=*/false,
             /*custom_writer=*/nullptr,
@@ -2767,7 +2814,8 @@ TEST_SUITE("device") {
             const std::vector<std::int32_t> picks = fx.default_picks();
             const std::vector<float> weights = fx.default_weights();
             const amiom::Tensor ref = fx.reference_output(picks, weights);
-            const std::uint64_t live = static_cast<std::uint64_t>(fx.active_rows * fx.top_k);
+            const std::uint64_t live =
+                static_cast<std::uint64_t>(fx.active_rows) * static_cast<std::uint64_t>(fx.top_k);
             if (is_mxfp4) {
                 const amiom::Tensor out = fx.dispatch_mode(DispatchMode::hybrid, picks, weights);
                 const auto& t = fx.hook->telemetry();
@@ -2825,7 +2873,8 @@ TEST_SUITE("device") {
             const std::vector<std::int32_t> picks = fx.default_picks();
             const std::vector<float> weights = fx.default_weights();
             const amiom::Tensor ref = fx.reference_output(picks, weights);
-            const std::uint64_t live = static_cast<std::uint64_t>(fx.active_rows * fx.top_k);
+            const std::uint64_t live =
+                static_cast<std::uint64_t>(fx.active_rows) * static_cast<std::uint64_t>(fx.top_k);
 
             // Queue ~8 GiB of device memsets on transfer_stream() (> 10 ms queue wait) so any host wall-clock
             // timing that includes dma_start->synchronize() would inflate gpu_service_per_expert above
@@ -2857,7 +2906,7 @@ TEST_SUITE("device") {
         const amiom::Tensor out = fx.dispatch_mode(DispatchMode::hybrid, picks, weights);
         fx.check_parity(out, ref);
         const auto& t = fx.hook->telemetry();
-        CHECK(t.loaned_picks == static_cast<std::uint64_t>(fx.active_rows * fx.top_k));
+        CHECK(t.loaned_picks == static_cast<std::uint64_t>(fx.active_rows) * static_cast<std::uint64_t>(fx.top_k));
         CHECK(t.host_cpu_picks == 0u);
         CHECK(t.host_pcie_picks == 0u);
         CHECK(t.h2d_fetch_bytes == 0u);
@@ -2890,6 +2939,7 @@ TEST_SUITE("device") {
         fx.reads->set_complete_all_on_raise(true);
         fx.reads->set_raise_delay_us(1000);
         std::vector<amiom::placement::Prefetch> loads;
+        loads.reserve(static_cast<std::size_t>(fx.experts));
         for (int e = 0; e < fx.experts; ++e) {
             loads.push_back(
                 amiom::placement::Prefetch{
@@ -2906,6 +2956,9 @@ TEST_SUITE("device") {
         for (int e = 0; e < fx.experts; ++e) {
             const auto slot = fx.host_cache->find(0, e);
             REQUIRE(slot.has_value());
+            if (!(slot)) {
+                std::abort();
+            }
             REQUIRE(fx.host_cache->state(*slot) == amiom::hostcache::HostCache::State::loading);
         }
         std::uint64_t expected_bytes = 0;
@@ -2920,7 +2973,7 @@ TEST_SUITE("device") {
         const amiom::Tensor out = fx.dispatch_mode(DispatchMode::all_cpu, picks, weights);
         fx.check_parity(out, ref, false);
         const auto& t = fx.hook->telemetry();
-        CHECK(t.offline_picks == static_cast<std::uint64_t>(fx.active_rows * fx.top_k));
+        CHECK(t.offline_picks == static_cast<std::uint64_t>(fx.active_rows) * static_cast<std::uint64_t>(fx.top_k));
         CHECK(t.ssd_expert_bytes == expected_bytes);
         CHECK(t.h2d_fetch_bytes == 0u);
         CHECK(t.h2d_promo_bytes == 0u);
@@ -2929,6 +2982,9 @@ TEST_SUITE("device") {
         for (int e = 0; e < fx.experts; ++e) {
             const auto slot = fx.host_cache->find(0, e);
             REQUIRE(slot.has_value());
+            if (!(slot)) {
+                std::abort();
+            }
             CHECK(fx.host_cache->state(*slot) == amiom::hostcache::HostCache::State::resident);
             CHECK((fx.host_cache->flags(*slot) & amiom::hostcache::HostCache::Flag::pinned) == 0u);
         }
@@ -2955,6 +3011,9 @@ TEST_SUITE("device") {
         // Occupy the only slot with a computed-but-not-yet-marked transient for expert 0.
         const auto held = fx.host_cache->lease(0, 0);
         REQUIRE(held.has_value());
+        if (!(held)) {
+            std::abort();
+        }
         fx.host_cache->demand(*held);
         REQUIRE(fx.host_cache->landed(*held).load(std::memory_order_acquire));
         REQUIRE(fx.host_cache->state(*held) == amiom::hostcache::HostCache::State::transient);
@@ -2976,6 +3035,9 @@ TEST_SUITE("device") {
         CHECK_FALSE(fx.host_cache->find(0, 0).has_value());
         const auto slot1 = fx.host_cache->find(0, 1);
         REQUIRE(slot1.has_value());
+        if (!(slot1)) {
+            std::abort();
+        }
         CHECK(fx.host_cache->state(*slot1) == amiom::hostcache::HostCache::State::transient);
         CHECK((fx.host_cache->flags(*slot1) & amiom::hostcache::HostCache::Flag::pinned) == 0u);
         // Pin/unpin works (the dispatch's own transient pin was released before returning).
@@ -3401,7 +3463,13 @@ TEST_SUITE("device") {
             const auto t0 = fx.host_cache->lease(0, 0);
             const auto t1 = fx.host_cache->lease(0, 1);
             REQUIRE(t0.has_value());
+            if (!(t0)) {
+                std::abort();
+            }
             REQUIRE(t1.has_value());
+            if (!(t1)) {
+                std::abort();
+            }
             fx.host_cache->demand(*t0);
             fx.host_cache->demand(*t1);
             REQUIRE(fx.host_cache->landed(*t0).load(std::memory_order_acquire));
@@ -3420,7 +3488,13 @@ TEST_SUITE("device") {
             const auto s2 = fx.host_cache->find(0, 2);
             const auto s3 = fx.host_cache->find(0, 3);
             REQUIRE(s2.has_value());
+            if (!(s2)) {
+                std::abort();
+            }
             REQUIRE(s3.has_value());
+            if (!(s3)) {
+                std::abort();
+            }
             fx.host_cache->pin(*s2);
             fx.host_cache->pin(*s3);
             std::thread releaser([&]() {
@@ -3464,7 +3538,8 @@ TEST_SUITE("device") {
 
         // No cold picks: output is zeroed (all live picks are -1 sentinels).
         std::vector<std::int32_t> no_cold = picks;
-        for (std::size_t i = 0; i < static_cast<std::size_t>(fx.active_rows * fx.top_k); ++i) {
+        for (std::size_t i = 0; i < static_cast<std::size_t>(fx.active_rows) * static_cast<std::size_t>(fx.top_k);
+             ++i) {
             no_cold[i] = -1;
         }
         const amiom::Tensor zero_out =
@@ -3530,7 +3605,7 @@ TEST_SUITE("device") {
 
             // Only experts 0 and 1 are picked: ranks 2 and 3 own no Cold Expert and their outputs are zeroed.
             std::vector<std::int32_t> two_picks(picks.size(), -1);
-            const std::size_t live = static_cast<std::size_t>(fx.active_rows * fx.top_k);
+            const std::size_t live = static_cast<std::size_t>(fx.active_rows) * static_cast<std::size_t>(fx.top_k);
             for (std::size_t i = 0; i < live; ++i) {
                 two_picks[i] = static_cast<std::int32_t>(i % 2u);
             }
@@ -3565,6 +3640,7 @@ TEST_SUITE("device") {
         const std::vector<float> weights = fx.default_weights();
         const amiom::Shape out_shape{static_cast<std::size_t>(fx.bucket_rows), fx.dim};
         std::vector<amiom::Tensor> outs;
+        outs.reserve(4);
         for (int r = 0; r < 4; ++r) {
             outs.push_back(amiom::zeros(out_shape, amiom::DataType::BF16, *devs[static_cast<std::size_t>(r)]));
         }
@@ -3573,7 +3649,8 @@ TEST_SUITE("device") {
         std::vector<std::vector<std::int32_t>> hots(4);
         std::vector<std::span<std::int32_t>> hot_spans(4);
         for (int r = 0; r < 4; ++r) {
-            hots[static_cast<std::size_t>(r)].assign(static_cast<std::size_t>(fx.bucket_rows * fx.top_k), 99);
+            hots[static_cast<std::size_t>(r)].assign(
+                static_cast<std::size_t>(fx.bucket_rows) * static_cast<std::size_t>(fx.top_k), 99);
             hot_spans[static_cast<std::size_t>(r)] = std::span<std::int32_t>{hots[static_cast<std::size_t>(r)]};
         }
         amiom::model::ColdExpertDispatchArgs args{};
@@ -3645,7 +3722,8 @@ TEST_SUITE("device") {
         CHECK(results[0].status == amiom::placement::Result::Status::done);
         REQUIRE(fx.expert_cache->stats().d2h_demotion_bytes > 0u);
 
-        std::vector<std::int32_t> no_cold(static_cast<std::size_t>(fx.bucket_rows * fx.top_k), -1);
+        std::vector<std::int32_t> no_cold(
+            static_cast<std::size_t>(fx.bucket_rows) * static_cast<std::size_t>(fx.top_k), -1);
         const std::vector<float> weights = fx.default_weights();
         fx.hook->reset_telemetry();
         (void)fx.dispatch_mode(DispatchMode::hybrid, no_cold, weights);
@@ -3749,7 +3827,8 @@ TEST_SUITE("device") {
             dev);
         std::array<amiom::Tensor, 1> outs{sentinel};
         std::array<amiom::Tensor, 1> xs{fx.x_dev};
-        std::vector<std::int32_t> local_hot(static_cast<std::size_t>(fx.bucket_rows * fx.top_k), 99);
+        std::vector<std::int32_t> local_hot(
+            static_cast<std::size_t>(fx.bucket_rows) * static_cast<std::size_t>(fx.top_k), 99);
         std::array<std::span<std::int32_t>, 1> hot_spans{local_hot};
         amiom::model::ColdExpertDispatchArgs args{};
         args.layer = 0;
@@ -3847,6 +3926,9 @@ TEST_SUITE("device") {
         for (int e = 0; e < fx.experts; ++e) {
             const auto slot = fx.host_cache->find(0, e);
             REQUIRE(slot.has_value());
+            if (!(slot)) {
+                std::abort();
+            }
             records.push_back(amiom::moe::PrefillExpertRecord{e, slot->data});
         }
         const amiom::Shape out_shape{static_cast<std::size_t>(fx.bucket_rows), fx.dim};
@@ -3927,6 +4009,9 @@ TEST_SUITE("device") {
         for (int e = 0; e < fx.experts; ++e) {
             const auto slot = fx.host_cache->find(0, e);
             REQUIRE(slot.has_value());
+            if (!(slot)) {
+                std::abort();
+            }
             records.push_back(amiom::moe::PrefillExpertRecord{e, slot->data});
         }
         const amiom::Shape out_shape{static_cast<std::size_t>(fx.bucket_rows), fx.dim};
@@ -4069,12 +4154,13 @@ TEST_SUITE("device") {
         const std::vector<float> weights = fx.default_weights();
         const amiom::Tensor ref = fx.reference_output(picks, weights);
         const amiom::Shape out_shape{static_cast<std::size_t>(fx.bucket_rows), fx.dim};
-        const std::uint64_t live = static_cast<std::uint64_t>(fx.active_rows * fx.top_k);
+        const std::uint64_t live = static_cast<std::uint64_t>(fx.active_rows) * static_cast<std::uint64_t>(fx.top_k);
         for (const bool deterministic : {true, false}) {
             INFO("deterministic=" << deterministic);
             fx.hook->set_mode(DispatchMode::all_cpu);
             fx.hook->reset_telemetry();
             std::vector<amiom::Tensor> outs;
+            outs.reserve(4);
             for (int r = 0; r < 4; ++r) {
                 outs.push_back(amiom::zeros(out_shape, amiom::DataType::BF16, *devs[static_cast<std::size_t>(r)]));
             }
@@ -4228,10 +4314,10 @@ TEST_SUITE("device") {
                 amiom::DataType::MXFP4,
                 256,
                 256,
-                /*experts=*/2,
-                /*top_k=*/1,
-                /*active=*/2,
-                /*bucket=*/2,
+                /*experts_in=*/2,
+                /*top_k_in=*/1,
+                /*active_in=*/2,
+                /*bucket_in=*/2,
                 0x123456789ABCDEF0ULL,
                 /*has_free_slot=*/false,
                 /*custom_writer=*/nullptr,
@@ -4271,10 +4357,10 @@ TEST_SUITE("device") {
                 amiom::DataType::MXFP4,
                 256,
                 256,
-                /*experts=*/2,
-                /*top_k=*/2,
-                /*active=*/2,
-                /*bucket=*/2,
+                /*experts_in=*/2,
+                /*top_k_in=*/2,
+                /*active_in=*/2,
+                /*bucket_in=*/2,
                 0x123456789ABCDEF0ULL,
                 /*has_free_slot=*/false,
                 /*custom_writer=*/nullptr,
@@ -4305,7 +4391,7 @@ TEST_SUITE("device") {
         {
             std::atomic<int> marks{0};
             std::atomic<bool> wrong_thread{false};
-            LivePolicySetup live(/*experts=*/2, /*top_k=*/2);
+            LivePolicySetup live(/*experts_in=*/2, /*top_k_in=*/2);
             RecordingPolicy rec(*live.policy);
             TinyHookFixture fx(
                 dev,
@@ -4313,10 +4399,10 @@ TEST_SUITE("device") {
                 amiom::DataType::MXFP4,
                 256,
                 256,
-                /*experts=*/2,
-                /*top_k=*/2,
-                /*active=*/2,
-                /*bucket=*/4,
+                /*experts_in=*/2,
+                /*top_k_in=*/2,
+                /*active_in=*/2,
+                /*bucket_in=*/4,
                 0x123456789ABCDEF0ULL,
                 /*has_free_slot=*/false,
                 /*custom_writer=*/nullptr,
@@ -4354,10 +4440,10 @@ TEST_SUITE("device") {
                 amiom::DataType::MXFP4,
                 256,
                 256,
-                /*experts=*/4,
-                /*top_k=*/2,
-                /*active=*/2,
-                /*bucket=*/2,
+                /*experts_in=*/4,
+                /*top_k_in=*/2,
+                /*active_in=*/2,
+                /*bucket_in=*/2,
                 0x123456789ABCDEF0ULL,
                 /*has_free_slot=*/false,
                 /*custom_writer=*/nullptr,
@@ -4378,6 +4464,7 @@ TEST_SUITE("device") {
             fx.reads->set_hold_fill(true);
             fx.reads->set_raise_delay_us(500);
             std::vector<amiom::placement::Prefetch> loads;
+            loads.reserve(static_cast<std::size_t>(fx.experts));
             for (int e = 0; e < fx.experts; ++e) {
                 loads.push_back(
                     amiom::placement::Prefetch{
@@ -4399,7 +4486,7 @@ TEST_SUITE("device") {
 
     TEST_CASE("HybridColdExpertHook decode_max_rows reclaims DecodeRank VRAM and enforces decode/prefill bounds") {
         amiom::Device dev(0);
-        constexpr std::size_t kMiB = 1024u * 1024u;
+        constexpr std::size_t kMiB = std::size_t{1024} * 1024u;
 
         // Minimal HostForm/HostKernel stub for zero-disk-write 1214-scale VRAM sizing measurement.
         struct SizingStubKernel final : public amiom::host::HostKernel {
@@ -4617,7 +4704,7 @@ fs::path resolve_model_engram(const fs::path& model_path) {
             return staged;
         }
     }
-    const fs::path sibling = model_path.parent_path().parent_path() / "engram/deepseek-v4.1-flash-1214-engram-fp8.gguf";
+    fs::path sibling = model_path.parent_path().parent_path() / "engram/deepseek-v4.1-flash-1214-engram-fp8.gguf";
     if (fs::exists(sibling)) {
         return sibling;
     }
@@ -4629,14 +4716,13 @@ fs::path resolve_model_iq3(const fs::path& model_path) {
         return *p;
     }
     if (auto d = model_env_path("AMIOM_DATA_DIR"); d.has_value()) {
-        const fs::path staged =
-            *d / "models/unsloth-ud-iq3-xxs/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00001-of-00007.gguf";
+        fs::path staged = *d / "models/unsloth-ud-iq3-xxs/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00001-of-00007.gguf";
         if (fs::exists(staged)) {
             return staged;
         }
     }
-    const fs::path sibling = model_path.parent_path().parent_path() /
-                             "unsloth-ud-iq3-xxs/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00001-of-00007.gguf";
+    fs::path sibling = model_path.parent_path().parent_path() /
+                       "unsloth-ud-iq3-xxs/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00001-of-00007.gguf";
     if (fs::exists(sibling)) {
         return sibling;
     }
@@ -4671,7 +4757,7 @@ void check_model_logits(
         den += static_cast<double>(ref[i]) * ref[i];
     }
     const double rel_l2 = std::sqrt(num) / std::max(std::sqrt(den), 1e-12);
-    std::cout << label << " max_abs=" << max_abs << " rel_l2=" << rel_l2 << " peak=" << max_val << std::endl;
+    std::cout << label << " max_abs=" << max_abs << " rel_l2=" << rel_l2 << " peak=" << max_val << '\n';
     INFO(std::string(label) << " max_abs=" << max_abs << " rel_l2=" << rel_l2 << " max_val=" << max_val);
     if (tolerance == ModelLogitTolerance::cpu_relaxed) {
         CHECK(max_abs <= 5e-2f * std::max(1.0f, max_val));
@@ -4851,7 +4937,7 @@ void check_loan_sequence(
                 for (auto [l, e] : split.cpu) {
                     std::cout << " " << l << "/" << e;
                 }
-                std::cout << std::endl;
+                std::cout << '\n';
                 REQUIRE(finite == vocab);
                 CHECK(diff == 0);
                 CHECK(greedy == token);
@@ -5116,7 +5202,7 @@ void run_real_model_case(
 
     amiom::cache::PromotionPacingGate pacing_gate;
     amiom::cache::ExpertCacheConfig ecfg{};
-    ecfg.promotion_chunk_bytes = 512u * 1024u;
+    ecfg.promotion_chunk_bytes = std::size_t{512} * 1024u;
     ecfg.copies_feed_promotions = true;
     amiom::cache::ExpertCache expert_cache(
         std::vector<amiom::Device*>(devs.begin(), devs.end()),
@@ -5322,7 +5408,7 @@ void run_real_model_case(
                 }
                 const auto& t = parity.telemetry();
                 std::cout << "[ordered " << label << " C" << n << " " << mode_name(mode) << "] hot=" << t.hot_picks
-                          << " cpu=" << t.host_cpu_picks << " pcie=" << t.host_pcie_picks << std::endl;
+                          << " cpu=" << t.host_cpu_picks << " pcie=" << t.host_pcie_picks << '\n';
                 CHECK(t.hot_picks + t.host_cpu_picks + t.host_pcie_picks == count * layers * picks);
                 CHECK(t.ssd_expert_bytes == 0u);
                 CHECK(t.loaned_picks == 0u);
@@ -5428,7 +5514,7 @@ void run_real_model_case(
         CHECK(total_picks == static_cast<std::uint64_t>(layers) * 4u * static_cast<std::uint64_t>(picks));
         CHECK(t.ssd_expert_bytes == 0u);
         std::cout << "[model " << label << " forced " << mode_name(mode) << "] cpu_picks=" << t.host_cpu_picks
-                  << " pcie_picks=" << t.host_pcie_picks << " hot_picks=" << t.hot_picks << std::endl;
+                  << " pcie_picks=" << t.host_pcie_picks << " hot_picks=" << t.hot_picks << '\n';
     }
 
     // Natural routing: keep the full 40-layer run for finite outputs, lossless pick accounting and zero SSD reads.
@@ -5567,7 +5653,7 @@ void run_real_model_case(
             }
         }
         std::cout << "[model " << label << " seam " << mode_name(mode) << "] cpu_picks=" << t.host_cpu_picks
-                  << " pcie_picks=" << t.host_pcie_picks << std::endl;
+                  << " pcie_picks=" << t.host_pcie_picks << '\n';
     }
 
     if (check_hybrid_latency) {
@@ -5608,7 +5694,7 @@ void run_real_model_case(
         const double all_pcie_ms = median_value(cold_times[2]);
         std::cout << "[model " << label << " timing] hybrid=" << hybrid_ms << "ms(cpu=" << cpu_picks[0]
                   << ",pcie=" << pcie_picks[0] << ") all_cpu=" << all_cpu_ms << "ms(cpu=" << cpu_picks[1]
-                  << ") all_pcie=" << all_pcie_ms << "ms(pcie=" << pcie_picks[2] << ")" << std::endl;
+                  << ") all_pcie=" << all_pcie_ms << "ms(pcie=" << pcie_picks[2] << ")" << '\n';
         CHECK(hybrid_ms < all_cpu_ms);
         CHECK(hybrid_ms < all_pcie_ms);
         CHECK(cpu_picks[0] > 0u);
@@ -5624,7 +5710,10 @@ void run_real_model_case(
 void run_both_models(bool loans) {
     const auto model_opt = model_env_path("AMIOM_MODEL");
     REQUIRE_MESSAGE(model_opt.has_value(), "AMIOM_MODEL must be set");
-    const fs::path model_path = *model_opt;
+    if (!model_opt.has_value()) {
+        return;
+    }
+    const fs::path& model_path = *model_opt;
     const fs::path iq3_path = resolve_model_iq3(model_path);
     REQUIRE_MESSAGE(!iq3_path.empty(), "UD-IQ3_XXS model not found (AMIOM_IQ3_MODEL/AMIOM_DATA_DIR/sibling)");
     const fs::path engram_path = resolve_model_engram(model_path);
@@ -5667,7 +5756,7 @@ TEST_SUITE("model") {
 
 TEST_SUITE("host") {
     TEST_CASE("pacing gate scope blocks 512 KiB Promotion chunks only while active and releases immediately") {
-        constexpr std::size_t kSlice = 600u * 1024u;
+        constexpr std::size_t kSlice = std::size_t{600} * 1024u;
         const std::uint32_t fid = amiom::reader::file_id(amiom::reader::Pack::coded, 0);
         std::vector<std::array<amiom::FileRange, 3>> records(1);
         records[0] = {
@@ -5722,7 +5811,7 @@ TEST_SUITE("host") {
         });
 
         amiom::cache::ExpertCacheConfig ecfg{};
-        ecfg.promotion_chunk_bytes = 512u * 1024u;
+        ecfg.promotion_chunk_bytes = std::size_t{512} * 1024u;
         ecfg.copies_feed_promotions = true;
         amiom::cache::ExpertCache expert_cache(table, writer, &host_cache, nullptr, gate, ecfg);
         amiom::placement::Decisions promote{};

@@ -26,6 +26,7 @@ const HardwareRow* hardware_row(const std::vector<HardwareRow>& rows, int cores,
         return below ? *below : *smallest;
     };
     std::vector<int> core_keys;
+    core_keys.reserve(rows.size());
     for (const HardwareRow& r : rows) {
         core_keys.push_back(r.cores);
     }

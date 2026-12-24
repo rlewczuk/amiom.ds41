@@ -95,7 +95,7 @@ double MinimaxSplitter::gpu_transfer_us(ExpertQuantClass cls, const CostModelSee
     return gpu_transfer_us_impl(cls, seeds);
 }
 
-MinimaxSplitter::MinimaxSplitter(CostModelSeeds seeds) : seeds_(seeds) { validate_seeds(seeds_); }
+MinimaxSplitter::MinimaxSplitter(const CostModelSeeds& seeds) : seeds_(seeds) { validate_seeds(seeds_); }
 
 SplitPlan MinimaxSplitter::split(
     std::span<const int> rows,
@@ -223,7 +223,7 @@ SplitPlan MinimaxSplitter::split(
     return out;
 }
 
-LayerPlan::LayerPlan(int layers, int experts, CostModelSeeds seeds) :
+LayerPlan::LayerPlan(int layers, int experts, const CostModelSeeds& seeds) :
     layers_(layers), experts_(experts), seeds_(seeds) {
     validate_seeds(seeds_);
     if (layers_ < 1 || experts_ < 1) {

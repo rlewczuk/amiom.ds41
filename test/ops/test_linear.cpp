@@ -924,6 +924,7 @@ TEST_SUITE("device") {
         }
     }
 
+    // Disk writes (~58 MiB): ROCm libamd_comgr fatbin/JIT temp files in $TMPDIR on first hipBLASLt/rocBLAS init.
     TEST_CASE("amiom::ops::linear prefill matches fp64 ref for BF16 and edge shapes") {
         amiom::Device dev(0);
         const std::vector<LinearCase> cases = {
@@ -939,6 +940,7 @@ TEST_SUITE("device") {
         }
     }
 
+    // Disk writes (~51 MiB): ROCm libamd_comgr fatbin/JIT temp files in $TMPDIR on F16 hipBLASLt/rocBLAS kernel init.
     TEST_CASE("amiom::ops::linear prefill matches fp64 ref for F16 and edge shapes") {
         amiom::Device dev(0);
         const std::vector<LinearCase> cases = {

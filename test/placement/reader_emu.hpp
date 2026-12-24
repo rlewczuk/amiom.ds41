@@ -57,7 +57,8 @@ public:
     void run(double t) { run_to(t); }  // to t, the ended reads kept for advance
     double now() const { return now_; }
     std::array<std::uint64_t, 3> queued() const { return queued_bytes_; }  // unstarted: demand, Promotion, prefetch
-    std::array<std::uint64_t, 4> bytes() const { return class_bytes_; }    // completed parts' bytes, by ByteClass
+    // cppcheck-suppress returnByReference
+    std::array<std::uint64_t, 4> bytes() const { return class_bytes_; }  // completed parts' bytes, by ByteClass
 
 private:
     enum class PartState : std::uint8_t { queued, running, done, dropped };

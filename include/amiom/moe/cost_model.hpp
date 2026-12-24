@@ -102,7 +102,7 @@ struct SplitPlan {
 //   - all_cpu / all_pcie override the split completely.
 class MinimaxSplitter {
 public:
-    explicit MinimaxSplitter(CostModelSeeds seeds = {});
+    explicit MinimaxSplitter(const CostModelSeeds& seeds = {});
 
     [[nodiscard]] const CostModelSeeds& seeds() const noexcept { return seeds_; }
 
@@ -131,7 +131,7 @@ private:
 // the stored state.
 class LayerPlan {
 public:
-    LayerPlan(int layers, int experts, CostModelSeeds seeds = {});
+    LayerPlan(int layers, int experts, const CostModelSeeds& seeds = {});
 
     [[nodiscard]] int layers() const noexcept { return layers_; }
     [[nodiscard]] int experts() const noexcept { return experts_; }

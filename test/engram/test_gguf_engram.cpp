@@ -287,12 +287,14 @@ TEST_SUITE("host") {
                 for (int c = 0; c < kColumns; ++c) {
                     const std::uint32_t id0 = hashed[(r * 2 + 0) * kColumns + c];
                     dequantize_e4m3(std::span(data.tables[0]).subspan(id0 * kRowBytes, kRowBytes), expected);
-                    const auto got0 = l1.subspan(r * kTokenValues + c * kRowValues, kRowValues);
+                    const auto got0 =
+                        l1.subspan(r * kTokenValues + static_cast<std::size_t>(c) * kRowValues, kRowValues);
                     CHECK(std::equal(expected.begin(), expected.end(), got0.begin()));
 
                     const std::uint32_t id1 = hashed[(r * 2 + 1) * kColumns + c];
                     dequantize_e4m3(std::span(data.tables[1]).subspan(id1 * kRowBytes, kRowBytes), expected);
-                    const auto got1 = l14.subspan(r * kTokenValues + c * kRowValues, kRowValues);
+                    const auto got1 =
+                        l14.subspan(r * kTokenValues + static_cast<std::size_t>(c) * kRowValues, kRowValues);
                     CHECK(std::equal(expected.begin(), expected.end(), got1.begin()));
                 }
             }
@@ -372,7 +374,8 @@ TEST_SUITE("host") {
         std::vector<BFloat16> expected(static_cast<std::size_t>(kRowValues));
         for (std::size_t r = 0; r < tokens.size(); ++r) {
             const std::uint32_t id1 = hashed[(r * 2 + 1) * kColumns + 0];
-            dequantize_engram_row(Type::Q8_0, std::span(q8_l14).subspan(id1 * 272, 272), expected);
+            dequantize_engram_row(
+                Type::Q8_0, std::span(q8_l14).subspan(static_cast<std::size_t>(id1) * 272u, 272u), expected);
             const auto got14 = out14.subspan(r * kTokenValues, kRowValues);
             CHECK(std::equal(expected.begin(), expected.end(), got14.begin()));
         }
@@ -392,9 +395,9 @@ TEST_SUITE("host") {
         // Main shard 0 carries a decoy set of engram KVs and hash tensors (different vocab/pad/primes/multipliers).
         const auto main_path = dir.root() / "main-00001-of-00002.gguf";
         const std::vector<std::int32_t> decoy_tm{9, 8, 7, 6, 5, 4, 3, 2};
-        const std::vector<std::int64_t> decoy_primes(2 * kColumns, 7);
-        const std::vector<std::int64_t> decoy_offsets(2 * kColumns, 0);
-        const std::vector<std::int64_t> decoy_mults(2 * kMultipliers, 101);
+        const std::vector<std::int64_t> decoy_primes(std::size_t{2} * kColumns, 7);
+        const std::vector<std::int64_t> decoy_offsets(std::size_t{2} * kColumns, 0);
+        const std::vector<std::int64_t> decoy_mults(std::size_t{2} * kMultipliers, 101);
         {
             GgufWriter w;
             add_minimal_model_base(w);
@@ -419,8 +422,8 @@ TEST_SUITE("host") {
         // External standalone native --engram-file carries its own distinct KVs, hash tensors, and tables.
         const auto ext_path = dir.root() / "ext-engram-native.gguf";
         const std::vector<std::int32_t> ext_tm{10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120};
-        std::vector<std::int64_t> ext_primes(2 * kColumns, 19);
-        std::vector<std::int64_t> ext_offsets(2 * kColumns, 2);
+        std::vector<std::int64_t> ext_primes(std::size_t{2} * kColumns, 19);
+        std::vector<std::int64_t> ext_offsets(std::size_t{2} * kColumns, 2);
         std::vector<std::int64_t> ext_mults{1009, 2003, 3001, 4001, 5003, 6007, 7001, 8009};
         const auto ext_t0 = make_native_table_bytes(1, 32);
         const auto ext_t1 = make_native_table_bytes(14, 40);

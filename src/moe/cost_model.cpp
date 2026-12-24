@@ -29,7 +29,7 @@ double CostFilter::observe(double us) noexcept {
     }
     const double hi = value_ * kDeadBandRatio;
     const double lo = value_ / kDeadBandRatio;
-    const std::int8_t sign = us > hi ? 1 : (us < lo ? -1 : 0);
+    const std::int8_t sign = us > hi ? std::int8_t{1} : (us < lo ? std::int8_t{-1} : std::int8_t{0});
     if (sign == 0) {
         pending_count_ = 0;
         pending_sign_ = 0;

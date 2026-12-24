@@ -267,6 +267,7 @@ TEST_SUITE("output_grammar") {
                 "{\"n\"  :7\n}",
                 last_value};
             std::vector<std::string> params;
+            params.reserve(values.size());
             for (const std::string& v : values) {
                 params.push_back(param("step", false, v));
             }

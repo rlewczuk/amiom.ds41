@@ -159,6 +159,7 @@ TEST_SUITE("ssd") {
         tier = std::make_unique<SsdTier>(*store, cfg, reader);
         CHECK(tier->stats().dirs[0].limit == 0);
         std::vector<Chain> chains;
+        chains.reserve(4);
         for (int i = 0; i < 4; ++i) {
             chains.push_back(one_block(10 + i));
         }
@@ -274,7 +275,9 @@ TEST_SUITE("ssd") {
             tier->wait_idle();
             REQUIRE(w.size() == i + 1);
             CHECK(w.list[i].first == codes[i]);
-            CHECK(store->object(ObjectKind::block, c.at(8))->object.tiers == tier_bit(Tier::host));
+            CHECK(
+                amiom::prompt_cache::test::must_opt(store->object(ObjectKind::block, c.at(8))).object.tiers ==
+                tier_bit(Tier::host));
             clock.t += 61;
         }
         CHECK(tier->stats().write_errors == 3);
@@ -283,7 +286,9 @@ TEST_SUITE("ssd") {
         const Chain c = one_block(9);
         commit_block(*store, c, "ok", payload);
         tier->wait_idle();
-        CHECK(store->object(ObjectKind::block, c.at(8))->object.tiers == (tier_bit(Tier::host) | tier_bit(Tier::ssd)));
+        CHECK(
+            amiom::prompt_cache::test::must_opt(store->object(ObjectKind::block, c.at(8))).object.tiers ==
+            (tier_bit(Tier::host) | tier_bit(Tier::ssd)));
         CHECK(fs::exists(object_file(tmp.path, ObjectKind::block, c.at(8), 8, payload)));
         CHECK(tier->stats().write_errors == 3);
     }

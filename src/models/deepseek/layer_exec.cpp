@@ -565,6 +565,9 @@ void exec_layer_segment_a_body(
     // -------------------------------------------------------------------------
     if (plan.captures_l37_39_tap) {
         validate_tap_capture_config(taps, R, D, st.ranks[0].device);
+        if (taps.l37_39_taps == nullptr) {
+            throw std::invalid_argument("layer_exec: l37_39_taps must be non-null when captures_l37_39_tap is set");
+        }
         RankStepBuffers& rb0 = st.ranks[0];
         Stream& comp0 = rb0.device->compute_stream();
         const std::size_t col_off = plan.tap_col_offset;

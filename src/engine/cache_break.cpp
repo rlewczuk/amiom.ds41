@@ -125,10 +125,12 @@ std::optional<protocol::CacheBreakEvent> detect_break(const BreakInput& in) {
     e.matched_tokens = m.matched_tokens;
     e.cached_tokens = m.cached_tokens;
     e.dropped_tokens = old_tokens - D;
-    if (m.cached_tokens > 0 && (m.point.live || m.point.kind)) {
+    if (m.cached_tokens > 0 && (m.point.live || m.point.kind.has_value())) {
         // An orphan point (no Entry names its kind) gets none: the wire has no kind for it.
-        e.point = protocol::BreakPoint{
-            .position = m.cached_tokens, .kind = m.point.live ? "resident" : point_kind_name(*m.point.kind)};
+        const std::string_view kind =
+            m.point.live ? std::string_view("resident")
+                         : (m.point.kind.has_value() ? point_kind_name(*m.point.kind) : std::string_view{});
+        e.point = protocol::BreakPoint{.position = m.cached_tokens, .kind = std::string(kind)};
     }
     if (D >= in.reference_prompt) {
         e.generated_span = protocol::Span{.start = in.reference_prompt, .end = old_tokens};

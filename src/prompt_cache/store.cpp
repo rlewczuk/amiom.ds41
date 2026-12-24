@@ -43,24 +43,24 @@ struct RecKeyHash {
 
 // One stored object, in any Tiers; tiers == 0 with the record present: a lower Tier's write is queued.
 struct Record {
-    ObjectKind kind = ObjectKind::block;
-    Key key;
-    std::int32_t position = 0;
     std::uint64_t bytes = 0;
-    Tiers tiers = 0;  // host_bit set exactly when host is
-    Payload host;
-    std::vector<std::int32_t> ids;  // Block: [p − B, p); point: [⌊R/B⌋·B, R)
-    bool has_ids = false;           // false: from insert_lower, before attach
     double last_used = 0, unreferenced_since = referenced;
-    int pins = 0;
     std::uint64_t serial = 0;  // unique per record, so a Hold unpins only what it pinned
-    bool anchored = false;     // a point listed under its boundary key
-    Key boundary;              // a point's at(⌊R/B⌋·B)
-    PointKind point_kind = PointKind::prompt_end;
-    bool has_point_kind = false;
     std::uint64_t use_count = 1;
     std::uint64_t restored_count = 0;
+    Key key;
+    Payload host;
+    Key boundary;  // a point's at(⌊R/B⌋·B)
     std::array<double, 2> inserted_clock{0.0, 0.0};
+    std::vector<std::int32_t> ids;  // Block: [p − B, p); point: [⌊R/B⌋·B, R)
+    std::int32_t position = 0;
+    int pins = 0;
+    ObjectKind kind = ObjectKind::block;
+    Tiers tiers = 0;        // host_bit set exactly when host is
+    bool has_ids = false;   // false: from insert_lower, before attach
+    bool anchored = false;  // a point listed under its boundary key
+    PointKind point_kind = PointKind::prompt_end;
+    bool has_point_kind = false;
 };
 
 bool is_smart_hub_kind(PointKind k) {
@@ -594,6 +594,7 @@ struct State {
 
     std::vector<RecKey> named_by(const EntryState& es) const {
         std::vector<RecKey> out;
+        out.reserve(es.block_keys.size() + es.point_keys.size());
         for (const Key& k : es.block_keys) {
             out.push_back({ObjectKind::block, k});
         }
@@ -1295,7 +1296,7 @@ std::optional<Buffer> Store::allocate(std::uint64_t bytes) {
         state_->pool->used.fetch_sub(charge);
         return std::nullopt;
     }
-    std::memset(data + bytes, 0, charge - bytes);
+    std::memset(data, 0, charge);
     return Buffer(data, bytes, charge, state_->pool);
 }
 
@@ -1409,7 +1410,8 @@ Committed Store::commit(Turn turn) {
                 continue;
             }
             const auto pt = static_cast<std::size_t>(e->turns.back().prompt_tokens);
-            if (pt > prompt.size() || !std::equal(e->tokens.begin(), e->tokens.begin() + pt, prompt.begin())) {
+            if (pt > prompt.size() ||
+                !std::equal(e->tokens.begin(), e->tokens.begin() + static_cast<std::ptrdiff_t>(pt), prompt.begin())) {
                 continue;
             }
             if (!es || e->turns.back().prompt_tokens > es->turns.back().prompt_tokens ||
@@ -1513,7 +1515,8 @@ Status Store::add_points(
     }
     EntryState& es = *it->second;
     const auto d = static_cast<std::size_t>(deepest);
-    if (d > es.tokens.size() || !std::equal(es.tokens.begin(), es.tokens.begin() + d, c.tokens().begin())) {
+    if (d > es.tokens.size() ||
+        !std::equal(es.tokens.begin(), es.tokens.begin() + static_cast<std::ptrdiff_t>(d), c.tokens().begin())) {
         return Status::invalid;
     }
     const double t = st.now();

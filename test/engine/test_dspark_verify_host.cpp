@@ -218,7 +218,7 @@ Window build_window(
     Window w;
     w.drafts.resize(static_cast<std::size_t>(k));
     w.logits.reserve(static_cast<std::size_t>(k + 1) * vocab);
-    w.masks.resize(static_cast<std::size_t>(k + 1));
+    w.masks.resize(static_cast<std::size_t>(k) + 1u);
     for (int i = 0; i <= k; ++i) {
         const std::vector<float> row = position_logits(abs_pos + i, vocab);
         w.logits.insert(w.logits.end(), row.begin(), row.end());
@@ -290,7 +290,7 @@ std::vector<int32_t> dspark_sequence(
         const int mode = static_cast<int>(wi % 3);
         // Oracle tokens for the window's draft derivation (positions start .. start + remaining - 1).
         std::vector<int32_t> oracle_tokens;
-        oracle_tokens.reserve(static_cast<std::size_t>(k + 1));
+        oracle_tokens.reserve(static_cast<std::size_t>(k) + 1u);
         for (int i = 0; i <= k; ++i) {
             oracle_tokens.push_back(oracle_token_at(pos + i, s, vocab));
         }
@@ -610,6 +610,7 @@ TEST_CASE("host_dspark_verify: validation rejects bad sizes and mask word counts
         auto in = valid();
         std::vector<std::vector<std::uint64_t>> seen(3, good_mask);
         std::vector<std::span<const std::uint64_t>> masks;
+        masks.reserve(seen.size());
         for (const auto& m : seen) {
             masks.emplace_back(m);
         }
@@ -623,6 +624,7 @@ TEST_CASE("host_dspark_verify: validation rejects bad sizes and mask word counts
         seen[1] = {};
         seen[2] = good_mask;
         std::vector<std::span<const std::uint64_t>> masks;
+        masks.reserve(seen.size());
         for (const auto& m : seen) {
             masks.emplace_back(m);
         }
@@ -634,6 +636,7 @@ TEST_CASE("host_dspark_verify: validation rejects bad sizes and mask word counts
         auto in = valid();
         std::vector<std::vector<std::uint64_t>> seen(3, std::vector<std::uint64_t>((vocab + 63) / 64, 0ULL));
         std::vector<std::span<const std::uint64_t>> masks;
+        masks.reserve(seen.size());
         for (const auto& m : seen) {
             masks.emplace_back(m);
         }
@@ -650,6 +653,7 @@ TEST_CASE("host_dspark_verify: remaining_max_tokens <= 0 returns an empty outcom
     const std::vector<std::uint64_t> zero_mask((vocab + 63) / 64, 0ULL);
     std::vector<std::vector<std::uint64_t>> masks(4, zero_mask);
     std::vector<std::span<const std::uint64_t>> mask_spans;
+    mask_spans.reserve(masks.size());
     for (const auto& m : masks) {
         mask_spans.emplace_back(m);
     }

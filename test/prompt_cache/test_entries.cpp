@@ -31,9 +31,12 @@ TEST_CASE("forks: shared Blocks are stored once and removing one fork frees only
     CHECK(s.stats().used_bytes[0] == 7 * charge + 2 * charge);
     const auto a = s.entry("a");
     REQUIRE(a);
+    if (!(a)) {
+        std::abort();
+    }
     CHECK(a->tiers[0].shared == 3 * payload);
     CHECK(a->tiers[0].exclusive == 2 * payload + payload);  // its 2 Blocks and its point
-    const std::uint64_t b_exclusive = s.entry("b")->tiers[0].exclusive;
+    const std::uint64_t b_exclusive = amiom::prompt_cache::test::must_opt(s.entry("b")).tiers[0].exclusive;
     CHECK(b_exclusive == 3 * payload);
 
     std::uint64_t freed = 0;
@@ -42,7 +45,7 @@ TEST_CASE("forks: shared Blocks are stored once and removing one fork frees only
     CHECK(s.stats().used_bytes[0] == 6 * charge);
     CHECK_FALSE(s.object(ObjectKind::point, f.b.at(38)));
     CHECK(s.object(ObjectKind::block, f.b.at(24)));
-    CHECK(s.entry("a")->tiers[0].exclusive == 6 * payload);
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry("a")).tiers[0].exclusive == 6 * payload);
     CHECK(s.lookup(f.a).cached_tokens == 37);
     CHECK(s.remove("b") == Status::not_found);
 }
@@ -57,13 +60,16 @@ TEST_CASE("forks: remove leaves the held objects it would drop, unreferenced, to
         CHECK(s.remove("b", &freed) == Status::ok);
         const auto point = s.object(ObjectKind::point, f.b.at(38));
         REQUIRE(point);  // pinned: kept
+        if (!(point)) {
+            std::abort();
+        }
         CHECK(point->refs == 0);
         CHECK(point->unreferenced_since == f.clock.t);
         CHECK(freed == payload);  // the unheld Block 5 only: Block 4 and the point are held
         CHECK_FALSE(s.object(ObjectKind::block, f.b.at(40)));
         CHECK(s.object(ObjectKind::block, f.b.at(32)));
     }
-    CHECK_FALSE(s.object(ObjectKind::point, f.b.at(38))->pinned);
+    CHECK_FALSE(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::point, f.b.at(38))).pinned);
 }
 
 TEST_CASE("forks: fork copies an Entry for no bytes; a replaced fork's own objects become unreferenced") {
@@ -75,8 +81,11 @@ TEST_CASE("forks: fork copies an Entry for no bytes; a replaced fork's own objec
     CHECK(s.stats().used_bytes[0] == used);
     const auto c = s.entry("c");
     REQUIRE(c);
+    if (!(c)) {
+        std::abort();
+    }
     CHECK(c->entry.parent == "a");
-    CHECK(c->entry.tokens == s.entry("a")->entry.tokens);
+    CHECK(c->entry.tokens == amiom::prompt_cache::test::must_opt(s.entry("a")).entry.tokens);
     CHECK(c->entry.created == f.clock.t);
     CHECK(c->entry.points.size() == 1);
     CHECK(c->tiers[0].shared == 6 * payload);
@@ -91,20 +100,25 @@ TEST_CASE("forks: fork copies an Entry for no bytes; a replaced fork's own objec
     s.commit(std::move(t));
     f.clock.t += 5;
     CHECK(s.fork("c", "b", {.mode = Ttl::fixed, .seconds = 60}) == Status::ok);
-    CHECK(s.entry("c")->entry.parent == "b");
-    CHECK(s.entry("c")->entry.tokens == s.entry("b")->entry.tokens);
-    CHECK(s.entry("c")->entry.ttl.mode == Ttl::fixed);
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry("c")).entry.parent == "b");
+    CHECK(
+        amiom::prompt_cache::test::must_opt(s.entry("c")).entry.tokens ==
+        amiom::prompt_cache::test::must_opt(s.entry("b")).entry.tokens);
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry("c")).entry.ttl.mode == Ttl::fixed);
     for (const auto& [kind, r] : {std::pair{ObjectKind::block, 48}, std::pair{ObjectKind::point, 45}}) {
         const auto o = s.object(kind, longer.at(r));
         REQUIRE(o);
+        if (!(o)) {
+            std::abort();
+        }
         CHECK(o->refs == 0);
         CHECK(o->unreferenced_since == f.clock.t);
     }
     CHECK(s.referrers(ObjectKind::point, f.a.at(37)) == std::vector<std::string>{"a"});
 
     CHECK(s.fork("a", "a", {.mode = Ttl::never}) == Status::ok);
-    CHECK(s.entry("a")->entry.ttl.mode == Ttl::never);
-    CHECK(s.entry("a")->entry.parent.empty());
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry("a")).entry.ttl.mode == Ttl::never);
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry("a")).entry.parent.empty());
     CHECK(s.fork("~x", "a", {}) == Status::invalid);
     CHECK(s.fork("", "a", {}) == Status::invalid);
     CHECK(s.fork("d", "nope", {}) == Status::not_found);
@@ -134,9 +148,9 @@ TEST_CASE("entries: a point that leaves every Tier leaves its Entries") {
     save(s, c, "a", {20, 37});
     save(s, c, "b", {37});
     CHECK(s.discard(ObjectKind::point, c.at(37)) == Status::ok);
-    CHECK(s.entry("a")->entry.points.size() == 1);
-    CHECK(s.entry("a")->entry.points[0].position == 20);
-    CHECK(s.entry("b")->entry.points.empty());
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry("a")).entry.points.size() == 1);
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry("a")).entry.points[0].position == 20);
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry("b")).entry.points.empty());
     CHECK(s.referrers(ObjectKind::point, c.at(37)).empty());
 }
 
@@ -149,6 +163,9 @@ TEST_CASE("entries: add_points adds to the last turn when the chain matches the 
     objects.push_back({.kind = ObjectKind::point, .position = 30, .payload = buffer(s)});
     CHECK(s.add_points("a", c, {{.position = 30, .kind = PointKind::render}}, std::move(objects)) == Status::ok);
     const auto e = s.entry("a");
+    if (!e) {
+        std::abort();
+    }
     REQUIRE(e->entry.points.size() == 2);
     CHECK(e->entry.points[1].position == 30);
     CHECK(e->entry.points[1].kind == PointKind::render);
@@ -175,6 +192,9 @@ TEST_CASE("entries: set_ttl takes an explicit TTL and is a use; entries() leaves
     CHECK(s.set_ttl("b", {.mode = Ttl::never}) == Status::not_found);
     CHECK(s.set_ttl("a", {.mode = Ttl::fixed, .seconds = 30}) == Status::ok);
     const auto e = s.entry("a");
+    if (!e) {
+        std::abort();
+    }
     CHECK(e->entry.ttl.mode == Ttl::fixed);
     CHECK(e->entry.ttl.seconds == 30);
     CHECK(e->entry.last_used == clock.t);
@@ -182,7 +202,7 @@ TEST_CASE("entries: set_ttl takes an explicit TTL and is a use; entries() leaves
     REQUIRE(all.size() == 1);
     CHECK(all[0].entry.tokens.empty());
     CHECK(all[0].head_tokens == 16);
-    CHECK(s.entry("a")->head_tokens == 16);
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry("a")).head_tokens == 16);
     CHECK(all[0].entry.kv_tokens == 16);
     CHECK(all[0].block_tiers.size() == 2);
 }

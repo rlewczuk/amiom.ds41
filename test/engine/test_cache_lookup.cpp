@@ -5,6 +5,7 @@
 // Spec's rules, computed by hand per case.
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <cstddef>
 #include <cstdint>
@@ -99,6 +100,9 @@ struct Fixture {
     pc::Buffer buffer() {
         auto b = store.allocate(16);
         REQUIRE(b);
+        if (!(b)) {
+            std::abort();
+        }
         return std::move(*b);
     }
 };
@@ -251,10 +255,16 @@ TEST_SUITE("cache_restore") {
         const std::vector<Resident> rs{never_used()};
         const CacheMatch m = lookup(prompt, f.store, policy(), rs, LookupMode::admission);
         REQUIRE(m.reference);
+        if (!(m.reference)) {
+            std::abort();
+        }
         CHECK(m.reference->entry == "new");
         CHECK(m.reference->common == 1500);
         const CacheMatch named = lookup(prompt, f.store, policy(), rs, LookupMode::admission, "old");
         REQUIRE(named.reference);
+        if (!(named.reference)) {
+            std::abort();
+        }
         CHECK(named.reference->entry == "old");
         CHECK(named.reference->common == 1500);
         CHECK_FALSE(lookup(seq(900, 40), f.store, policy(), rs, LookupMode::admission).reference);

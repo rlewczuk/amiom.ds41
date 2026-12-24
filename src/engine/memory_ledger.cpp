@@ -519,8 +519,8 @@ ExclusiveLedgerPlan plan_exclusive_ledgers(
                     "default embedded drafter auto-disabled to satisfy exclusive residency (reclaimed " +
                     std::to_string(reclaimed_mib) + " MiB VRAM; pass --drafter embedded to require it)";
                 return fallback;
-            } catch (const LedgerFailure&) {
-                // Fall through and report the primary failure.
+            } catch (const LedgerFailure& fallback_err) {
+                (void)fallback_err;  // Fall through and report the primary failure.
             }
         }
         if (!in.drafter_is_default && in.vram_model.drafter > 0) {

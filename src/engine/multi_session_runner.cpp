@@ -86,7 +86,8 @@ MultiSessionRunner::Impl::Impl(MultiSessionScheduler& sched, model::GraphRunner&
         runner.prefill_buffers() != nullptr ? runner.prefill_buffers()->max_logit_rows() : std::size_t{1u};
 
     const std::size_t max_logit_rows = std::max(max_decode_logit_rows, max_prefill_logit_rows);
-    Device& rank0_dev = kv.swa_ring(0, 0).device();
+    const Tensor swa0 = kv.swa_ring(0, 0);
+    Device& rank0_dev = swa0.device();
     logits_buf = create_device_tensor(Shape{max_logit_rows, vocab_size}, DataType::BF16, rank0_dev);
 
     const std::size_t reserve_rows = std::max(

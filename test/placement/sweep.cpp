@@ -270,6 +270,9 @@ private:
         // One link FIFO, in the order the uploads may start; all of them are ready by t.
         std::stable_sort(
             ready_.begin(), ready_.end(), [](const Ready& a, const Ready& b) { return a.ready_ms < b.ready_ms; });
+        if (!options_.reader.has_value()) {
+            return;
+        }
         for (const Ready& x : ready_) {
             const std::uint64_t bytes = budgets_.cards[0].slot_bytes.at(known_.at(x.id).layer);
             const double up = static_cast<double>(bytes) / options_.reader->link_bps * 1e3;
@@ -290,6 +293,9 @@ private:
     // A Promotion decided at t: its SSD part through the reader unless a Host copy feeds it (MXFP4 with the bytes
     // in RAM), then the upload; io.free_swaps: done at t.
     void promote_timed(const Promotion& p, double t) {
+        if (!options_.reader.has_value()) {
+            return;
+        }
         const ReaderModel& rm = *options_.reader;
         if (rm.free_swaps) {
             uploads_.push_back({t, {p.id, Result::Status::done, 0, 0.0f, 0.0f, 0.0f}});
@@ -627,7 +633,7 @@ private:
             }
             host_->set_heat(policy_.heat());
         }
-        if (reader_) {  // the Prefetches' reads, then the cancels of Host loads
+        if (reader_ && options_.reader.has_value()) {  // the Prefetches' reads, then the cancels of Host loads
             for (const HostEmu::Started& st : host_->take_started()) {
                 reader_->submit(t_tick, st.bytes, ByteClass::prefetch, options_.reader->part_bytes, st.id);
             }

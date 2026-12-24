@@ -5,6 +5,7 @@
 // a completion and a real next-shaped render, so segment kinds and D are the template's own.
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <array>
 #include <cstdint>
@@ -167,6 +168,9 @@ TEST_CASE("read_render_check: mismatch, every field") {
     CHECK(c.point == 42);
     CHECK(c.point_status == "saved");
     REQUIRE(c.dumps);
+    if (!(c.dumps)) {
+        std::abort();
+    }
     CHECK(*c.dumps == std::array<std::string, 3>{"/d/a.old.txt", "/d/a.new.txt", "/d/a.diff.txt"});
 
     SUBCASE("without dumps, point null") {
@@ -247,6 +251,10 @@ TEST_CASE("classify_render: out of range answers") {
         CHECK(c.cause == RenderCauseKind::eos);
     }
     SUBCASE("part past the render's parts") {
+        REQUIRE(r.offset.has_value());
+        if (!r.offset) {
+            std::abort();
+        }
         REQUIRE(r.start + *r.offset >= cc.P);
         r.part = 999;
         const RenderCause c = classify_render(r, t.next, cc.sent_from, cc.P, t.turn);
@@ -268,6 +276,10 @@ TEST_CASE("classify_render: reasoning_dropped, the trailer's <think> rendered as
     const CheckCase cc = render_check(t.prompt, completion, t.next, specials);
     const RenderCheck r = read_render_check(cc.result);
     REQUIRE(r.result == R::mismatch);
+    REQUIRE(r.offset.has_value());
+    if (!r.offset) {
+        std::abort();
+    }
     CHECK(r.start + *r.offset == cc.P - 1);
     const RenderCause c = classify_render(r, t.next, cc.sent_from, cc.P, t.turn);
     CHECK(c.segment.kind == "trailer");

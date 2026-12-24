@@ -188,6 +188,9 @@ TEST_SUITE("model") {
                 },
                 startup_deadline);
             REQUIRE_MESSAGE(line.has_value(), "4-GPU amiom-server did not reach ready + host_cache_loaded in time");
+            if (!(line)) {
+                std::abort();
+            }
             if (line->text.find("host_cache_loaded") != std::string::npos) {
                 host_cache_loaded = true;
             }

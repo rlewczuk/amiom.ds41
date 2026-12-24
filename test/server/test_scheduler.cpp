@@ -92,7 +92,7 @@ SchedulerOptions fast(std::int64_t queue_max = 64) {
 // A Supervisor on the fake (transcript on, engine_traffic logged) with a Scheduler as its listener.
 class Bench {
 public:
-    explicit Bench(const std::vector<std::string>& sets, SchedulerOptions so = fast()) :
+    explicit Bench(const std::vector<std::string>& sets, const SchedulerOptions& so = fast()) :
         os_(&buf_),
         log_(os_, Level::info),
         sup_(supervisor_options(sets), log_, [this](EngineState s, const EngineInfo* i) {

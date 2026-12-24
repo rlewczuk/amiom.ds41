@@ -1029,7 +1029,15 @@ TEST_SUITE("model") {
     TEST_CASE("model_weight_loader_4gpu: loads and shards DeepSeek-V4.1-Flash across 4 R9700 GPUs") {
         const auto model_path_opt = env_path("AMIOM_MODEL");
         REQUIRE_MESSAGE(model_path_opt.has_value(), "AMIOM_MODEL environment variable must be set");
-        const auto engram_path_opt = env_path("AMIOM_ENGRAM_FILE");
+        auto engram_path_opt = env_path("AMIOM_ENGRAM_FILE");
+        if (!engram_path_opt.has_value()) {
+            if (const auto data_dir = env_path("AMIOM_DATA_DIR"); data_dir.has_value()) {
+                const auto candidate = *data_dir / "models/engram/deepseek-v4.1-flash-1214-engram-fp8.gguf";
+                if (std::filesystem::exists(candidate)) {
+                    engram_path_opt = candidate;
+                }
+            }
+        }
 
         REQUIRE(amiom::Device::device_count() >= 4);
         amiom::Device d0(0);

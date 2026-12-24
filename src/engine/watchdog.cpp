@@ -31,7 +31,7 @@ private:
 
 }  // namespace
 
-Watchdog::Watchdog(std::chrono::milliseconds timeout, OnTimeout on_timeout, std::vector<int> cpus) :
+Watchdog::Watchdog(std::chrono::milliseconds timeout, OnTimeout on_timeout, const std::vector<int>& cpus) :
     timeout_(timeout),
     period_(std::clamp(timeout / 10, std::chrono::milliseconds(1), std::chrono::milliseconds(100))),
     on_timeout_(std::move(on_timeout)),

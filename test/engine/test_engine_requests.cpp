@@ -136,6 +136,7 @@ Ids penalized_ids(
     for (std::size_t k = 0; k < n; ++k) {
         FakeBackend::logits(amiom::test::engine::deepseek_layout(), 0, eos_after, false, p, x, k, row);
         std::vector<amiom::dense::TokenCount> counts;
+        counts.reserve(seen.size());
         for (const auto& [id, c] : seen) {
             counts.push_back({id, c});
         }
@@ -1331,9 +1332,9 @@ TEST_SUITE("requests") {
     TEST_CASE("fail while a token line is being written: the final counts exactly the token lines written") {
         // Regression: the token line was written before its count was published, so a fail() between the two
         // (the test thread seeing the line, or the watchdog) reported completion_tokens 0 after one token.
-        EngineHarness h({"fake.eos_after=-1"});
+        EngineHarness h({"fake.eos_after=-1", "fake.step_ms=5"});
         // stdout's third line, a's first token, after its progress at admission and after its one-row prompt
-        h.out().slow_next_line(std::chrono::milliseconds(300), 2);
+        h.out().slow_next_line(std::chrono::milliseconds(300 * std::min(AMIOM_TEST_TIMEOUT_FACTOR, 5)), 2);
         h.start();
         h.send(gen("a", {{"text", "x"}, {"max_tokens", 1000}}));
         REQUIRE(h.out().wait_slow_started());

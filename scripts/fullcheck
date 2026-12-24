@@ -62,6 +62,7 @@ step_static() {
     configure_build "$top/build" "$log" || return 2
     cppcheck --project="$top/build/compile_commands.json" --enable=warning,performance,portability --inline-suppr \
         --suppress=missingIncludeSystem --suppress='*:/usr/*' --suppress='*:/opt/rocm/*' \
+        -D'TEST_SUITE(x)=namespace' -D'TEST_CASE(x)=void _doctest_case()' \
         --error-exitcode=1 --quiet >> "$log" 2>&1
     local rc=$?
     run-clang-tidy-20 -p "$top/build" -quiet -warnings-as-errors='*' \
@@ -100,12 +101,12 @@ step_memcheck() {
     configure_build "$b" "$log" -DAMIOM_TEST_TIMEOUT_FACTOR=20 || return 2
     rm -f "$b"/valgrind.*.log
     local wrapper="valgrind --tool=memcheck --leak-check=full --errors-for-leak-kinds=definite --track-origins=yes"
-    wrapper+=" --error-exitcode=99 --suppressions=$supp/valgrind.supp --log-file=$b/valgrind.%p.log"
+    wrapper+=" --child-silent-after-fork=yes --error-exitcode=99 --suppressions=$supp/valgrind.supp --log-file=$b/valgrind.%p.log"
     local writes=${log%.log}-writes.tsv rc=0
     rm -f "$writes"
     AMIOM_TEST_WRAPPER=$wrapper AMIOM_TEST_WRITES=$writes \
-        run "$log" "$here/device-run" --timeout 2700 -- \
-        ctest --test-dir "$b" --output-on-failure --no-tests=error -L host -LE 'model|long' || rc=1
+        run "$log" "$here/device-run" --timeout 5400 -- \
+        ctest --test-dir "$b" -j "${AMIOM_MEMCHECK_JOBS:-6}" --output-on-failure --no-tests=error -L host -LE 'model|long' || rc=1
     "$here/test-writes" "$writes" >> "$log"
     local vlogs=("$b"/valgrind.*.log)
     [ -e "${vlogs[0]}" ] || { echo "== no valgrind log in $b: no test ran under valgrind" >> "$log"; return 1; }

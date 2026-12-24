@@ -343,9 +343,9 @@ struct HysteresisPolicy::Impl {
         heat = std::move(p.heat);
         pinned = std::move(p.pinned);
         for (std::uint16_t l = 0; l < layers; ++l) {
-            for (Expert e = 0; e < experts; ++e) {
-                if (is_v41_massive_expert(layers, experts, l, e)) {
-                    pinned[index(l, e)] = 1;
+            for (std::uint16_t e = 0; e < experts; ++e) {
+                if (is_v41_massive_expert(layers, experts, l, static_cast<Expert>(e))) {
+                    pinned[index(l, static_cast<Expert>(e))] = 1;
                 }
             }
         }
@@ -576,9 +576,9 @@ struct HysteresisPolicy::Impl {
 
     bool choose_victim(std::uint16_t l, Victim& victim) const {
         if (empty[l] > 0) {
-            for (std::uint8_t c = 0; c < cards; ++c) {
+            for (std::size_t c = 0; c < cards; ++c) {
                 if (card_empty[std::size_t{l} * cards + c] > 0) {
-                    victim = {-1, c, 0.0f};
+                    victim = {-1, static_cast<std::uint8_t>(c), 0.0f};
                     return true;
                 }
             }
@@ -919,7 +919,7 @@ struct HysteresisPolicy::Impl {
         if (loaned_slots.empty()) {
             return;
         }
-        for (std::uint8_t c = 0; c < cards; ++c) {
+        for (std::size_t c = 0; c < cards; ++c) {
             for (std::uint16_t l = 0; l < layers; ++l) {
                 std::vector<std::uint32_t> residents;
                 for (const Expert e : hot_list[l]) {
@@ -927,7 +927,7 @@ struct HysteresisPolicy::Impl {
                         continue;
                     }
                     const std::uint32_t id = static_cast<std::uint32_t>(index(l, e));
-                    if (loaned_resident[id] != 0 && card[id] == c) {
+                    if (loaned_resident[id] != 0 && card[id] == static_cast<std::uint8_t>(c)) {
                         residents.push_back(id);
                         loaned_evict_pending[id] = 0;
                     }

@@ -28,7 +28,13 @@ inline std::vector<std::uint64_t> brute_mask(const amiom::grammar::Matcher& m, c
     return bits;
 }
 
-inline bool has(const std::vector<std::uint64_t>& bits, std::int32_t id) { return (bits[id / 64] >> (id % 64)) & 1; }
+inline bool has(const std::vector<std::uint64_t>& bits, std::int32_t id) {
+    if (id < 0) {
+        return false;
+    }
+    const auto u = static_cast<std::size_t>(id);
+    return (bits[u / 64] >> (u % 64)) & 1;
+}
 
 inline std::size_t count(const std::vector<std::uint64_t>& bits) {
     std::size_t n = 0;

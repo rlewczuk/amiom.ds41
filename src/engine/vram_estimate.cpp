@@ -577,7 +577,8 @@ std::uint64_t estimate_drafter_vram_bytes(
 
     // DsparkRingPool + DsparkRingScratch + worst-case rank-0 taps.
     const std::uint64_t ring_row_bytes = compact_kv ? kCompactSwaRowBytes : (head_dim * 2u);
-    const std::uint64_t ring_cap = static_cast<std::uint64_t>(args.window_size + static_cast<int>(meta.block_size));
+    const std::uint64_t ring_cap =
+        static_cast<std::uint64_t>(args.window_size) + static_cast<std::uint64_t>(meta.block_size);
     const std::uint64_t ring_pool_bytes = static_cast<std::uint64_t>(meta.num_stages) *
                                           static_cast<std::uint64_t>(std::max(total_kv_sets, 1)) * ring_cap *
                                           ring_row_bytes;

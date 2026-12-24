@@ -5,6 +5,7 @@
 // DevicePromptCache on the synthetic 40-layer Backbone (Engram re-seed, exactness, coalescing, SSD restart).
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <array>
@@ -109,7 +110,7 @@ public:
         if (R > static_cast<std::int64_t>(t.size()) || eng.next_pos != R) {
             return false;
         }
-        std::vector<std::byte> swa(40u * 127u * spec_.swa_row_bytes);
+        std::vector<std::byte> swa(std::size_t{40} * 127u * spec_.swa_row_bytes);
         for (std::int64_t p = std::max<std::int64_t>(0, R - 127); p < R; ++p) {
             std::memcpy(swa.data() + (p - (R - 127)) * 4, &t[static_cast<std::size_t>(p)], 4);
         }
@@ -318,6 +319,9 @@ TEST_SUITE("host") {
         auto store = make_store();
         auto buf = store->allocate(pc::restore_point_bytes(spec, R, false));
         REQUIRE(buf);
+        if (!(buf)) {
+            std::abort();
+        }
         kv.feed(0, make_prompt(static_cast<std::size_t>(R), 1));
         amiom::engram::SessionHasherState eng{};
         eng.next_pos = R;
@@ -326,6 +330,9 @@ TEST_SUITE("host") {
         REQUIRE(kv.capture_restore_point(0, R, eng, nullptr, *buf));
         const auto view = pc::decode_restore_point(spec, buf->span());
         REQUIRE(view);
+        if (!(view)) {
+            std::abort();
+        }
         CHECK(view->position == R);
         CHECK(view->engram.tail_len == 3);
         CHECK(view->tail_rows.size() == pc::plan_canonical_block(spec, 1024, R, 1).total_bytes);
@@ -384,7 +391,10 @@ TEST_SUITE("host") {
         kv.ops.clear();
         const auto f = dpc.lookup_and_restore(2, fork);
         CHECK(f.restored_tokens == 1088);
-        CHECK(kv.ops.back() == "restore_point 1088");
+        REQUIRE(!kv.ops.empty());
+        if (!kv.ops.empty()) {
+            CHECK(kv.ops.back() == "restore_point 1088");
+        }
         CHECK(kv.tokens[2] == std::vector<std::int32_t>(prompt.begin(), prompt.begin() + 1088));
 
         // CED: the planned point at 8192 of a 32768-token prompt is skipped without full_from, kept with it.
@@ -427,8 +437,13 @@ TEST_SUITE("host") {
             dpc.set_ssd_tier(&ssd);
             REQUIRE(prefill_and_commit(dpc, kv, 0, prompt, "ssd").committed);
             ssd.flush();
-            CHECK(dpc.ssd_stats()->writes >= 3);
-            CHECK(dpc.ssd_stats()->peak_staging_bytes <= 8u * 1024u * 1024u);
+            const auto ssd_st = dpc.ssd_stats();
+            REQUIRE(ssd_st.has_value());
+            if (!ssd_st) {
+                std::abort();
+            }
+            CHECK(ssd_st->writes >= 3);
+            CHECK(ssd_st->peak_staging_bytes <= 8u * 1024u * 1024u);
         }
         const auto files = [&](const char* ext) {
             std::vector<std::filesystem::path> out;
@@ -675,12 +690,21 @@ TEST_SUITE("host") {
             std::vector<pc::NewObject> objects;
             auto b256 = bad_store.allocate(64);
             REQUIRE(b256);
+            if (!(b256)) {
+                std::abort();
+            }
             objects.push_back({.kind = pc::ObjectKind::block, .position = 256, .payload = std::move(*b256)});
             auto b512 = bad_store.allocate(64);
             REQUIRE(b512);
+            if (!(b512)) {
+                std::abort();
+            }
             objects.push_back({.kind = pc::ObjectKind::block, .position = 512, .payload = std::move(*b512)});
             auto pt512 = bad_store.allocate(64);
             REQUIRE(pt512);
+            if (!(pt512)) {
+                std::abort();
+            }
             objects.push_back({.kind = pc::ObjectKind::point, .position = 512, .payload = std::move(*pt512)});
             pc::Hold bad_hold = bad_store.publish_pinned(chain, 512, std::move(objects));
             REQUIRE_FALSE(bad_hold.empty());
@@ -696,9 +720,15 @@ TEST_SUITE("host") {
             std::vector<pc::NewObject> objects;
             auto b512 = small_store.allocate(16);
             REQUIRE(b512);
+            if (!(b512)) {
+                std::abort();
+            }
             objects.push_back({.kind = pc::ObjectKind::block, .position = 512, .payload = std::move(*b512)});
             auto pt512 = small_store.allocate(16);
             REQUIRE(pt512);
+            if (!(pt512)) {
+                std::abort();
+            }
             objects.push_back({.kind = pc::ObjectKind::point, .position = 512, .payload = std::move(*pt512)});
             pc::Hold small_hold = small_store.publish_pinned(chain, 512, std::move(objects));
             REQUIRE_FALSE(small_hold.empty());
@@ -720,6 +750,9 @@ TEST_SUITE("host") {
         auto src = make_store();
         auto good = src->allocate(point_bytes);
         REQUIRE(good);
+        if (!(good)) {
+            std::abort();
+        }
         amiom::engram::SessionHasherState eng{};
         eng.next_pos = R;
         eng.tail_len = 3;
@@ -728,6 +761,9 @@ TEST_SUITE("host") {
         const std::vector<std::byte> valid(good->span().begin(), good->span().end());
         const auto view = pc::decode_restore_point(kv.format(), std::span<const std::byte>(valid));
         REQUIRE(view);
+        if (!(view)) {
+            std::abort();
+        }
         const std::size_t lookback_at = pc::kCompactPointHeaderBytes + view->swa.size() + view->carry.size();
         const std::size_t tail_ids_at = lookback_at + 8;
 
@@ -738,6 +774,9 @@ TEST_SUITE("host") {
             for (std::int64_t p = 512; p <= R; p += 512) {
                 auto block = store->allocate(pc::plan_canonical_block(kv.format(), p - 512, p, 1).total_bytes);
                 REQUIRE(block);
+                if (!(block)) {
+                    std::abort();
+                }
                 REQUIRE(kv.capture_block(0, p, *block));
                 objects.push_back(
                     {.kind = pc::ObjectKind::block,
@@ -746,6 +785,9 @@ TEST_SUITE("host") {
             }
             auto point = store->allocate(point_bytes);
             REQUIRE(point);
+            if (!(point)) {
+                std::abort();
+            }
             std::memcpy(point->span().data(), payload.data(), point_bytes);
             objects.push_back(
                 {.kind = pc::ObjectKind::point,
@@ -984,6 +1026,7 @@ void check_decode_parity(Rig& rig, int ref, int test, std::int32_t first, int st
 // The first HIP device init in a process extracts ~61 MiB of ROCm COMGR fatbins into $TMPDIR (test-writes charges it to
 // the first case); the cases themselves write < 5 MiB (Engram GGUF, SSD Tier files).
 TEST_SUITE("device") {
+    // Disk writes (~62 MiB): ROCm libamd_comgr fatbin/JIT temp files in $TMPDIR on first hipBLASLt/rocBLAS init.
     TEST_CASE("device_restore_e2e: kvio Restore Point round trip re-seeds Engram and matches fresh decode") {
         Device dev(0);
         auto fx = make_synthetic_40l_engram(dev);
@@ -1106,7 +1149,7 @@ TEST_SUITE("device") {
         for (int r = 0; r < 4; ++r) {
             for (std::int64_t i = kShared; i < kPromptLen; ++i) {
                 prompts[static_cast<std::size_t>(r)][static_cast<std::size_t>(i)] =
-                    static_cast<std::int32_t>(((r + 1) * 31 + (i - kShared) * 13 + 7) % V);
+                    static_cast<std::int32_t>((static_cast<std::size_t>(r + 1) * 31u + (i - kShared) * 13u + 7u) % V);
             }
         }
         const auto sched_cfg = [] {
@@ -1190,6 +1233,9 @@ TEST_SUITE("device") {
                 const auto adm =
                     sched.admit_with_coalescing(ids[static_cast<std::size_t>(r)], prompts[static_cast<std::size_t>(r)]);
                 REQUIRE(adm.has_value());
+                if (!(adm)) {
+                    std::abort();
+                }
                 REQUIRE(adm->session == r);
                 CHECK(adm->decision.role == (r == 0 ? CoalesceRole::leader : CoalesceRole::follower));
             }
@@ -1259,8 +1305,13 @@ TEST_SUITE("device") {
             first = rig.argmax.at(0);
             REQUIRE(dpc.capture_and_commit(0, prompt).committed);
             ssd.flush();
-            CHECK(dpc.ssd_stats()->writes >= 3);
-            CHECK(dpc.ssd_stats()->peak_staging_bytes <= 8u * 1024u * 1024u);
+            const auto ssd_st = dpc.ssd_stats();
+            REQUIRE(ssd_st.has_value());
+            if (!ssd_st) {
+                std::abort();
+            }
+            CHECK(ssd_st->writes >= 3);
+            CHECK(ssd_st->peak_staging_bytes <= 8u * 1024u * 1024u);
         }
         auto store = make_store();
         pc::SsdTier ssd(*store, ssd_config(tmp.root()), reader);
@@ -1273,7 +1324,12 @@ TEST_SUITE("device") {
         CHECK(r.tier == pc::Tier::ssd);
         CHECK(r.restored_tokens == 1088);
         CHECK(dpc.fallbacks() == 0);
-        CHECK(dpc.ssd_stats()->peak_staging_bytes <= 8u * 1024u * 1024u);
+        const auto ssd_st_final = dpc.ssd_stats();
+        REQUIRE(ssd_st_final.has_value());
+        if (!ssd_st_final) {
+            std::abort();
+        }
+        CHECK(ssd_st_final->peak_staging_bytes <= 8u * 1024u * 1024u);
         CHECK(rig.same_kv(0, 1, 1088));
         check_decode_parity(rig, 0, 1, first, 4);
     }
@@ -1305,6 +1361,9 @@ TEST_SUITE("device") {
         const std::size_t point_bytes = pc::restore_point_bytes(io.format(), R, false);
         auto buf = store->allocate(point_bytes);
         REQUIRE(buf);
+        if (!(buf)) {
+            std::abort();
+        }
         // Capture rejects a look-back that breaks the streamer's tail length or the vocabulary.
         auto bad = good;
         bad.tail_len = 0;
@@ -1319,6 +1378,9 @@ TEST_SUITE("device") {
 
         const auto view = pc::decode_restore_point(io.format(), buf->span());
         REQUIRE(view);
+        if (!(view)) {
+            std::abort();
+        }
         const std::size_t lookback_at = pc::kCompactPointHeaderBytes + view->swa.size() + view->carry.size();
         const std::size_t tail_ids_at = lookback_at + 8;
         const std::size_t tail_len_at = lookback_at + 20;
@@ -1345,6 +1407,9 @@ TEST_SUITE("device") {
         for (std::int64_t p = 512; p <= R; p += 512) {
             auto block = bad_store->allocate(pc::plan_canonical_block(io.format(), p - 512, p, 1).total_bytes);
             REQUIRE(block);
+            if (!(block)) {
+                std::abort();
+            }
             REQUIRE(io.capture_block(0, p, *block));
             objects.push_back(
                 {.kind = pc::ObjectKind::block,
@@ -1353,6 +1418,9 @@ TEST_SUITE("device") {
         }
         auto point = bad_store->allocate(point_bytes);
         REQUIRE(point);
+        if (!(point)) {
+            std::abort();
+        }
         std::memcpy(point->span().data(), buf->span().data(), point_bytes);
         objects.push_back({.kind = pc::ObjectKind::point, .position = R, .payload = std::move(*point)});
         pc::Hold hold = bad_store->publish_pinned(chain, R, std::move(objects));
@@ -1391,6 +1459,9 @@ TEST_SUITE("device") {
         for (std::int64_t p = 512; p <= R; p += 512) {
             auto block = bad_ids_store->allocate(pc::plan_canonical_block(io.format(), p - 512, p, 1).total_bytes);
             REQUIRE(block);
+            if (!(block)) {
+                std::abort();
+            }
             REQUIRE(io.capture_block(0, p, *block));
             bad_ids_objects.push_back(
                 {.kind = pc::ObjectKind::block,
@@ -1399,6 +1470,9 @@ TEST_SUITE("device") {
         }
         auto bad_ids_point = bad_ids_store->allocate(point_bytes);
         REQUIRE(bad_ids_point);
+        if (!(bad_ids_point)) {
+            std::abort();
+        }
         std::memcpy(bad_ids_point->span().data(), buf->span().data(), point_bytes);
         bad_ids_objects.push_back(
             {.kind = pc::ObjectKind::point,

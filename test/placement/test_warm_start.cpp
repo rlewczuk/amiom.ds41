@@ -568,7 +568,7 @@ TEST_SUITE("warm_start") {
         CHECK(std::abs(static_cast<double>(c[0] + c[1] + c[2] + c[3]) - 125.0) <= 4.0);
         // Large counts: no overflow, exact in the expected figures.
         constexpr std::uint64_t k59 = std::uint64_t{1} << 59;
-        UsageProfile big = profile_of("big-hist", {3 * 4 * k59, 4 * k59, 0, 0}, 1, 4);
+        UsageProfile big = profile_of("big-hist", {std::uint64_t{3} * 4 * k59, std::uint64_t{4} * k59, 0, 0}, 1, 4);
         big.refresh_80_20(profile_of("big-recent", {8 * k59, 8 * k59, 0, 0}, 1, 4));
         CHECK(counts(big) == std::vector<std::uint64_t>{8 * k59 + 3 * k59, 8 * k59 + k59, 0, 0});
         // Saturation instead of wrap-around.

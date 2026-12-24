@@ -366,13 +366,13 @@ std::variant<Prepared, ApiError> Generation::prepare(const Request& r, const cha
     if (r.thinking) {
         thinking = *r.thinking;
         if (r.effort_value) {
-            effort_value = *r.effort_value;
+            effort_value = r.effort_value;
         } else if (r.effort && *r.effort != Effort::none) {
             effort = *r.effort;
         }
     } else if (r.effort_value) {
         thinking = true;
-        effort_value = *r.effort_value;
+        effort_value = r.effort_value;
     } else if (r.effort) {
         thinking = *r.effort != Effort::none;
         effort = *r.effort;
@@ -405,7 +405,7 @@ std::variant<Prepared, ApiError> Generation::prepare(const Request& r, const cha
     out.thinking = thinking;
     out.effort = thinking ? effort : Effort::none;
     if (thinking && effort_value) {
-        out.effort_value = *effort_value;
+        out.effort_value = effort_value;
     }
     p::Generate& g = out.generate;
 
@@ -513,10 +513,12 @@ std::variant<Prepared, ApiError> Generation::prepare(const Request& r, const cha
     } catch (const chat::RenderError& e) {
         return invalid_value(e.param, e.what());
     }
+    const chat::Chat* rendered_chat_ptr = &c;
     if (r.cache.entry && !open_prefix) {
         out.chat = std::make_shared<const chat::Chat>(std::move(c));
+        rendered_chat_ptr = out.chat.get();
     }
-    const chat::Chat& rendered_chat = out.chat ? *out.chat : c;
+    const chat::Chat& rendered_chat = *rendered_chat_ptr;
     g.cache = generate_cache(r.cache, rendered);
     if (log_cache_ != LogCache::off) {  // what classify_break reads of the render
         auto kept = std::make_shared<chat::Rendered>();
@@ -864,6 +866,10 @@ void Generation::render_check(Handle& handle, const Prepared& pr, const Message&
         log_render_check_failed(log_, f.id, "render_error", e.what());
         return;
     }
+    if (!pr.generate.cache.has_value()) {
+        handle.decline_check();
+        return;
+    }
     const std::int64_t from = pr.generate.cache->history_end.value_or(0);  // generate_cache always sets it
     const std::int64_t to = rendered.message_ends.at(at);
     const auto& parts = std::get<p::Parts>(rendered.prompt).parts;
@@ -896,7 +902,7 @@ std::variant<Counted, ApiError> Generation::count(const Request& r, DisconnectSi
     if (pr.check_model && !std::holds_alternative<Disconnected>(result)) {
         if (const auto names = served_names();
             names && std::find(names->begin(), names->end(), *pr.check_model) == names->end()) {
-            const ApiError e = model_not_found(*pr.check_model);
+            ApiError e = model_not_found(*pr.check_model);
             log_error(e, r.log_id);
             return e;
         }

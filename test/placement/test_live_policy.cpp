@@ -417,10 +417,10 @@ FourCard four_card(const std::string& name) {
     }
     Budgets budgets{.layers = kLayers, .experts = kExperts, .picks = kPicks};
     for (std::size_t c = 0; c < 4; ++c) {
-        budgets.cards.push_back({2 * 10 * kLayers, std::vector<std::uint64_t>(kLayers, 10)});
+        budgets.cards.push_back({std::uint64_t{2} * 10 * kLayers, std::vector<std::uint64_t>(kLayers, 10)});
     }
     StrataConfig strata;
-    strata.heat_scale = static_cast<double>(sum / kLayers);
+    strata.heat_scale = static_cast<double>(sum) / static_cast<double>(kLayers);
     return FourCard{profile_of(name, counts, kLayers, kExperts, kPicks), budgets, strata};
 }
 
@@ -1513,7 +1513,8 @@ TEST_SUITE("live_policy") {
         const sw::Trace trace = build_sweep_trace("live-sweep", 400, counts);
         const UsageProfile profile = profile_of("live-sweep-profile", counts, kSweepLayers, kSweepExperts, kSweepPicks);
         Budgets budgets{.layers = kSweepLayers, .experts = kSweepExperts, .picks = kSweepPicks};
-        budgets.cards.push_back({8 * 10'000 * kSweepLayers, std::vector<std::uint64_t>(kSweepLayers, 10'000)});
+        budgets.cards.push_back(
+            {std::uint64_t{8} * 10'000 * kSweepLayers, std::vector<std::uint64_t>(kSweepLayers, 10'000)});
         budgets.host.classes = {{.slot_bytes = 4096, .slots = 80, .reserve_floor = 4}};
         budgets.host.record_class.assign(std::size_t{kSweepLayers} * kSweepExperts, 0);
         Config hcfg;

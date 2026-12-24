@@ -379,7 +379,7 @@ TEST_SUITE("reader") {
     TEST_CASE("reader: submit refuses bad requests") {
         Rig rig(1 * MiB);
         AlignedBuffer buf(2 * MiB);
-        const auto submit = [&](FileRange range, std::span<std::byte> dst, Priority p, ByteClass c) {
+        const auto submit = [&](const FileRange& range, std::span<std::byte> dst, Priority p, ByteClass c) {
             return rig.r().submit({.range = range, .dst = dst, .priority = p, .cls = c, .done = {}});
         };
         const auto d = buf.span().first(4096);

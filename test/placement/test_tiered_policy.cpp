@@ -82,7 +82,7 @@ struct Rig {
     std::vector<std::uint8_t> state, tail;
     std::vector<std::pair<std::uint32_t, std::size_t>> prefetches;  // id, record
 
-    explicit Rig(Setup s = {}) : setup(s), policy(s.strata, s.tiered) {
+    explicit Rig(const Setup& s = {}) : setup(s), policy(s.strata, s.tiered) {
         placement = policy.initial(budgets(setup), profile(setup.layers, setup.counts));
         state.assign(std::size_t{setup.layers} * kExperts, none);
         tail.assign(state.size(), 0);
@@ -720,7 +720,7 @@ TEST_SUITE("tiered") {
         // The uniques coldest first, the lower record on ties: (l, 6) at 15, (l, 5) at 30, (l, 4) at 40, then the
         // first four of (l, 3) at 60.
         Refs want;
-        for (const Expert e : {6, 5, 4, 3}) {
+        for (const Expert e : {Expert{6}, Expert{5}, Expert{4}, Expert{3}}) {
             for (std::uint16_t l = 0; l < 5; ++l) {
                 want.push_back({l, e});
             }

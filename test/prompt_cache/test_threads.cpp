@@ -43,6 +43,7 @@ TEST_CASE("threads: commit, lookup, reads, forks and allocations from 4 threads 
     const std::uint64_t capacity = 64 * charge;
     Store s(test_ns(), {.host_bytes = capacity, .block_tokens = B}, std::make_unique<Quick>());  // with the sweeper
     std::vector<Chain> chains;
+    chains.reserve(6);
     for (int i = 0; i < 6; ++i) {
         chains.emplace_back(test_ns(), concat(ids(24), ids(24, 1000 * (i + 1))));
     }
@@ -81,6 +82,7 @@ TEST_CASE("threads: commit, lookup, reads, forks and allocations from 4 threads 
                 ++failures;
             }
             ++lookups;
+            std::this_thread::yield();
         }
     }));
     threads.emplace_back(guarded([&] {
@@ -96,6 +98,7 @@ TEST_CASE("threads: commit, lookup, reads, forks and allocations from 4 threads 
                 }
             }
             ++reads;
+            std::this_thread::yield();
         }
     }));
     threads.emplace_back(guarded([&] {
@@ -108,6 +111,7 @@ TEST_CASE("threads: commit, lookup, reads, forks and allocations from 4 threads 
                 (void)s.remove(id);
             }
             ++forks;
+            std::this_thread::yield();
         }
     }));
     threads.emplace_back(guarded([&] {
@@ -119,9 +123,16 @@ TEST_CASE("threads: commit, lookup, reads, forks and allocations from 4 threads 
                 }
             }
             ++allocations;
+            std::this_thread::yield();
         }
     }));
-    std::this_thread::sleep_for(std::chrono::seconds(1));
+    const auto min_end = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    const auto max_end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    std::this_thread::sleep_until(min_end);
+    while ((commits == 0 || lookups == 0 || reads == 0 || forks == 0 || allocations == 0) &&
+           std::chrono::steady_clock::now() < max_end) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     stop = true;
     for (std::thread& t : threads) {
         t.join();
@@ -143,6 +154,9 @@ TEST_CASE("threads: commit, lookup, reads, forks and allocations from 4 threads 
     for (const EntryInfo& listed : s.entries()) {
         const auto e = s.entry(listed.entry.id);
         REQUIRE(e);
+        if (!(e)) {
+            std::abort();
+        }
         const Chain c(test_ns(), e->entry.tokens);
         for (std::int32_t p = B; p <= e->entry.kv_tokens; p += B) {
             ++recount[{ObjectKind::block, c.at(p)}];

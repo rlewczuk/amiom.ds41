@@ -162,7 +162,8 @@ inline Tensor make_dspark_mxfp4_tensor(Shape shape, std::uint32_t seed, Device& 
         const std::uint8_t scale = static_cast<std::uint8_t>(120u + ((b + seed) % 3u));
         p[0] = static_cast<std::byte>(scale);
         for (std::size_t i = 0u; i < 16u; ++i) {
-            const std::uint32_t h = static_cast<std::uint32_t>(b * 37u + i * 11u + seed * 101u);
+            const std::uint32_t h =
+                static_cast<std::uint32_t>(b * 37ULL + i * 11ULL + static_cast<std::uint64_t>(seed) * 101ULL);
             const std::uint8_t lo = static_cast<std::uint8_t>((h ^ (h >> 5u)) & 0x0Fu);
             const std::uint8_t hi = static_cast<std::uint8_t>(((h >> 3u) ^ (h >> 8u)) & 0x0Fu);
             p[1u + i] = static_cast<std::byte>(static_cast<std::uint8_t>((hi << 4u) | lo));

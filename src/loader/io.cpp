@@ -57,6 +57,7 @@ void AlignedBuffer::resize(std::size_t size) {
     size_ = 0;
     capacity_ = 0;
     storage_.reset(static_cast<std::byte*>(::operator new(capacity, std::align_val_t{alignment})));
+    std::memset(storage_.get(), 0, capacity);
     size_ = size;
     capacity_ = capacity;
 }

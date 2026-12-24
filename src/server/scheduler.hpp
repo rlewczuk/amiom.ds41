@@ -95,7 +95,7 @@ class Handle;
 
 class Scheduler {
 public:
-    Scheduler(SchedulerOptions options, Supervisor& supervisor, Log& log);
+    Scheduler(const SchedulerOptions& options, Supervisor& supervisor, Log& log);
     ~Scheduler();
     Scheduler(const Scheduler&) = delete;
     Scheduler& operator=(const Scheduler&) = delete;

@@ -406,7 +406,7 @@ const Segment* holding(const Rendered& r, std::int64_t x) {
 
 RenderSegment render_segment(const RenderCheck& c, const Rendered& next, std::int64_t sent_from, std::int64_t P) {
     RenderSegment out;
-    const std::int64_t k = *c.offset, d = c.start + k;
+    const std::int64_t k = c.offset.value_or(0), d = c.start + k;
     const Segment* seg = holding(next, sent_from + c.part);
     if (seg) {
         out.message = seg->message;
@@ -592,7 +592,7 @@ RenderCheck read_render_check(const json& result) {
         bad("(result)", "not an object");
     }
     RenderCheck c;
-    const std::string value = string_field(&result, "", "result", true).value();
+    const std::string value = string_field(&result, "", "result", true).value_or("");
     if (value == "match") {
         c.result = RenderCheck::Result::match;
     } else if (value == "mismatch") {
@@ -604,7 +604,7 @@ RenderCheck read_render_check(const json& result) {
     }
     const bool counted = c.result != RenderCheck::Result::stale;  // match and mismatch
     const bool mismatch = c.result == RenderCheck::Result::mismatch;
-    c.entry = string_field(&result, "", "entry", true).value();
+    c.entry = string_field(&result, "", "entry", true).value_or("");
     c.start = int_field(&result, "", "start", counted).value_or(0);
     c.offset = int_field(&result, "", "offset", mismatch);
     c.before = string_field(&result, "", "before", mismatch).value_or("");
@@ -620,9 +620,9 @@ RenderCheck read_render_check(const json& result) {
     c.point_status = string_field(&result, "", "point_status", mismatch).value_or("");
     if (const json* dumps = object_field(result, "dumps")) {
         c.dumps = std::array<std::string, 3>{
-            string_field(dumps, "dumps.", "old", true).value(),
-            string_field(dumps, "dumps.", "new", true).value(),
-            string_field(dumps, "dumps.", "diff", true).value()};
+            string_field(dumps, "dumps.", "old", true).value_or(""),
+            string_field(dumps, "dumps.", "new", true).value_or(""),
+            string_field(dumps, "dumps.", "diff", true).value_or("")};
     }
     return c;
 }

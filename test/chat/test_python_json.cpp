@@ -25,7 +25,14 @@ std::string loads(const std::string& text) {
     const auto v = json_loads(text);
     return v ? v->json : "!";
 }
-PyType type_of(const std::string& text) { return json_loads(text).value().type; }
+PyType type_of(const std::string& text) {
+    const auto v = json_loads(text);
+    REQUIRE(v.has_value());
+    if (!v.has_value()) {
+        std::abort();
+    }
+    return v->type;
+}
 
 }  // namespace
 
@@ -104,9 +111,19 @@ TEST_SUITE("python_json") {
         CHECK(loads("-1e400") == "-Infinity");
         CHECK(loads("1e-400") == "0.0");
         CHECK(loads("1e20") == "1e+20");
-        CHECK(json_loads("1e20")->real == 1e20);
+        const auto v_1e20 = json_loads("1e20");
+        REQUIRE(v_1e20.has_value());
+        if (!v_1e20) {
+            std::abort();
+        }
+        CHECK(v_1e20->real == 1e20);
         CHECK(loads("-0.0") == "-0.0");
-        CHECK(std::signbit(json_loads("-0.0")->real));
+        const auto v_neg0 = json_loads("-0.0");
+        REQUIRE(v_neg0.has_value());
+        if (!v_neg0) {
+            std::abort();
+        }
+        CHECK(std::signbit(v_neg0->real));
         CHECK(loads("1.0") == "1.0");
         CHECK(loads("1e-5") == "1e-05");
         CHECK(loads("1E+2") == "100.0");
@@ -116,10 +133,20 @@ TEST_SUITE("python_json") {
         CHECK(loads("5e-324") == "5e-324");
         CHECK(loads("1.7976931348623157e308") == "1.7976931348623157e+308");
         CHECK(loads("NaN") == "NaN");
-        CHECK(std::isnan(json_loads("NaN")->real));
+        const auto v_nan = json_loads("NaN");
+        REQUIRE(v_nan.has_value());
+        if (!v_nan) {
+            std::abort();
+        }
+        CHECK(std::isnan(v_nan->real));
         CHECK(loads("Infinity") == "Infinity");
         CHECK(loads("-Infinity") == "-Infinity");
-        CHECK(json_loads("-Infinity")->real == -std::numeric_limits<double>::infinity());
+        const auto v_ninf = json_loads("-Infinity");
+        REQUIRE(v_ninf.has_value());
+        if (!v_ninf) {
+            std::abort();
+        }
+        CHECK(v_ninf->real == -std::numeric_limits<double>::infinity());
     }
 
     TEST_CASE("json_loads: strings") {
@@ -157,20 +184,7 @@ TEST_SUITE("python_json") {
 
     TEST_CASE("json_loads: what Python raises on") {
         for (const char* s :
-             {"",
-              " ",
-              "1 x",
-              "01",
-              "-01",
-              "1.",
-              "1e",
-              "-",
-              "nul",
-              "+1",
-              ".5",
-              "\xef\xbb\xbf"
-              "1",
-              "Nan"}) {
+             {"", " ", "1 x", "01", "-01", "1.", "1e", "-", "nul", "+1", ".5", "\xef\xbb\xbf\x31", "Nan"}) {
             CAPTURE(s);
             CHECK(loads(s) == "!");
         }

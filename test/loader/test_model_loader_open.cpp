@@ -47,9 +47,20 @@ TEST_SUITE("model") {
     TEST_CASE("model_loader_open: opens DeepSeek-V4.1-Flash GGUF with optional engram and drafter") {
         const auto model_path = env_path("AMIOM_MODEL");
         REQUIRE_MESSAGE(model_path.has_value(), "AMIOM_MODEL environment variable must be set");
+        if (!(model_path)) {
+            std::abort();
+        }
 
         amiom::GgufSetOptions opts{};
-        const auto engram_path = env_path("AMIOM_ENGRAM_FILE");
+        auto engram_path = env_path("AMIOM_ENGRAM_FILE");
+        if (!engram_path.has_value()) {
+            if (const auto data_dir = env_path("AMIOM_DATA_DIR"); data_dir.has_value()) {
+                const auto candidate = *data_dir / "models/engram/deepseek-v4.1-flash-1214-engram-fp8.gguf";
+                if (std::filesystem::exists(candidate)) {
+                    engram_path = candidate;
+                }
+            }
+        }
         if (engram_path.has_value()) {
             opts.engram_file = *engram_path;
         }

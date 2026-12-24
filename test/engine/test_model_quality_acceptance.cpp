@@ -291,7 +291,7 @@ TEST_SUITE("model") {
             ds_on.memory_ledger.at("vram").contains("card_expert_cache")) {
             const std::uint64_t cache_bytes =
                 ds_on.memory_ledger.at("vram").at("card_expert_cache").get<std::uint64_t>();
-            dspark_off_sets.push_back("cache.budget_mib=" + std::to_string(cache_bytes / (1024u * 1024u)));
+            dspark_off_sets.push_back("cache.budget_mib=" + std::to_string(cache_bytes / (1024ULL * 1024ULL)));
         }
         const CliRunResult ds_off =
             run_amiom_session(model_1214, engram_path, "off", 2560, dspark_off_sets, dspark_jsonl);

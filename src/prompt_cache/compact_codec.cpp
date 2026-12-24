@@ -492,7 +492,6 @@ void encode_restore_point(
     }
     if (!view.tail_rows.empty()) {
         std::memcpy(out.data() + at, view.tail_rows.data(), view.tail_rows.size());
-        at += view.tail_rows.size();
     }
 }
 

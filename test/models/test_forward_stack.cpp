@@ -292,7 +292,9 @@ TEST_SUITE("host") {
         // E0 -> rank 0, slot 0; E1 -> rank 1, slot 3; E2 -> rank 2, slot 1;
         // E3 -> rank 3, slot 2; E4 -> rank 0, slot 1; E5, E6, E7 -> Cold (rank = -1)
         auto set_slot = [&](int layer, int expert, std::int8_t rank, std::int32_t slot) {
-            slots.map[static_cast<std::size_t>(layer * slots.num_experts + expert)] = ExpertSlot{rank, slot};
+            slots.map
+                [static_cast<std::size_t>(layer) * static_cast<std::size_t>(slots.num_experts) +
+                 static_cast<std::size_t>(expert)] = ExpertSlot{rank, slot};
         };
         set_slot(1, 0, 0, 0);
         set_slot(1, 1, 1, 3);
@@ -533,7 +535,7 @@ TEST_SUITE("host") {
         std::vector<std::int64_t> batch48_pos(48, 0);
         for (int s = 0; s < 16; ++s) {
             for (int r = 0; r < 3; ++r) {
-                const auto idx = static_cast<std::size_t>(s * 3 + r);
+                const auto idx = static_cast<std::size_t>(s) * 3u + static_cast<std::size_t>(r);
                 batch48_sess[idx] = s;
                 batch48_pos[idx] = 10 + s + r;
             }
@@ -552,7 +554,7 @@ TEST_SUITE("host") {
         CHECK(meta48.swa_copy_in_spans.empty());
         CHECK(meta48.swa_copy_out_spans.empty());
         for (int s = 0; s < 16; ++s) {
-            const auto idx = static_cast<std::size_t>(s * 3);
+            const auto idx = static_cast<std::size_t>(s) * 3u;
             const std::int64_t expected_slot =
                 table16.session_ring_offset(s) + ((10 + s) % table16.session_ring_slots());
             CHECK(meta48.swa_write_rows[idx] == expected_slot);
@@ -823,7 +825,8 @@ void run_cold_expert_parity_test(amiom::gguf::Type gguf_type, amiom::DataType dt
         amiom::Tensor::from_vector<std::uint16_t>(x_host, amiom::Shape{kBucketRows, kDim}, amiom::DataType::BF16, dev);
     amiom::Tensor cold_out = amiom::zeros(amiom::Shape{kBucketRows, kDim}, amiom::DataType::BF16, dev);
 
-    std::vector<std::int32_t> local_hot_rank0(kBucketRows * kTopK, 99);
+    std::vector<std::int32_t> local_hot_rank0(
+        static_cast<std::size_t>(kBucketRows) * static_cast<std::size_t>(kTopK), 99);
     std::array<std::span<std::int32_t>, 1> hot_spans{local_hot_rank0};
 
     hook.dispatch(
@@ -945,8 +948,8 @@ amiom::Tensor make_det_bf16_tensor(amiom::Shape shape, float scale, int seed, am
     const std::size_t n = shape.numel();
     std::vector<std::uint16_t> host(n);
     for (std::size_t i = 0u; i < n; ++i) {
-        const std::uint32_t h =
-            static_cast<std::uint32_t>((i * 2654435761u) ^ (static_cast<std::uint32_t>(seed) * 2246822519u));
+        const std::uint32_t h = static_cast<std::uint32_t>(
+            (i * 2654435761ULL) ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(seed)) * 2246822519ULL));
         const float v = (static_cast<float>(h & 0xFFFFu) / 32768.0f - 1.0f) * scale;
         host[i] = amiom::BFloat16::from_float_rne(v).bits;
     }
@@ -1095,7 +1098,8 @@ amiom::model::BackboneWeights make_synthetic_40l_weights(amiom::Device& dev) {
             .matrix_dtypes = {amiom::DataType::MXFP4, amiom::DataType::MXFP4, amiom::DataType::MXFP4},
             .matrix_slice_bytes = {exp_w1_bytes.size() / E, exp_w3_bytes.size() / E, exp_w2_bytes.size() / E},
         });
-    bw.expert_slots.map.resize(static_cast<std::size_t>(args.n_layers * args.n_routed_experts));
+    bw.expert_slots.map.resize(
+        static_cast<std::size_t>(args.n_layers) * static_cast<std::size_t>(args.n_routed_experts));
     bw.expert_slots.pools.resize(1);
     bw.expert_slots.pools[0].resize(static_cast<std::size_t>(args.n_layers));
     for (int l = 0; l < args.n_layers; ++l) {
@@ -1105,8 +1109,9 @@ amiom::model::BackboneWeights make_synthetic_40l_weights(amiom::Device& dev) {
         pool.w2 = exp_w2;
         pool.expert_ids = {0, 1, 2, 3};
         for (int e = 0; e < args.n_routed_experts; ++e) {
-            bw.expert_slots.map[static_cast<std::size_t>(l * args.n_routed_experts + e)] =
-                ExpertSlot{.rank = 0, .slot = e};
+            bw.expert_slots.map
+                [static_cast<std::size_t>(l) * static_cast<std::size_t>(args.n_routed_experts) +
+                 static_cast<std::size_t>(e)] = ExpertSlot{.rank = 0, .slot = e};
         }
     }
     return bw;
@@ -1156,7 +1161,7 @@ TEST_SUITE("device") {
         // for live rows 0..2 and zeros pad row 3.
         const std::vector<float> streams = bufs.streams_device(0).to_vector<float>();
         const auto D = static_cast<std::size_t>(bw.args.dim);
-        REQUIRE(streams.size() == 4u * 4u * D);
+        REQUIRE(streams.size() == std::size_t{4} * 4u * D);
 
         std::vector<std::uint16_t> expected_bf16(3u * D);
         bw.embed.gather_bf16(toks, expected_bf16);
@@ -1172,7 +1177,7 @@ TEST_SUITE("device") {
         // Pad row 3 is strictly zero
         for (std::size_t s = 0u; s < 4u; ++s) {
             for (std::size_t d = 0u; d < D; ++d) {
-                CHECK(streams[(3u * 4u + s) * D + d] == 0.0f);
+                CHECK(streams[(std::size_t{3} * 4u + s) * D + d] == 0.0f);
             }
         }
     }
@@ -1399,7 +1404,8 @@ TEST_SUITE("device") {
         CHECK(argmax_head == argmax_standalone);
 
         // Verify argmax_head matches independent host argmax over got_head
-        for (std::size_t r = 0u; r < 2u; ++r) {
+        REQUIRE(argmax_head.size() >= 2u);
+        for (std::size_t r = 0u; r < 2u && r < argmax_head.size(); ++r) {
             std::int32_t best_id = 0;
             float best_val = -std::numeric_limits<float>::infinity();
             for (std::size_t v = 0u; v < V; ++v) {
@@ -1523,6 +1529,10 @@ TEST_SUITE("device") {
 
             // Repeated decode steps (pos = 6, 7): verify ZERO Device::allocated_bytes() growth
             // across run_layer_segment_a, run_layer_segment_b, and run_head_segment!
+            REQUIRE(!argmax_a.empty());
+            if (argmax_a.empty()) {
+                return;
+            }
             const std::array<std::int32_t, 1> dec6{argmax_a[0]};
             backbone.run_embed_and_engram_start(
                 bufs, nullptr, StepInputs{.step_id = 3, .bucket_rows = 1, .token_ids = dec6, .start_pos = 6});
@@ -1582,6 +1592,7 @@ TEST_SUITE("device") {
         dev.compute_stream().synchronize();
     }
 
+    // Disk writes (~61 MiB): ROCm libamd_comgr fatbin/JIT temp files in $TMPDIR on first hipBLASLt/rocBLAS init.
     TEST_CASE("multi_session_chunk_swa_ring prefill (>32 rows) and decode match single-session bit-for-bit") {
         amiom::Device dev(0);
         const amiom::model::BackboneWeights bw = make_synthetic_40l_weights(dev);

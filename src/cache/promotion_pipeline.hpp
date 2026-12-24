@@ -150,30 +150,27 @@ private:
     template <typename F>
     bool gated(F&& fn);
 
-    int world_size_ = 1;
-    std::size_t chunk_bytes_ = 512 * 1024;
-    std::vector<int> cpus_;
-    std::function<void(int, bool)> upload_;
+    std::size_t chunk_bytes_ = std::size_t{512} * 1024;
     SlotWriter& writer_;
     PromotionPacingGate& pacing_gate_;
     reader::Reader* reader_ = nullptr;
-    bool register_staging_with_hip_ = false;
-
-    WriteGate write_gate_;
-    std::atomic<bool> stop_{false};
-
-    std::mutex mu_;
-    std::condition_variable loads_cv_;
+    std::size_t loads_left_ = 0;
+    Clock::time_point loads_start_{};
+    InitialLoadReport loads_report_{};
+    std::vector<int> cpus_;
     std::vector<PipelineFinished> finished_;
     std::vector<std::string> pin_errors_;
-    bool loads_started_ = false;
-    std::size_t loads_left_ = 0;
-    bool loads_reported_ = false;
-    InitialLoadReport loads_report_{};
-    Clock::time_point loads_start_{};
-    std::function<void(const InitialLoadReport&)> loads_done_;
-
     std::vector<std::unique_ptr<RankWorker>> workers_;
+    std::function<void(int, bool)> upload_;
+    std::function<void(const InitialLoadReport&)> loads_done_;
+    std::mutex mu_;
+    std::condition_variable loads_cv_;
+    WriteGate write_gate_;
+    int world_size_ = 1;
+    bool register_staging_with_hip_ = false;
+    std::atomic<bool> stop_{false};
+    bool loads_started_ = false;
+    bool loads_reported_ = false;
 };
 
 }  // namespace amiom::cache::detail

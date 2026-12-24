@@ -481,42 +481,39 @@ TEST_SUITE("head sampling") {
         CHECK(gamma_q(50.0, 124.342 / 2) == doctest::Approx(0.05).epsilon(2e-3));  // df 100
     }
 
-    // One s2 row a case, 10,000 full-vocabulary draws on 16 threads, exp-bound: 0.47-0.70 s at load 10 (io full avg60
-    // 10-11), 2.3-3.6 s at load 57-70 (io 1-2); both rows in one case took up to 10.1 s at load 76
-    // (005-SSD-STREAMING/HEAD-SAMPLING-CHI-SQUARE-TOP-P-10S-AT-LOAD-76).
-    constexpr std::array<std::int64_t, 1> at199{199};
-    constexpr std::array<std::int64_t, 1> at100{100};
-
-    TEST_CASE("chi-square: temperature 0.7, s2 at 199") {
-        check_chi_square("temperature 0.7", Sampling{.temperature = 0.7f, .seed = 1}, at199);
-    }
-
-    TEST_CASE("chi-square: temperature 0.7, s2 at 100") {
-        check_chi_square("temperature 0.7", Sampling{.temperature = 0.7f, .seed = 1}, at100);
-    }
-
-    TEST_CASE("chi-square: top_k 40, s2 at 199") {
-        check_chi_square("top_k 40", Sampling{.top_k = 40, .seed = 1}, at199);
-    }
-
-    TEST_CASE("chi-square: top_k 40, s2 at 100") {
-        check_chi_square("top_k 40", Sampling{.top_k = 40, .seed = 1}, at100);
-    }
-
-    TEST_CASE("chi-square: top_p 0.9, s2 at 199") {
-        check_chi_square("top_p 0.9", Sampling{.top_p = 0.9f, .seed = 1}, at199);
-    }
-
-    TEST_CASE("chi-square: top_p 0.9, s2 at 100") {
-        check_chi_square("top_p 0.9", Sampling{.top_p = 0.9f, .seed = 1}, at100);
-    }
-
-    TEST_CASE("chi-square: temperature 0.7, top_k 40, top_p 0.9, s2 at 199") {
-        check_chi_square("all three", Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1}, at199);
-    }
-
-    TEST_CASE("chi-square: temperature 0.7, top_k 40, top_p 0.9, s2 at 100") {
-        check_chi_square("all three", Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1}, at100);
+    // Fast default chi-square regression over a 256-id heavy-tailed vocabulary (full 129,280-vocab × 10,000-draw
+    // chi-square tests live in TEST_SUITE("long") as long_dense_sampling_chi_square).
+    TEST_CASE("chi-square: fast default distribution checks (temperature, top_k, top_p, mask)") {
+        constexpr std::size_t kSmallV = 256;
+        constexpr std::int64_t kDraws = 2'000;
+        std::vector<float> logits(kSmallV, 0.0f);
+        for (std::size_t r = 0; r < kSmallV; ++r) {
+            const std::size_t idx = ((r * 131U) + 17U) % kSmallV;
+            logits[idx] = 6.0f - (1.4f * std::log(1.0f + static_cast<float>(r)));
+        }
+        std::vector<std::size_t> thirds;
+        for (std::size_t i = 0; i < kSmallV; i += 3) {
+            thirds.push_back(i);
+        }
+        const std::vector<std::uint64_t> mask = mask_of(kSmallV, thirds);
+        const auto verify = [&](const char* what, const Sampling& s, std::span<const std::uint64_t> m = {}) {
+            const std::vector<double> prob =
+                exact_distribution(logits, s, m.empty() ? std::vector<bool>{} : flags(kSmallV, m));
+            const std::vector<std::int64_t> counts = draw_counts(logits, s, kDraws, m);
+            for (std::size_t i = 0; i < prob.size(); ++i) {
+                if (prob[i] == 0.0) {
+                    REQUIRE_MESSAGE(counts[i] == 0, what, ": id ", i, " drawn outside support");
+                }
+            }
+            const ChiSquare c = chi_square(counts, prob, kDraws);
+            CHECK_MESSAGE(c.p >= 0.01, what, ": chi-square ", c.statistic, " df ", c.df, " p ", c.p);
+            CHECK(c.df >= 2);
+        };
+        verify("temperature 0.7", Sampling{.temperature = 0.7f, .seed = 1});
+        verify("top_k 40", Sampling{.top_k = 40, .seed = 1});
+        verify("top_p 0.9", Sampling{.top_p = 0.9f, .seed = 1});
+        verify("all three", Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1});
+        verify("masked, temperature 1", Sampling{.seed = 1}, mask);
     }
 
     TEST_CASE("sample_logits mask: empty and all-ones masks give today's ids") {
@@ -629,19 +626,6 @@ TEST_SUITE("head sampling") {
         CHECK(seen.contains(40));
         CHECK(seen.contains(30));
         CHECK(seen.contains(90'000));
-    }
-
-    // 10,000 draws over 43,094 allowed ids each, on threads.
-    TEST_CASE("chi-square mask: every third id, renormalized over the allowed ids") {
-        std::vector<std::size_t> thirds;
-        for (std::size_t i = 0; i < kVocab; i += 3) {
-            thirds.push_back(i);
-        }
-        const std::vector<std::uint64_t> m = mask_of(kVocab, thirds);
-        check_chi_square("masked, temperature 1", Sampling{.seed = 1}, at100, m);
-        // With top_p 0.9 the masked row keeps one id (df 0), so the cut is tested with top_k alone.
-        check_chi_square(
-            "masked, temperature 0.7, top_k 40", Sampling{.temperature = 0.7f, .top_k = 40, .seed = 1}, at100, m);
     }
 
     TEST_CASE("sample_logits mask: a mask of the wrong size or with no allowed id throws") {
@@ -1041,6 +1025,7 @@ TEST_SUITE("head sampling") {
                             : Penalties{}});
         }
         std::vector<std::int32_t> want;
+        want.reserve(list.size());
         for (const RowSample& e : list) {
             want.push_back(sample_logits(row_of(e.row), e.sampling, e.position, e.allowed, e.penalties));
         }
@@ -1344,5 +1329,56 @@ TEST_SUITE("head sampling") {
             sample_logits(row_of(9), tiny, 10, {}, p),
         };
         CHECK(sample_list(logits, list) == want);
+    }
+}
+
+TEST_SUITE("long") {
+    // One s2 row a case, 10,000 full-vocabulary (129,280) draws on 16 threads, exp-bound (~200 CPU-s total).
+    constexpr std::array<std::int64_t, 1> at199{199};
+    constexpr std::array<std::int64_t, 1> at100{100};
+
+    TEST_CASE("chi-square: temperature 0.7, s2 at 199") {
+        check_chi_square("temperature 0.7", Sampling{.temperature = 0.7f, .seed = 1}, at199);
+    }
+
+    TEST_CASE("chi-square: temperature 0.7, s2 at 100") {
+        check_chi_square("temperature 0.7", Sampling{.temperature = 0.7f, .seed = 1}, at100);
+    }
+
+    TEST_CASE("chi-square: top_k 40, s2 at 199") {
+        check_chi_square("top_k 40", Sampling{.top_k = 40, .seed = 1}, at199);
+    }
+
+    TEST_CASE("chi-square: top_k 40, s2 at 100") {
+        check_chi_square("top_k 40", Sampling{.top_k = 40, .seed = 1}, at100);
+    }
+
+    TEST_CASE("chi-square: top_p 0.9, s2 at 199") {
+        check_chi_square("top_p 0.9", Sampling{.top_p = 0.9f, .seed = 1}, at199);
+    }
+
+    TEST_CASE("chi-square: top_p 0.9, s2 at 100") {
+        check_chi_square("top_p 0.9", Sampling{.top_p = 0.9f, .seed = 1}, at100);
+    }
+
+    TEST_CASE("chi-square: temperature 0.7, top_k 40, top_p 0.9, s2 at 199") {
+        check_chi_square("all three", Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1}, at199);
+    }
+
+    TEST_CASE("chi-square: temperature 0.7, top_k 40, top_p 0.9, s2 at 100") {
+        check_chi_square("all three", Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1}, at100);
+    }
+
+    // 10,000 draws over 43,094 allowed ids each, on threads.
+    TEST_CASE("chi-square mask: every third id, renormalized over the allowed ids") {
+        std::vector<std::size_t> thirds;
+        for (std::size_t i = 0; i < kVocab; i += 3) {
+            thirds.push_back(i);
+        }
+        const std::vector<std::uint64_t> m = mask_of(kVocab, thirds);
+        check_chi_square("masked, temperature 1", Sampling{.seed = 1}, at100, m);
+        // With top_p 0.9 the masked row keeps one id (df 0), so the cut is tested with top_k alone.
+        check_chi_square(
+            "masked, temperature 0.7, top_k 40", Sampling{.temperature = 0.7f, .top_k = 40, .seed = 1}, at100, m);
     }
 }

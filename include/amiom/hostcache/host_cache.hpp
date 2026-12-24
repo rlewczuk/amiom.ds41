@@ -142,7 +142,7 @@ public:
     std::vector<placement::Result> commit_loads();
     void start_fill(
         std::span<const placement::Prefetch> host_loads, std::function<void(const HostCacheLoadReport&)> done);
-    void wait_fill(std::function<void()> on_progress = {});
+    void wait_fill(const std::function<void()>& on_progress = {});
 
     // Any thread.
     [[nodiscard]] const std::atomic<bool>& landed(const HostSlot&) const;

@@ -24,7 +24,7 @@ struct RetentionConfig {
 };
 
 // Lower is evicted first. An object ranks as its most demanding ref; with no ref, unreferenced until drop_at.
-enum Rank : int { expired = 0, unreferenced = 1, old_segment = 2, kept = 3, explicit_ttl = 4 };
+enum Rank : std::uint8_t { expired = 0, unreferenced = 1, old_segment = 2, kept = 3, explicit_ttl = 4 };
 
 class RetentionPolicy final : public Policy {
 public:
@@ -48,7 +48,7 @@ private:
 };
 
 // Strict 6-tier reclamation order (evicted 0 → 5, never inverted by GDSF scoring).
-enum class ReclamationRank : int {
+enum class ReclamationRank : std::uint8_t {
     expired = 0,
     unrestored_frontier = 1,
     short_restore_point = 2,

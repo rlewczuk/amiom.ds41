@@ -5,6 +5,7 @@
 // checked with support/patch.hpp's applier; the minimality check uses the test's own LCS.
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -89,6 +90,9 @@ Written write_one(const std::string& dir, DumpSide old_side, DumpSide new_side) 
         names = dump.dump(std::move(old_side), std::move(new_side), "e", "");
     }
     REQUIRE(names);
+    if (!(names)) {
+        std::abort();
+    }
     CHECK(w.list.empty());
     return {*names, read_file(names->old_dump), read_file(names->new_dump), read_file(names->diff)};
 }
@@ -105,6 +109,9 @@ std::string numbered(std::string_view prefix, int n, int from = 1) {
 void check_applies(const Written& w) {
     const std::optional<std::string> applied = apply_diff(w.old_text, w.diff);
     REQUIRE(applied);
+    if (!(applied)) {
+        std::abort();
+    }
     CHECK(*applied == w.new_text);
 }
 
@@ -179,6 +186,9 @@ TEST_SUITE("cache_dump") {
             names = dump.dump(side("one\n"), side("two\n"), "e1", "-x");
         }
         REQUIRE(names);
+        if (!(names)) {
+            std::abort();
+        }
         const std::string base = dir + "/" + std::string(stamp) + "-e1-x";
         CHECK(names->old_dump == base + ".old.txt");
         CHECK(names->new_dump == base + ".new.txt");
@@ -205,11 +215,19 @@ TEST_SUITE("cache_dump") {
         std::vector<DumpNames> names;
         {
             CacheDump dump(options(dir, w), byte_codec);
+            const auto must_dump = [&](DumpSide a, DumpSide b, std::string_view e, std::string_view s) {
+                auto r = dump.dump(std::move(a), std::move(b), e, s);
+                REQUIRE(r.has_value());
+                if (!r) {
+                    std::abort();
+                }
+                return *r;
+            };
             for (const std::string_view entry : std::vector<std::string_view>{"e", "e", "e", "a/b:c", "", {}}) {
-                names.push_back(*dump.dump(side("x\n"), side("y\n"), entry, ""));
+                names.push_back(must_dump(side("x\n"), side("y\n"), entry, ""));
             }
-            names.push_back(*dump.dump(side("x\n"), side("y\n"), std::string(70, 'z'), ""));
-            names.push_back(*dump.dump(side("x\n"), side("y\n"), "e", "-x"));  // another base name
+            names.push_back(must_dump(side("x\n"), side("y\n"), std::string(70, 'z'), ""));
+            names.push_back(must_dump(side("x\n"), side("y\n"), "e", "-x"));  // another base name
         }
         const std::string at = dir + "/" + std::string(stamp) + "-";
         CHECK(names[0].old_dump == at + "e.old.txt");
@@ -236,7 +254,12 @@ TEST_SUITE("cache_dump") {
         // "ab\ncd" with marks at 4 (mid-line), 0, past the end, and two ties at 3 (a line start).
         const Ids text = ids_of("ab\ncd");
         Ids with_special = text;
-        with_special.insert(with_special.begin() + 1, *byte_codec.special("<｜User｜>"));
+        const auto user_tok = byte_codec.special("<｜User｜>");
+        REQUIRE(user_tok.has_value());
+        if (!user_tok) {
+            std::abort();
+        }
+        with_special.insert(with_special.begin() + 1, *user_tok);
         const Written w = write_one(
             tmp.path("d"),
             {text, {{4, "mid"}, {0, "system m=0"}, {9, "end"}, {3, "t1"}, {3, "t2"}}},
@@ -259,6 +282,9 @@ TEST_SUITE("cache_dump") {
             names = dump.dump(side("x\n"), side("y\n"), "e", "");
         }
         REQUIRE(names);
+        if (!(names)) {
+            std::abort();
+        }
         REQUIRE(w.list.size() == 1);
         CHECK(w.list[0].first == "cache_dump_failed");
         CHECK(w.list[0].second == old_file + ": File exists");
@@ -278,6 +304,9 @@ TEST_SUITE("cache_dump") {
             names = dump.dump(side("x\n"), side("y\n"), "e", "");
         }
         REQUIRE(names);
+        if (!(names)) {
+            std::abort();
+        }
         REQUIRE(w.list.size() == 1);
         CHECK(w.list[0].first == "cache_dump_failed");
         CHECK(w.list[0].second == names->old_dump + ": mkdir " + dir + ": Not a directory");
@@ -298,10 +327,20 @@ TEST_SUITE("cache_dump") {
         std::vector<DumpNames> names;
         {
             CacheDump dump(options(dir, w), gated);
-            names.push_back(*dump.dump(side("x\n"), side("y\n"), "e", ""));
+            const auto first_d = dump.dump(side("x\n"), side("y\n"), "e", "");
+            REQUIRE(first_d.has_value());
+            if (!first_d) {
+                std::abort();
+            }
+            names.push_back(*first_d);
             gated.wait_entered();  // the writer holds the first job
             for (std::size_t k = 0; k < CacheDump::max_pending + 1; ++k) {
-                names.push_back(*dump.dump(side("x\n"), side("y\n"), "e", ""));
+                const auto d = dump.dump(side("x\n"), side("y\n"), "e", "");
+                REQUIRE(d.has_value());
+                if (!d) {
+                    std::abort();
+                }
+                names.push_back(*d);
             }
             {
                 const std::lock_guard lock(w.mutex);
@@ -379,6 +418,9 @@ TEST_SUITE("cache_dump") {
         MESSAGE("30,000 differing lines: " << s << " s");
         const auto parsed = parse_diff(w.diff);
         REQUIRE(parsed);
+        if (!(parsed)) {
+            std::abort();
+        }
         CHECK(parsed->hunks.size() == 1);
         check_applies(w);
 #if defined(NDEBUG) && !defined(AMIOM_SANITIZED)
@@ -401,6 +443,9 @@ TEST_SUITE("cache_dump") {
         check_applies(w);
         const auto parsed = parse_diff(w.diff);
         REQUIRE(parsed);
+        if (!(parsed)) {
+            std::abort();
+        }
         const std::size_t hunks = parsed->hunks.size();
         REQUIRE(hunks > 1);
         // Every hunk but the last is one exact block; together they hold at most 10,000 differing lines, and the last

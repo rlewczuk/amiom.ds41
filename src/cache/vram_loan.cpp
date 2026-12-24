@@ -88,7 +88,7 @@ void validate_config(const VramLoanConfig& cfg) {
 
 }  // namespace
 
-LoanLifecycle::LoanLifecycle(VramLoanConfig cfg) : config_(cfg) { validate_config(config_); }
+LoanLifecycle::LoanLifecycle(const VramLoanConfig& cfg) : config_(cfg) { validate_config(config_); }
 
 bool LoanLifecycle::activate(std::size_t slots, std::size_t tail_bytes) {
     if (active_) {
@@ -311,12 +311,12 @@ bool VramLoanManager::acquire_for_decode(
     } catch (...) {
         try {
             pool.detach_all();
-        } catch (...) {
+        } catch (...) {  // NOLINT(bugprone-empty-catch) -- rollback cleanup while propagating original exception
         }
         buffers.clear();
         try {
             lease.reacquire_prefill_scratch();
-        } catch (...) {
+        } catch (...) {  // NOLINT(bugprone-empty-catch) -- rollback cleanup while propagating original exception
         }
         throw;
     }
@@ -377,21 +377,21 @@ void VramLoanManager::yield_before_prefill(
             try {
                 (void)expert_cache.drain_loaned_promotions();
                 drain_completed = true;
-            } catch (...) {
+            } catch (...) {  // NOLINT(bugprone-empty-catch) -- rollback cleanup while propagating original exception
             }
         }
         if (!policy_cleared) {
             try {
                 policy.set_loaned_capacity(
                     std::span<const std::vector<std::int32_t>>{}, m.cfg.hysteresis, m.cfg.min_gain);
-            } catch (...) {
+            } catch (...) {  // NOLINT(bugprone-empty-catch) -- rollback cleanup while propagating original exception
             }
         }
         if (drain_completed) {
             if (!pool_detached) {
                 try {
                     expert_cache.detach_loaned_pool();
-                } catch (...) {
+                } catch (...) {  // NOLINT(bugprone-empty-catch) -- rollback cleanup
                 }
             }
             if (!buffers_released) {
@@ -403,7 +403,7 @@ void VramLoanManager::yield_before_prefill(
             // threw, keep the lease Released and propagate the original exception.
             try {
                 lease.reacquire_prefill_scratch();
-            } catch (...) {
+            } catch (...) {  // NOLINT(bugprone-empty-catch) -- rollback cleanup while propagating original exception
             }
         }
         throw;

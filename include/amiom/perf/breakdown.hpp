@@ -149,7 +149,9 @@ struct Totals {
     double stream_stall_ms = 0;      // Σ per layer: every Cold worker idle with units left (JobTimes::starved)
     double stream_span_ms = 0;       // Σ per layer: first stream read sent → last one landed
 
+    // cppcheck-suppress passedByValue
     double& operator[](Part p) { return ms[static_cast<std::size_t>(p)]; }
+    // cppcheck-suppress passedByValue
     double operator[](Part p) const { return ms[static_cast<std::size_t>(p)]; }
     double sum_ms() const {
         double s = 0;
@@ -358,6 +360,7 @@ public:
         totals_.stream_span_ms += s.span_ms;
     }
     // An interval timed outside a scope (the engine's score rows): charged as is when timed.
+    // cppcheck-suppress passedByValue
     void add(Part p, double ms) {
         if (options_.timed) {
             totals_[p] += ms;
@@ -389,6 +392,7 @@ public:
     // every scope is charged to nothing (the engine's other_ms).
     class Scope {
     public:
+        // cppcheck-suppress passedByValue
         Scope(Breakdown* b, Part part) : b_(b != nullptr && b->timed() ? b : nullptr) {
             if (b_ != nullptr) {
                 b_->charge(b_->now());

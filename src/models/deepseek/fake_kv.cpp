@@ -13,7 +13,7 @@ namespace amiom::models::deepseek {
 
 namespace {
 
-enum class RowKind : std::uint64_t { kv = 1, key = 2, ring = 3, state = 4 };
+enum class RowKind : std::uint8_t { kv = 1, key = 2, ring = 3, state = 4 };
 
 std::uint64_t tag(RowKind kind, std::int32_t layer) {
     return (static_cast<std::uint64_t>(kind) << 32) | static_cast<std::uint64_t>(layer);

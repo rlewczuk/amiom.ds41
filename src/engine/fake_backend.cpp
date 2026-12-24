@@ -741,6 +741,7 @@ void FakeBackend::restore(
         }
         if (!d) {
             fail("the row of " + cell_name(c) + " is missing");
+            return;
         }
         auto& digest = found[static_cast<std::size_t>(c.position)];
         if (digest && *digest != *d) {
@@ -753,6 +754,7 @@ void FakeBackend::restore(
         const auto& d = found[static_cast<std::size_t>(q)];
         if (!d) {
             fail("position " + std::to_string(q) + "'s rows are missing");
+            return;
         }
         digests[static_cast<std::size_t>(q)] = *d;
     }

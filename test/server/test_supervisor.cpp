@@ -648,8 +648,10 @@ TEST_SUITE("supervisor") {
         bool in_bound = false;
         for (int k = 0; k < 3 && !in_bound; ++k) {
             const Clock::duration worst = attempt(k);
-            worsts +=
-                std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(worst).count() / 1000.0) + " ms ";
+            worsts += std::to_string(
+                          static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(worst).count()) /
+                          1000.0) +
+                      " ms ";
             in_bound = worst < slack(250ms);
         }
         CAPTURE(worsts);
@@ -982,7 +984,12 @@ TEST_SUITE("supervisor") {
         // stdout and stderr have no common order: under load the admission progress can be read after the desync and
         // dropped, so admitted follows whether a progress reached the sink.
         REQUIRE(ended_of(a).has_value());
-        CHECK(*ended_of(a) == progressed(a));
+        const auto ended = ended_of(a);
+        REQUIRE(ended.has_value());
+        if (!ended) {
+            std::abort();
+        }
+        CHECK(*ended == progressed(a));
         CHECK(a.after_done == 0);
         const auto exit = h.wait_logs("engine_exit");
         CHECK(exit[0]["cause"] == "desync");

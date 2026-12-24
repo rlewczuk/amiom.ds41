@@ -100,7 +100,9 @@ TEST_SUITE("ssd") {
         store->set_host_capacity(0);
         tier->wait_idle();
         CHECK(point_on_disk(tmp.path, g, 12));
-        CHECK(store->object(ObjectKind::point, g.at(12))->object.tiers == tier_bit(Tier::ssd));
+        CHECK(
+            amiom::prompt_cache::test::must_opt(store->object(ObjectKind::point, g.at(12))).object.tiers ==
+            tier_bit(Tier::ssd));
         CHECK(w.size() == 0);
     }
 

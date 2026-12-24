@@ -116,7 +116,7 @@ struct Scheduler::Impl {
     bool shutting_down = false;
     std::uint64_t seq = 0;
 
-    Impl(SchedulerOptions options, Supervisor& s, Log& l) : o(options), sup(s), log(l) {}
+    Impl(SchedulerOptions options, Supervisor& s, Log& l) : o(std::move(options)), sup(s), log(l) {}
 
     Failure failure(Failure::Kind kind) const {
         Failure f;
@@ -277,9 +277,7 @@ struct Scheduler::Impl {
                 return;  // removed meanwhile
             }
             if (const auto* f = std::get_if<p::FinalEvent>(&event)) {
-                if (e.command) {
-                    end_waiting(e, *f);  // as the engine sent it
-                } else if (f->finish_reason == p::FinishReason::done) {
+                if (!e.command && f->finish_reason == p::FinishReason::done) {
                     e.prompt_tokens = f->prompt_tokens;
                     if (e.outside) {
                         end_waiting(e, Counted{f->prompt_tokens, f->cached_tokens});
@@ -287,12 +285,12 @@ struct Scheduler::Impl {
                         e.phase = Entry::Phase::counted;
                         push(e, Counted{f->prompt_tokens, f->cached_tokens});
                     }
-                } else if (f->error && f->error->code == p::ErrorCode::context_length_exceeded) {
+                } else if (!e.command && f->error && f->error->code == p::ErrorCode::context_length_exceeded) {
                     Failure x = failure(Failure::Kind::context_length_exceeded);
                     x.prompt_tokens = f->prompt_tokens;
                     end_waiting(e, x);
                 } else {
-                    end_waiting(e, *f);
+                    end_waiting(e, *f);  // command or failed count, as the engine sent it
                 }
             } else if (std::holds_alternative<EngineEnded>(event)) {
                 if (e.retried || !e.fixed_id.empty()) {  // a render check's Entry died with the engine
@@ -541,16 +539,22 @@ Handle::Handle(Handle&& other) noexcept :
     entry_(std::move(other.entry_)), scheduler_(std::exchange(other.scheduler_, nullptr)) {}
 Handle& Handle::operator=(Handle&& other) noexcept {
     if (this != &other) {
-        decline_check();
-        cancel();
+        try {
+            decline_check();
+            cancel();
+        } catch (...) {  // NOLINT(bugprone-empty-catch) -- noexcept move-assign cleanup
+        }
         entry_ = std::move(other.entry_);
         scheduler_ = std::exchange(other.scheduler_, nullptr);
     }
     return *this;
 }
 Handle::~Handle() {
-    decline_check();
-    cancel();
+    try {
+        decline_check();
+        cancel();
+    } catch (...) {  // NOLINT(bugprone-empty-catch) -- noexcept destructor cleanup
+    }
 }
 
 RequestEvent Handle::next() { return scheduler_->next(*entry_); }
@@ -613,7 +617,7 @@ void Handle::decline_check() {
 
 // ---- Scheduler ----
 
-Scheduler::Scheduler(SchedulerOptions options, Supervisor& supervisor, Log& log) :
+Scheduler::Scheduler(const SchedulerOptions& options, Supervisor& supervisor, Log& log) :
     impl_(std::make_unique<Impl>(options, supervisor, log)) {}
 Scheduler::~Scheduler() = default;
 

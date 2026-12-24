@@ -56,7 +56,7 @@ struct PrefillCoalescer::Impl {
     std::unordered_map<prompt_cache::Key, std::vector<std::uint64_t>, prompt_cache::KeyHash> first_block_index;
     CoalesceStats counters{};
 
-    explicit Impl(CoalesceConfig config);
+    explicit Impl(const CoalesceConfig& config);
 
     void index_leader_locked(const LeaderEntry& l);
     void unindex_leader_locked(const LeaderEntry& l);

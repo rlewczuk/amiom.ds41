@@ -31,11 +31,11 @@
 namespace amiom::cache {
 
 struct ExpertCacheConfig {
-    std::size_t promotion_chunk_bytes = 512 * 1024;  // 98.5% PCIe efficiency (BENCH-TOPO)
-    bool enable_d2h_demotion = true;                 // zero-SSD-read exclusive eviction
-    bool copies_feed_promotions = true;              // H2D from THP HostCache when resident
-    bool gc_duplicates_on_commit = true;             // false when Policy owns exclusive Host GC via host_evict
-    std::vector<int> cpus{};                         // pipeline thread affinity; empty = unpinned
+    std::size_t promotion_chunk_bytes = std::size_t{512} * 1024;  // 98.5% PCIe efficiency (BENCH-TOPO)
+    bool enable_d2h_demotion = true;                              // zero-SSD-read exclusive eviction
+    bool copies_feed_promotions = true;                           // H2D from THP HostCache when resident
+    bool gc_duplicates_on_commit = true;  // false when Policy owns exclusive Host GC via host_evict
+    std::vector<int> cpus{};              // pipeline thread affinity; empty = unpinned
     std::function<void(std::string_view code, std::string_view message)> warn{};
     std::function<void(int rank, bool uploading)> upload{};  // Reader::uploading hook
 };
@@ -167,6 +167,7 @@ public:
     [[nodiscard]] PromotionPacingGate& pacing_gate() noexcept;
     [[nodiscard]] const PromotionPacingGate& pacing_gate() const noexcept;
     [[nodiscard]] const model::ExpertSlotTable& slot_table() const noexcept;
+    // cppcheck-suppress returnByReference
     [[nodiscard]] ExpertCacheStats stats() const;
 
 private:

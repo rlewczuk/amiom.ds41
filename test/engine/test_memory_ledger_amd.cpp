@@ -35,7 +35,7 @@ namespace {
 constexpr std::uint64_t kGiB = 1ULL << 30;
 constexpr std::uint64_t kMiB = 1ULL << 20;
 constexpr std::uint64_t kPage = 2 * kMiB;  // the THP huge page
-constexpr std::uint64_t kExperts = 40 * 384;
+constexpr std::uint64_t kExperts = std::uint64_t{40} * 384;
 
 constexpr std::uint64_t kR9700Usable = 32'624ULL * kMiB;  // 32,624 MiB physical VRAM per R9700 card
 constexpr std::uint64_t kRam = 247 * kGiB;                // gpu3/gpu4 OS RAM, no swap
@@ -200,8 +200,8 @@ TEST_SUITE("memory_amd") {
         // The slots and the fixed rows (the Drafter once) fit the 125 GiB, and the slots use the Expert Cache up to
         // the striping's waste (under 4 slots per layer), so nothing takes the Drafter off a second time.
         CHECK(slots_bytes + fixed <= v.usable);
-        CHECK(slots_bytes + 4 * 40 * kMxfp4Slot > v.expert_cache);
-        CHECK(4 * 40 * kMxfp4Slot < by_name(v.entries).at("drafter"));
+        CHECK(slots_bytes + 4ULL * 40 * kMxfp4Slot > v.expert_cache);
+        CHECK(4ULL * 40 * kMxfp4Slot < by_name(v.entries).at("drafter"));
     }
 
     TEST_CASE("MXFP4: exclusive 247 GiB + 125 GiB fit, no full-host mirror") {
@@ -333,7 +333,7 @@ TEST_SUITE("memory_amd") {
             const LedgerInputs in = make_exclusive(kMxfp4Slot, kMxfp4Routed, vram_on.expert_cache);
             const MemoryLedger without = split_memory(in, shipped());
             const std::uint64_t want_host =
-                ceil_2m((kMxfp4Routed - vram_on.expert_cache) + 17 * kMxfp4Slot + 4 * 40 * kMxfp4Slot + kGiB);
+                ceil_2m((kMxfp4Routed - vram_on.expert_cache) + 17 * kMxfp4Slot + 4ULL * 40 * kMxfp4Slot + kGiB);
             CHECK(without.host.bytes == want_host);
             CHECK(without.host.bytes % kPage == 0);
             CHECK(by_name(without.entries).at("kfd_svm_dma_tables") == 4 * want_host / 256);
@@ -353,7 +353,7 @@ TEST_SUITE("memory_amd") {
             const LedgerInputs in = make_exclusive(kMxfp4Slot, kMxfp4Routed, vram_off.expert_cache);
             const MemoryLedger without = split_memory(in, shipped());
             const std::uint64_t want_host =
-                ceil_2m((kMxfp4Routed - vram_off.expert_cache) + 17 * kMxfp4Slot + 4 * 40 * kMxfp4Slot + kGiB);
+                ceil_2m((kMxfp4Routed - vram_off.expert_cache) + 17 * kMxfp4Slot + 4ULL * 40 * kMxfp4Slot + kGiB);
             CHECK(without.host.bytes == want_host);
             CHECK(without.host.bytes < 179 * kGiB);
             const auto [with_pc, pc] = resolve_prompt_cache(std::nullopt, in, shipped(), without, vm_off.active_kv);
@@ -366,7 +366,7 @@ TEST_SUITE("memory_amd") {
             const LedgerInputs in = make_exclusive(kIq3Slot, kIq3Routed, vram_on.expert_cache);
             const MemoryLedger without = split_memory(in, shipped());
             const std::uint64_t want_host =
-                ceil_2m((kIq3Routed - vram_on.expert_cache) + 17 * kIq3Slot + 4 * 40 * kIq3Slot + kGiB);
+                ceil_2m((kIq3Routed - vram_on.expert_cache) + 17 * kIq3Slot + 4ULL * 40 * kIq3Slot + kGiB);
             CHECK(without.host.bytes == want_host);
             CHECK(without.host.bytes < 126 * kGiB);
             CHECK(by_name(without.entries).at("kfd_svm_dma_tables") == 4 * want_host / 256);
@@ -512,6 +512,7 @@ TEST_SUITE("memory_amd") {
         CHECK_NOTHROW(check_exclusive_residency(vl_iq3_on, hl_iq3_on, kIq3Routed));
     }
 
+    // Disk writes (~8.4 MiB): writes 4 synthetic GGUF variants (off, embedded, standalone BF16/Q8_0) into TempDir.
     TEST_CASE("vram_estimate: synthetic GGUF end-to-end across off, embedded, standalone BF16, and standalone Q8_0") {
         using amiom::gguf::Type;
         amiom::test::TempDir tmp;
@@ -931,7 +932,7 @@ TEST_SUITE("memory_amd") {
             const auto [hl_eff, pc_eff] =
                 resolve_prompt_cache(std::nullopt, in_eff, shipped(), swept_eff, vm_off.active_kv);
             const std::uint64_t want_host =
-                ceil_2m((kMxfp4Routed - eff.expert_cache) + 17 * kMxfp4Slot + 4 * 40 * kMxfp4Slot + kGiB);
+                ceil_2m((kMxfp4Routed - eff.expert_cache) + 17 * kMxfp4Slot + 4ULL * 40 * kMxfp4Slot + kGiB);
             CHECK(hl_eff.host.bytes == want_host);
             CHECK(pc_eff.bytes == 2 * vm_off.active_kv);
             CHECK_NOTHROW(check_exclusive_residency(eff, hl_eff, kMxfp4Routed));

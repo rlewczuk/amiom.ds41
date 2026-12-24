@@ -152,6 +152,9 @@ void DelayedPreadReader::run() {
         if (stop_) {
             return;
         }
+        if (queue_.empty()) {
+            continue;
+        }
         const std::uint64_t t = queue_.front().ticket;
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms_);
         // Waits out the delay unless the front is cancelled (another front then starts its own delay) or stop.

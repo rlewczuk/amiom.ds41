@@ -32,6 +32,9 @@ Committed commit(Store& s, const Chain& c, TurnSpec spec) { return s.commit(turn
 int rank_of(const Store& s, ObjectKind kind, Key key) {
     const auto o = s.object(kind, key);
     REQUIRE(o);
+    if (!(o)) {
+        std::abort();
+    }
     return o->rank;
 }
 
@@ -56,9 +59,9 @@ void evict(Store& s, std::size_t n) {
 // A conversation of n turns over the first 16 n tokens of c: turn k's prompt is [0, 16k + 8), its
 // generation [16k + 8, 16k + 16), with a segment point at 16k + 4, the end of prompt at 16k + 8 and the end
 // of generation at 16k + 16. Each turn's prompt holds the last generation: it supersedes the last end of prompt.
-void conversation(Store& s, Clock& clock, const std::vector<std::int32_t>& tokens, std::string id, int n) {
+void conversation(Store& s, Clock& clock, const std::vector<std::int32_t>& tokens, const std::string& id, int n) {
     for (int k = 0; k < n; ++k) {
-        const Chain c(test_ns(), std::span(tokens).first(static_cast<std::size_t>(16 * k + 16)));
+        const Chain c(test_ns(), std::span(tokens).first(std::size_t{16} * static_cast<std::size_t>(k) + 16u));
         commit(
             s,
             c,
@@ -75,7 +78,7 @@ void conversation(Store& s, Clock& clock, const std::vector<std::int32_t>& token
 
 // Commits id over a, then over b (which diverges from a at token 24): a's Blocks 32, 40 and its point at
 // 37 become orphans.
-void orphan(Store& s, const Chain& a, const Chain& b, std::string id) {
+void orphan(Store& s, const Chain& a, const Chain& b, const std::string& id) {
     commit(s, a, {.id = id, .points = {{.position = 37}}});
     commit(s, b, {.id = id});
 }
@@ -104,7 +107,7 @@ TEST_SUITE("retention") {
         CHECK(commit(s, c, {.id = "slide"}).expires_at == 3 * day);
         clock.t = 2 * day;
         CHECK(commit(s, c, {.id = "slide"}).expires_at == 5 * day);
-        CHECK(s.entry("slide")->expires_at == 5 * day);
+        CHECK(amiom::prompt_cache::test::must_opt(s.entry("slide")).expires_at == 5 * day);
 
         clock.t = 4.9 * day;
         s.sweep();
@@ -128,11 +131,11 @@ TEST_SUITE("retention") {
         clock.t = 1000 * day;
         s.sweep();
         REQUIRE(s.entry("never"));
-        CHECK(s.entry("never")->expires_at == inf);
+        CHECK(amiom::prompt_cache::test::must_opt(s.entry("never")).expires_at == inf);
 
         // set_ttl makes the TTL explicit, from now.
         REQUIRE(s.set_ttl("never", {.mode = Ttl::fixed, .seconds = 60}) == Status::ok);
-        CHECK(s.entry("never")->expires_at == 1000 * day + 60);
+        CHECK(amiom::prompt_cache::test::must_opt(s.entry("never")).expires_at == 1000 * day + 60);
     }
 
     TEST_CASE("ttl: add_points slides the TTL like a commit; fixed slides, never stays") {
@@ -143,8 +146,8 @@ TEST_SUITE("retention") {
         CHECK(commit(s, c, {.id = "slide"}).expires_at == 3 * day);
         clock.t = 2 * day;
         REQUIRE(s.add_points("slide", c, {{.position = 8, .kind = PointKind::render}}, {}) == Status::ok);
-        CHECK(s.entry("slide")->expires_at == 5 * day);
-        CHECK(s.entry("slide")->entry.last_used == 2 * day);
+        CHECK(amiom::prompt_cache::test::must_opt(s.entry("slide")).expires_at == 5 * day);
+        CHECK(amiom::prompt_cache::test::must_opt(s.entry("slide")).entry.last_used == 2 * day);
 
         // Without the slide, the Entry would be gone after 3 d.
         clock.t = 3.1 * day;
@@ -165,8 +168,8 @@ TEST_SUITE("retention") {
         clock.t = used + 1800;
         REQUIRE(s.add_points("fixed", f, {{.position = 8, .kind = PointKind::render}}, {}) == Status::ok);
         REQUIRE(s.add_points("never", n, {{.position = 8, .kind = PointKind::render}}, {}) == Status::ok);
-        CHECK(s.entry("fixed")->expires_at == used + 5400);
-        CHECK(s.entry("never")->expires_at == inf);
+        CHECK(amiom::prompt_cache::test::must_opt(s.entry("fixed")).expires_at == used + 5400);
+        CHECK(amiom::prompt_cache::test::must_opt(s.entry("never")).expires_at == inf);
         clock.t = used + 3601;
         s.sweep();
         CHECK(s.entry("fixed"));
@@ -180,7 +183,7 @@ TEST_SUITE("retention") {
         const Chain a(test_ns(), first), b(test_ns(), diverged(first, 25, 900));
         orphan(s, a, b, "x");
         const double moved = clock.t;
-        REQUIRE(s.object(ObjectKind::block, a.at(40))->refs == 0);
+        REQUIRE(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, a.at(40))).refs == 0);
 
         clock.t = moved + 599;
         s.sweep();
@@ -247,6 +250,9 @@ TEST_SUITE("retention") {
         const Chain other(test_ns(), diverged(std::vector<std::int32_t>(tokens.begin(), tokens.end() - 1), 500, 5000));
         CHECK(commit(s, other, {.id = "a"}).id.empty());
         const auto e = s.entry("a");
+        if (!e) {
+            std::abort();
+        }
         CHECK(e->entry.turns.size() == 1);
         CHECK(e->entry.prompt_tokens == 1024);
         CHECK(e->entry.points.size() == 1);
@@ -269,7 +275,7 @@ TEST_SUITE("retention") {
             e.turns = std::move(turns);
             return e;
         };
-        const auto rank = [&](std::vector<Ref> refs) {
+        const auto rank = [&](const std::vector<Ref>& refs) {
             return p.rank({.object = {}, .last_used = now, .unreferenced_since = std::nan(""), .refs = refs}, now);
         };
         // Six turns; turn 1 matched through turn 0's generation end (40); turn 3 diverged one token before turn 2's.
@@ -477,7 +483,7 @@ TEST_SUITE("retention") {
         Clock clock;
         Store s(test_ns(), config(clock), policy(small()));
         const auto talk =
-            [&](std::string id, const std::vector<std::int32_t>& one, const std::vector<std::int32_t>& two) {
+            [&](const std::string& id, const std::vector<std::int32_t>& one, const std::vector<std::int32_t>& two) {
                 const Chain c1(test_ns(), one), c2(test_ns(), two);
                 commit(s, c1, {.id = id, .prompt = 16, .points = {{.position = 16}}});
                 clock.t += 1;
@@ -487,12 +493,12 @@ TEST_SUITE("retention") {
             };
         const std::vector<std::int32_t> m = ids(24, 100);
         const Key through = talk("m", m, concat(m, ids(16, 150)));
-        CHECK(s.entry("m")->entry.turns[1].matched == 24);
+        CHECK(amiom::prompt_cache::test::must_opt(s.entry("m")).entry.turns[1].matched == 24);
         CHECK(rank_of(s, ObjectKind::point, through) == unreferenced);
 
         const std::vector<std::int32_t> d = ids(24, 600);
         const Key before = talk("d", d, concat(std::vector<std::int32_t>(d.begin(), d.begin() + 16), ids(24, 650)));
-        CHECK(s.entry("d")->entry.turns[1].matched == 16);
+        CHECK(amiom::prompt_cache::test::must_opt(s.entry("d")).entry.turns[1].matched == 16);
         CHECK(rank_of(s, ObjectKind::point, before) == kept);
     }
 

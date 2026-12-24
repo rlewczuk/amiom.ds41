@@ -118,7 +118,7 @@ TEST_CASE("lookup: covered Blocks are neither required nor held") {
     const auto ids0 = m.hold.tokens(0), ids1 = m.hold.tokens(1);
     CHECK(std::vector<std::int32_t>(ids0.begin(), ids0.end()) == ids(8, 25));
     CHECK(std::vector<std::int32_t>(ids1.begin(), ids1.end()) == ids(3, 33));
-    CHECK(s.object(ObjectKind::block, c.at(32))->pinned);
+    CHECK(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, c.at(32))).pinned);
 }
 
 TEST_CASE("lookup: covered Blocks that are present are touched, not held") {
@@ -131,13 +131,13 @@ TEST_CASE("lookup: covered Blocks that are present are touched, not held") {
     CHECK(m.blocks == 5);
     CHECK(m.cached_tokens == 37);
     for (std::int32_t p = B; p <= 5 * B; p += B) {
-        CHECK(s.object(ObjectKind::block, c.at(p))->last_used == clock.t);
+        CHECK(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, c.at(p))).last_used == clock.t);
     }
-    CHECK(s.object(ObjectKind::point, c.at(37))->last_used == clock.t);
+    CHECK(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::point, c.at(37))).last_used == clock.t);
     REQUIRE(m.hold.objects().size() == 2);  // Block 4 and the point
     CHECK(m.hold.objects()[0].position == 32);
-    CHECK_FALSE(s.object(ObjectKind::block, c.at(8))->pinned);
-    CHECK(s.object(ObjectKind::block, c.at(32))->pinned);
+    CHECK_FALSE(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, c.at(8))).pinned);
+    CHECK(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, c.at(32))).pinned);
 }
 
 TEST_CASE("lookup: touch refreshes the prefix's objects, hold pins Blocks 1..R/B and the point") {
@@ -147,16 +147,18 @@ TEST_CASE("lookup: touch refreshes the prefix's objects, hold pins Blocks 1..R/B
     save(s, c, "a", {20, 37}, 40);
     clock.t += 10;
     CHECK(s.lookup(c, {.max_position = 20, .hold = false}).cached_tokens == 20);
-    CHECK(s.object(ObjectKind::block, c.at(40))->last_used == clock.t);  // Blocks 1..m
-    CHECK(s.object(ObjectKind::point, c.at(20))->last_used == clock.t);
-    CHECK(s.object(ObjectKind::point, c.at(37))->last_used == clock.t - 10);
+    CHECK(
+        amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, c.at(40))).last_used ==
+        clock.t);  // Blocks 1..m
+    CHECK(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::point, c.at(20))).last_used == clock.t);
+    CHECK(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::point, c.at(37))).last_used == clock.t - 10);
     {
         const Match m = s.lookup(c);
         CHECK(m.cached_tokens == 37);
         CHECK(m.hold.objects().size() == 5);  // Blocks 1..4 and the point
-        CHECK(s.object(ObjectKind::block, c.at(32))->pinned);
-        CHECK_FALSE(s.object(ObjectKind::block, c.at(40))->pinned);
-        CHECK_FALSE(s.object(ObjectKind::point, c.at(20))->pinned);
+        CHECK(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, c.at(32))).pinned);
+        CHECK_FALSE(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, c.at(40))).pinned);
+        CHECK_FALSE(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::point, c.at(20))).pinned);
     }
-    CHECK_FALSE(s.object(ObjectKind::block, c.at(32))->pinned);
+    CHECK_FALSE(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, c.at(32))).pinned);
 }

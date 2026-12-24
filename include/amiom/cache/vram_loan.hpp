@@ -27,7 +27,7 @@ struct VramLoanConfig {
     bool enabled = true;
     float hysteresis = 1.35f;
     float min_gain = 1.5f;
-    std::size_t min_loan_bytes_per_rank = 64 * 1024 * 1024;
+    std::size_t min_loan_bytes_per_rank = std::size_t{64} * 1024 * 1024;
 };
 
 struct VramLoanStats {

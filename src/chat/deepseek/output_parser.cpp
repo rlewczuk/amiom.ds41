@@ -475,8 +475,9 @@ struct Machine {
         switch (state) {
             case State::content:
                 if (m && !m->close && m->kind == K::calls) {
+                    const std::string opener = pending->text();  // the block opener with its dropped whitespace
                     flush_content_utf8();
-                    fallback = pending->text();  // the block opener with its dropped whitespace
+                    fallback = opener;
                     pending.reset();
                     closed_any = false;
                     state = State::block;

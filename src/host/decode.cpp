@@ -105,7 +105,8 @@ void q3_dot(const Byte* w, const float* x, int k, float* lanes) noexcept {
                 const int packed = w[32 + 32 * (j / 4) + lane];
                 const int q = ((packed >> (2 * (j % 4))) & 3) - ((w[lane] & (1 << j)) ? 0 : 4);
                 const int i = 32 * j + lane;
-                sum = std::fma(static_cast<float>(scales[i / 16] * q), x[i], sum);
+                const int scale = scales[i / 16];
+                sum = std::fma(static_cast<float>(scale * q), x[i], sum);
             }
             lanes[lane] = std::fma(d, sum, lanes[lane]);
         }
@@ -147,7 +148,7 @@ void iq_dot(const Byte* w, const float* x, int k, float* lanes) noexcept {
                     grid = iq2s_grid[w[2 + lane] + 256 * ((w[66 + group] >> (2 * sub)) & 3)];
                     signs = w[34 + lane];
                 } else {
-                    const auto q = load<std::uint16_t>(w + 2 + 2 * lane);
+                    const auto q = load<std::uint16_t>(w + 2 + std::ptrdiff_t{2} * lane);
                     grid = iq2xs_grid[q & 511];
                     signs = ksigns_iq2xs[q >> 9];
                 }
@@ -155,7 +156,7 @@ void iq_dot(const Byte* w, const float* x, int k, float* lanes) noexcept {
             float sum = 0;
             for (int j = 0; j < 8; ++j) {
                 const float v = static_cast<float>((grid >> (8 * j)) & 255u);
-                sum = std::fma((signs & (1 << j)) ? -v : v, x[lane * 8 + j], sum);
+                sum = std::fma((signs & (1 << j)) ? -v : v, x[static_cast<std::ptrdiff_t>(lane) * 8 + j], sum);
             }
             lanes[lane] = std::fma(scale, sum, lanes[lane]);
         }

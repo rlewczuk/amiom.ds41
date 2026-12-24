@@ -54,6 +54,9 @@ TEST_CASE(
     {
         const auto pt_a0 = store.object(ObjectKind::point, ca.at(16));
         REQUIRE(pt_a0.has_value());
+        if (!(pt_a0)) {
+            std::abort();
+        }
         CHECK(pt_a0->use_count == 1);
         CHECK(pt_a0->restored_count == 0);
         CHECK(pt_a0->persistable);
@@ -62,8 +65,8 @@ TEST_CASE(
 
     // Dry lookup does not bump counters; touching lookup bumps use_count and restored_count.
     (void)store.lookup(ca, {.max_position = 16, .touch = false, .hold = false});
-    CHECK(store.object(ObjectKind::point, ca.at(16))->use_count == 1);
-    CHECK(store.object(ObjectKind::point, ca.at(16))->restored_count == 0);
+    CHECK(amiom::prompt_cache::test::must_opt(store.object(ObjectKind::point, ca.at(16))).use_count == 1);
+    CHECK(amiom::prompt_cache::test::must_opt(store.object(ObjectKind::point, ca.at(16))).restored_count == 0);
 
     const Match hit = store.lookup(ca, {.max_position = 16, .touch = true, .hold = false});
     REQUIRE(hit.cached_tokens == 16);
@@ -71,7 +74,13 @@ TEST_CASE(
         const auto blk_a = store.object(ObjectKind::block, ca.at(8));
         const auto pt_a = store.object(ObjectKind::point, ca.at(16));
         REQUIRE(blk_a.has_value());
+        if (!(blk_a)) {
+            std::abort();
+        }
         REQUIRE(pt_a.has_value());
+        if (!(pt_a)) {
+            std::abort();
+        }
         CHECK(blk_a->use_count == 2);
         CHECK(blk_a->restored_count == 1);
         CHECK(pt_a->use_count == 2);
@@ -99,11 +108,17 @@ TEST_CASE(
     store.commit(turn_of(store, cc, {.id = "c"}));
     const auto blk_c = store.object(ObjectKind::block, cc.at(8));
     REQUIRE(blk_c.has_value());
+    if (!(blk_c)) {
+        std::abort();
+    }
     CHECK(blk_c->score == doctest::Approx(20.0));  // L=10.0 + 1 * 10.0
 
     // Entry info exports object_reuse for reused objects, and restore_entry + insert_lower restores them.
     const auto ei = store.entry("a");
     REQUIRE(ei.has_value());
+    if (!(ei)) {
+        std::abort();
+    }
     CHECK_FALSE(ei->entry.object_reuse.empty());
 
     Store restored(test_ns(), config(clock, 16 * charge));
@@ -111,6 +126,9 @@ TEST_CASE(
     restored.insert_lower(Tier::ssd, ObjectKind::point, ca.at(16), 16, payload, clock.t);
     const auto restored_pt = restored.object(ObjectKind::point, ca.at(16));
     REQUIRE(restored_pt.has_value());
+    if (!(restored_pt)) {
+        std::abort();
+    }
     CHECK(restored_pt->use_count == 2);
     CHECK(restored_pt->restored_count == 1);
 }
@@ -134,7 +152,7 @@ TEST_CASE(
     const GdsfRetentionPolicy* policy_ptr = policy.get();
     Store store(
         ns,
-        {.host_bytes = 64u * 1024 * 1024, .block_tokens = kBlock, .now = clock.fn(), .sweeper = false},
+        {.host_bytes = 64ULL * 1024 * 1024, .block_tokens = kBlock, .now = clock.fn(), .sweeper = false},
         std::move(policy));
 
     CHECK_FALSE(store.stores(1023));
@@ -242,25 +260,30 @@ TEST_CASE(
     clock.t += 20.0;
 
     // Verify exact individual rank assignments before eviction.
-    CHECK(store.object(ObjectKind::point, c_exp.at(1024))->rank == static_cast<int>(ReclamationRank::expired));
     CHECK(
-        store.object(ObjectKind::point, c_r1_r3.at(2048))->rank ==
+        amiom::prompt_cache::test::must_opt(store.object(ObjectKind::point, c_exp.at(1024))).rank ==
+        static_cast<int>(ReclamationRank::expired));
+    CHECK(
+        amiom::prompt_cache::test::must_opt(store.object(ObjectKind::point, c_r1_r3.at(2048))).rank ==
         static_cast<int>(ReclamationRank::unrestored_frontier));
     CHECK(
-        store.object(ObjectKind::point, c_r2.at(1536))->rank == static_cast<int>(ReclamationRank::short_restore_point));
+        amiom::prompt_cache::test::must_opt(store.object(ObjectKind::point, c_r2.at(1536))).rank ==
+        static_cast<int>(ReclamationRank::short_restore_point));
     CHECK(
-        store.object(ObjectKind::block, c_r1_r3.at(512))->rank ==
+        amiom::prompt_cache::test::must_opt(store.object(ObjectKind::block, c_r1_r3.at(512))).rank ==
         static_cast<int>(ReclamationRank::covered_intermediate));
     CHECK(
-        store.object(ObjectKind::point, c_deep.at(4096))->rank ==
+        amiom::prompt_cache::test::must_opt(store.object(ObjectKind::point, c_deep.at(4096))).rank ==
         static_cast<int>(ReclamationRank::covered_intermediate));
     CHECK(
-        store.object(ObjectKind::point, c_deep.at(5120))->rank ==
+        amiom::prompt_cache::test::must_opt(store.object(ObjectKind::point, c_deep.at(5120))).rank ==
         static_cast<int>(ReclamationRank::reused_deep_conversation));
     CHECK(
-        store.object(ObjectKind::point, c_fork_a.at(1024))->rank ==
+        amiom::prompt_cache::test::must_opt(store.object(ObjectKind::point, c_fork_a.at(1024))).rank ==
         static_cast<int>(ReclamationRank::reused_deep_conversation));
-    CHECK(store.object(ObjectKind::point, c_r5.at(1536))->rank == static_cast<int>(ReclamationRank::explicit_ttl));
+    CHECK(
+        amiom::prompt_cache::test::must_opt(store.object(ObjectKind::point, c_r5.at(1536))).rank ==
+        static_cast<int>(ReclamationRank::explicit_ttl));
 
     // Record exact eviction order via TierHooks while draining host capacity.
     struct EvictRecorder final : TierHooks {
@@ -340,7 +363,7 @@ TEST_CASE("GdsfRetentionPolicy secondary rank branches and score-before-dag_prot
 
     Store store(
         ns,
-        {.host_bytes = 64u * 1024 * 1024, .block_tokens = kBlock, .now = clock.fn(), .sweeper = false},
+        {.host_bytes = 64ULL * 1024 * 1024, .block_tokens = kBlock, .now = clock.fn(), .sweeper = false},
         std::make_unique<GdsfRetentionPolicy>(gcfg));
 
     auto make_obj = [&](ObjectKind kind, std::int32_t pos, std::uint64_t bytes = 4096) {
@@ -365,14 +388,16 @@ TEST_CASE("GdsfRetentionPolicy secondary rank branches and score-before-dag_prot
         hold_match = {};
 
         CHECK(
-            store.object(ObjectKind::block, c_orphan.at(kBlock))->rank ==
+            amiom::prompt_cache::test::must_opt(store.object(ObjectKind::block, c_orphan.at(kBlock))).rank ==
             static_cast<int>(ReclamationRank::unrestored_frontier));
         clock.t += gcfg.base.orphan_ttl_s - 1.0;
         CHECK(
-            store.object(ObjectKind::block, c_orphan.at(kBlock))->rank ==
+            amiom::prompt_cache::test::must_opt(store.object(ObjectKind::block, c_orphan.at(kBlock))).rank ==
             static_cast<int>(ReclamationRank::unrestored_frontier));
         clock.t += 2.0;
-        CHECK(store.object(ObjectKind::block, c_orphan.at(kBlock))->rank == static_cast<int>(ReclamationRank::expired));
+        CHECK(
+            amiom::prompt_cache::test::must_opt(store.object(ObjectKind::block, c_orphan.at(kBlock))).rank ==
+            static_cast<int>(ReclamationRank::expired));
     }
 
     // 2. Superseded prompt_end -> unrestored_frontier (1), and old segment/render (turn < turns - segment_turns) ->
@@ -396,9 +421,15 @@ TEST_CASE("GdsfRetentionPolicy secondary rank branches and score-before-dag_prot
         REQUIRE(store.commit(std::move(t0)).id == "multi-turn");
 
         // Before superseding/aging: all three are explicit_ttl (5).
-        CHECK(store.object(ObjectKind::point, c_t0.at(512))->rank == static_cast<int>(ReclamationRank::explicit_ttl));
-        CHECK(store.object(ObjectKind::point, c_t0.at(768))->rank == static_cast<int>(ReclamationRank::explicit_ttl));
-        CHECK(store.object(ObjectKind::point, c_t0.at(1024))->rank == static_cast<int>(ReclamationRank::explicit_ttl));
+        CHECK(
+            amiom::prompt_cache::test::must_opt(store.object(ObjectKind::point, c_t0.at(512))).rank ==
+            static_cast<int>(ReclamationRank::explicit_ttl));
+        CHECK(
+            amiom::prompt_cache::test::must_opt(store.object(ObjectKind::point, c_t0.at(768))).rank ==
+            static_cast<int>(ReclamationRank::explicit_ttl));
+        CHECK(
+            amiom::prompt_cache::test::must_opt(store.object(ObjectKind::point, c_t0.at(1024))).rank ==
+            static_cast<int>(ReclamationRank::explicit_ttl));
 
         // Turn 1 matches through turn 0's generation_end (1536): prompt_end@1024 is superseded -> rank 1.
         Turn t1{.id = "multi-turn", .chain = &c_t1, .history_end = 2048, .prompt_tokens = 2048, .kv_tokens = 2048};
@@ -406,10 +437,12 @@ TEST_CASE("GdsfRetentionPolicy secondary rank branches and score-before-dag_prot
         t1.objects.push_back(make_obj(ObjectKind::point, 2048));
         REQUIRE(store.commit(std::move(t1)).id == "multi-turn");
         CHECK(
-            store.object(ObjectKind::point, c_t0.at(1024))->rank ==
+            amiom::prompt_cache::test::must_opt(store.object(ObjectKind::point, c_t0.at(1024))).rank ==
             static_cast<int>(ReclamationRank::unrestored_frontier));
         // segment_turns == 2 and turns.size() == 2 -> turn 0 is NOT old yet (0 < 0 is false).
-        CHECK(store.object(ObjectKind::point, c_t0.at(512))->rank == static_cast<int>(ReclamationRank::explicit_ttl));
+        CHECK(
+            amiom::prompt_cache::test::must_opt(store.object(ObjectKind::point, c_t0.at(512))).rank ==
+            static_cast<int>(ReclamationRank::explicit_ttl));
 
         // Turn 2 makes turns.size() == 3 -> turn 0 < 3 - 2 = 1: old segment & render drop to short_restore_point (2).
         Turn t2{.id = "multi-turn", .chain = &c_t2, .history_end = 2560, .prompt_tokens = 2560, .kv_tokens = 2560};
@@ -417,10 +450,10 @@ TEST_CASE("GdsfRetentionPolicy secondary rank branches and score-before-dag_prot
         t2.objects.push_back(make_obj(ObjectKind::point, 2560));
         REQUIRE(store.commit(std::move(t2)).id == "multi-turn");
         CHECK(
-            store.object(ObjectKind::point, c_t0.at(512))->rank ==
+            amiom::prompt_cache::test::must_opt(store.object(ObjectKind::point, c_t0.at(512))).rank ==
             static_cast<int>(ReclamationRank::short_restore_point));
         CHECK(
-            store.object(ObjectKind::point, c_t0.at(768))->rank ==
+            amiom::prompt_cache::test::must_opt(store.object(ObjectKind::point, c_t0.at(768))).rank ==
             static_cast<int>(ReclamationRank::short_restore_point));
     }
 
@@ -434,13 +467,13 @@ TEST_CASE("GdsfRetentionPolicy secondary rank branches and score-before-dag_prot
         ta.objects.push_back(make_obj(ObjectKind::block, kBlock));
         REQUIRE(store.commit(std::move(ta)).id == "share-a");
         CHECK(
-            store.object(ObjectKind::block, c_share_a.at(kBlock))->rank ==
+            amiom::prompt_cache::test::must_opt(store.object(ObjectKind::block, c_share_a.at(kBlock))).rank ==
             static_cast<int>(ReclamationRank::covered_intermediate));
 
         Turn tb{.id = "share-b", .chain = &c_share_b, .history_end = 1024, .prompt_tokens = 1024, .kv_tokens = 1024};
         REQUIRE(store.commit(std::move(tb)).id == "share-b");
         CHECK(
-            store.object(ObjectKind::block, c_share_a.at(kBlock))->rank ==
+            amiom::prompt_cache::test::must_opt(store.object(ObjectKind::block, c_share_a.at(kBlock))).rank ==
             static_cast<int>(ReclamationRank::reused_deep_conversation));
 
         // Refresh share-a later than share-b so share-b expires while share-a remains live.
@@ -449,7 +482,7 @@ TEST_CASE("GdsfRetentionPolicy secondary rank branches and score-before-dag_prot
         REQUIRE(store.commit(std::move(ta2)).id == "share-a");
         clock.t += gcfg.base.ttl_s - 50.0;
         CHECK(
-            store.object(ObjectKind::block, c_share_a.at(kBlock))->rank ==
+            amiom::prompt_cache::test::must_opt(store.object(ObjectKind::block, c_share_a.at(kBlock))).rank ==
             static_cast<int>(ReclamationRank::covered_intermediate));
     }
 
@@ -457,7 +490,7 @@ TEST_CASE("GdsfRetentionPolicy secondary rank branches and score-before-dag_prot
     //    from host ahead of a host-only rank-4 object with higher GDSF score.
     Store rank4_store(
         ns,
-        {.host_bytes = 64u * 1024 * 1024, .block_tokens = kBlock, .now = clock.fn(), .sweeper = false},
+        {.host_bytes = 64ULL * 1024 * 1024, .block_tokens = kBlock, .now = clock.fn(), .sweeper = false},
         std::make_unique<GdsfRetentionPolicy>(gcfg));
     const auto fp = ids(1024, 30000);
     const Chain c_fp(ns, concat(fp, ids(1024, 31000)));
@@ -467,6 +500,9 @@ TEST_CASE("GdsfRetentionPolicy secondary rank branches and score-before-dag_prot
         auto alloc4k = [&](ObjectKind k, std::int32_t pos) {
             auto b = rank4_store.allocate(4096);
             REQUIRE(b.has_value());
+            if (!(b)) {
+                std::abort();
+            }
             return NewObject{.kind = k, .position = pos, .payload = std::move(*b)};
         };
         Turn ta{.id = "fp", .chain = &c_fp, .history_end = 2048, .prompt_tokens = 2048, .kv_tokens = 2048};
@@ -505,6 +541,9 @@ TEST_CASE("GdsfRetentionPolicy secondary rank branches and score-before-dag_prot
         }
         REQUIRE(fork_pos < ordered.size());
         REQUIRE(deep_pos < ordered.size());
+        if (fork_pos >= ordered.size() || deep_pos >= ordered.size()) {
+            return;
+        }
         CHECK(ordered[fork_pos].rank == static_cast<int>(ReclamationRank::reused_deep_conversation));
         CHECK(ordered[deep_pos].rank == static_cast<int>(ReclamationRank::reused_deep_conversation));
         CHECK(ordered[fork_pos].score < ordered[deep_pos].score);
@@ -527,7 +566,7 @@ TEST_CASE("GdsfRetentionPolicy offload-aware GDSF scores SSD-backed copies lower
     const GdsfRetentionPolicy* policy_ptr = policy.get();
     Store store(
         ns,
-        {.host_bytes = 64u * 1024 * 1024, .block_tokens = kBlock, .now = clock.fn(), .sweeper = false},
+        {.host_bytes = 64ULL * 1024 * 1024, .block_tokens = kBlock, .now = clock.fn(), .sweeper = false},
         std::move(policy));
 
     auto commit_single_block = [&](const std::string& id, const Chain& c, std::uint64_t bytes) {
@@ -603,7 +642,7 @@ TEST_CASE("GdsfRetentionPolicy offload-aware GDSF scores SSD-backed copies lower
     // Add a stale freq=2 object at L=0.0625 (score = 0.0625 + 0.125 = 0.1875), then evict it (L -> 0.1875),
     // then insert a brand-new freq=1 object (8192 B): its score is 0.1875 + 0.0625 = 0.25,
     // and after one more eviction at L=0.25 a fresh object beats an older unaccessed freq=4 object!
-    store.set_host_capacity(64u * 1024 * 1024);
+    store.set_host_capacity(64ULL * 1024 * 1024);
     const Chain c_mid(ns, ids(1024, 5000));
     commit_single_block("mid", c_mid, 8192);
     (void)store.lookup(c_mid, {.max_position = kBlock, .touch = true, .hold = false});
@@ -612,7 +651,7 @@ TEST_CASE("GdsfRetentionPolicy offload-aware GDSF scores SSD-backed copies lower
     const double l3 = policy_ptr->inflation_clock(Tier::host);
     CHECK(l3 == doctest::Approx(3.0 * 512.0 / 8192.0));
 
-    store.set_host_capacity(64u * 1024 * 1024);
+    store.set_host_capacity(64ULL * 1024 * 1024);
     const Chain c_fresh(ns, ids(1024, 6000));
     // Give c_fresh size 4096 B so its delta is 512/4096 = 0.125 -> total score 0.1875 + 0.125 = 0.3125 > c_hot (0.25).
     commit_single_block("fresh", c_fresh, 4096);
@@ -638,7 +677,7 @@ TEST_CASE("GdsfRetentionPolicy offload-aware GDSF scores SSD-backed copies lower
             }
         });
         for (int i = 0; i < 16; ++i) {
-            store.set_host_capacity(64u * 1024 * 1024);
+            store.set_host_capacity(64ULL * 1024 * 1024);
             const Chain ci(ns, ids(1024, 70000 + i * 2000));
             commit_single_block("conc-" + std::to_string(i), ci, 4096);
             store.set_host_capacity(0);
@@ -695,6 +734,9 @@ TEST_CASE("SsdTier enforces 8 MiB bounded async spill staging and cleanly spills
             Turn t{.id = "trig", .chain = &c_trig, .history_end = 1024, .prompt_tokens = 1024, .kv_tokens = 1024};
             auto b = store.allocate(4096);
             REQUIRE(b.has_value());
+            if (!(b)) {
+                std::abort();
+            }
             t.objects.push_back({.kind = ObjectKind::block, .position = kBlock, .payload = std::move(*b)});
             store.commit(std::move(t));
         }
@@ -717,6 +759,9 @@ TEST_CASE("SsdTier enforces 8 MiB bounded async spill staging and cleanly spills
                 .kv_tokens = 1024};
             auto b = store.allocate(kBlockBytes);
             REQUIRE(b.has_value());
+            if (!(b)) {
+                std::abort();
+            }
             CHECK(b->charge() == kBlockCharge);
             t.objects.push_back({.kind = ObjectKind::block, .position = kBlock, .payload = std::move(*b)});
             store.commit(std::move(t));
@@ -746,6 +791,9 @@ TEST_CASE("SsdTier enforces 8 MiB bounded async spill staging and cleanly spills
             Turn t{.id = "extra", .chain = &c_extra, .history_end = 1024, .prompt_tokens = 1024, .kv_tokens = 1024};
             auto b = store.allocate(kBlockBytes);
             REQUIRE(b.has_value());
+            if (!(b)) {
+                std::abort();
+            }
             t.objects.push_back({.kind = ObjectKind::block, .position = kBlock, .payload = std::move(*b)});
             store.commit(std::move(t));
         }
@@ -787,6 +835,9 @@ TEST_CASE("SsdTier enforces 8 MiB bounded async spill staging and cleanly spills
             Turn t{.id = "trig", .chain = &c_trig, .history_end = 1024, .prompt_tokens = 1024, .kv_tokens = 1024};
             auto b = store.allocate(4096);
             REQUIRE(b.has_value());
+            if (!(b)) {
+                std::abort();
+            }
             t.objects.push_back({.kind = ObjectKind::block, .position = kBlock, .payload = std::move(*b)});
             store.commit(std::move(t));
         }
@@ -805,6 +856,9 @@ TEST_CASE("SsdTier enforces 8 MiB bounded async spill staging and cleanly spills
             t.points = {{.position = 1024, .kind = PointKind::generation_end}};
             auto b = store.allocate(kDsparkPointBytes);
             REQUIRE(b.has_value());
+            if (!(b)) {
+                std::abort();
+            }
             pt_charge = b->charge();
             t.objects.push_back({.kind = ObjectKind::point, .position = 1024, .payload = std::move(*b)});
             store.commit(std::move(t));
@@ -853,7 +907,13 @@ TEST_CASE("SsdTier enforces 8 MiB bounded async spill staging and cleanly spills
         auto blk_buf = store.allocate(kBlockBytes);
         auto pt_buf = store.allocate(kCompactPointBytes);
         REQUIRE(blk_buf.has_value());
+        if (!(blk_buf)) {
+            std::abort();
+        }
         REQUIRE(pt_buf.has_value());
+        if (!(pt_buf)) {
+            std::abort();
+        }
         for (std::size_t i = 0; i < blk_buf->span().size(); ++i) {
             blk_buf->span()[i] = static_cast<std::byte>((i * 13 + 7) & 0xff);
         }
@@ -875,8 +935,12 @@ TEST_CASE("SsdTier enforces 8 MiB bounded async spill staging and cleanly spills
         CHECK(st.peak_staging_bytes <= 8ULL * 1024 * 1024);
         CHECK(st.skipped_staging_full == 0);
         CHECK(store.stats().used_bytes[0] == 0);
-        CHECK(store.object(ObjectKind::block, c.at(kBlock))->object.tiers == tier_bit(Tier::ssd));
-        CHECK(store.object(ObjectKind::point, c.at(kBlock))->object.tiers == tier_bit(Tier::ssd));
+        CHECK(
+            amiom::prompt_cache::test::must_opt(store.object(ObjectKind::block, c.at(kBlock))).object.tiers ==
+            tier_bit(Tier::ssd));
+        CHECK(
+            amiom::prompt_cache::test::must_opt(store.object(ObjectKind::point, c.at(kBlock))).object.tiers ==
+            tier_bit(Tier::ssd));
 
         store.set_host_capacity(16ULL * 1024 * 1024);
         Match m = store.lookup(c, {.max_position = kBlock});
@@ -906,7 +970,7 @@ TEST_CASE("SsdTier respects min_free_pct with foreign-first and GDSF SSD evictio
         Warnings warnings;
         const fs::path foreign_dir = tmp.path / std::string(32, 'a') / "blocks";
         fs::create_directories(foreign_dir);
-        const std::string fdata(16 * 1024, 'x');
+        const std::string fdata(std::size_t{16} * 1024, 'x');
         std::ofstream(foreign_dir / "f1") << fdata;
         std::ofstream(foreign_dir / "f2") << fdata;
 
@@ -917,10 +981,10 @@ TEST_CASE("SsdTier respects min_free_pct with foreign-first and GDSF SSD evictio
             {.host_bytes = 16ULL * 1024 * 1024, .block_tokens = kBlock, .now = clock.fn(), .sweeper = false},
             std::make_unique<GdsfRetentionPolicy>(gcfg));
 
-        constexpr std::uint64_t kFsTotal = 160 * 1024;
+        constexpr std::uint64_t kFsTotal = 160ULL * 1024;
         std::atomic<bool> force_full{false};
         SsdConfig scfg;
-        scfg.dirs.push_back({.path = tmp.path, .max_bytes = 1024 * 1024});
+        scfg.dirs.push_back({.path = tmp.path, .max_bytes = 1024ULL * 1024});
         scfg.write_bytes_per_s = 1e12;
         scfg.min_free_pct = 10.0;  // 16 KiB margin -> max 144 KiB on disk
         scfg.limit_refresh_s = 0;
@@ -930,7 +994,7 @@ TEST_CASE("SsdTier respects min_free_pct with foreign-first and GDSF SSD evictio
         scfg.space = [&](const fs::path& p) {
             if (force_full.load()) {
                 // 512 KiB avail on 10 MiB disk -> 1 MiB margin > used + avail -> limit == 0.
-                return FsSpace{.avail = 512 * 1024, .total = 10 * 1024 * 1024};
+                return FsSpace{.avail = 512ULL * 1024, .total = 10ULL * 1024 * 1024};
             }
             std::uint64_t on_disk = 0;
             std::error_code ec;
@@ -950,11 +1014,14 @@ TEST_CASE("SsdTier respects min_free_pct with foreign-first and GDSF SSD evictio
 
         // Each object file: 4 KiB header + 28 KiB payload = 32 KiB on disk.
         // 144 KiB limit fits 4 own 32 KiB files (128 KiB) once foreign 32 KiB is deleted!
-        constexpr std::uint64_t kPay = 28 * 1024;
+        constexpr std::uint64_t kPay = 28ULL * 1024;
         auto commit_blk = [&](const std::string& id, const Chain& c, Ttl ttl) {
             Turn t{.id = id, .chain = &c, .history_end = 1024, .prompt_tokens = 1024, .kv_tokens = 1024, .ttl = ttl};
             auto b = store.allocate(kPay);
             REQUIRE(b.has_value());
+            if (!(b)) {
+                std::abort();
+            }
             t.objects.push_back({.kind = ObjectKind::block, .position = kBlock, .payload = std::move(*b)});
             store.commit(std::move(t));
             tier->wait_idle();
@@ -981,12 +1048,18 @@ TEST_CASE("SsdTier respects min_free_pct with foreign-first and GDSF SSD evictio
         commit_blk("new", c_new, {.mode = Ttl::inherit});
         CHECK(files_under(foreign_dir).empty());
         CHECK(tier->stats().dirs[0].used <= 144 * 1024);
-        CHECK((store.object(ObjectKind::block, c_explicit.at(kBlock))->object.tiers & tier_bit(Tier::ssd)) != 0);
-        CHECK((store.object(ObjectKind::block, c_hot.at(kBlock))->object.tiers & tier_bit(Tier::ssd)) != 0);
+        CHECK(
+            (amiom::prompt_cache::test::must_opt(store.object(ObjectKind::block, c_explicit.at(kBlock))).object.tiers &
+             tier_bit(Tier::ssd)) != 0);
+        CHECK(
+            (amiom::prompt_cache::test::must_opt(store.object(ObjectKind::block, c_hot.at(kBlock))).object.tiers &
+             tier_bit(Tier::ssd)) != 0);
         const bool cold1_on_ssd =
-            (store.object(ObjectKind::block, c_cold1.at(kBlock))->object.tiers & tier_bit(Tier::ssd)) != 0;
+            (amiom::prompt_cache::test::must_opt(store.object(ObjectKind::block, c_cold1.at(kBlock))).object.tiers &
+             tier_bit(Tier::ssd)) != 0;
         const bool cold2_on_ssd =
-            (store.object(ObjectKind::block, c_cold2.at(kBlock))->object.tiers & tier_bit(Tier::ssd)) != 0;
+            (amiom::prompt_cache::test::must_opt(store.object(ObjectKind::block, c_cold2.at(kBlock))).object.tiers &
+             tier_bit(Tier::ssd)) != 0;
         CHECK_FALSE((cold1_on_ssd && cold2_on_ssd));  // at least one cold block was evicted
 
         // Now force avail below min_free_pct (limit == 0): new write must be skipped without breaching min_free_pct.
@@ -994,7 +1067,9 @@ TEST_CASE("SsdTier respects min_free_pct with foreign-first and GDSF SSD evictio
         const Chain c_skip(ns, ids(1024, 6000));
         commit_blk("skip", c_skip, {.mode = Ttl::inherit});
         CHECK(tier->stats().skipped_full >= 1);
-        CHECK((store.object(ObjectKind::block, c_skip.at(kBlock))->object.tiers & tier_bit(Tier::ssd)) == 0);
+        CHECK(
+            (amiom::prompt_cache::test::must_opt(store.object(ObjectKind::block, c_skip.at(kBlock))).object.tiers &
+             tier_bit(Tier::ssd)) == 0);
     }
 
     SUBCASE("steady-state writes are throttled to write_bytes_per_s") {
@@ -1027,8 +1102,11 @@ TEST_CASE("SsdTier respects min_free_pct with foreign-first and GDSF SSD evictio
             .prompt_tokens = 4 * kBlock,
             .kv_tokens = 4 * kBlock};
         for (int i = 1; i <= 4; ++i) {
-            auto b = store.allocate(28 * 1024);  // 4 KiB header + 28 KiB payload = 32 KiB file
+            auto b = store.allocate(std::size_t{28} * 1024);  // 4 KiB header + 28 KiB payload = 32 KiB file
             REQUIRE(b.has_value());
+            if (!(b)) {
+                std::abort();
+            }
             t.objects.push_back({.kind = ObjectKind::block, .position = i * kBlock, .payload = std::move(*b)});
         }
         const auto t0 = std::chrono::steady_clock::now();
@@ -1082,6 +1160,9 @@ TEST_CASE(
         const std::vector<std::byte> enc = ssd::encode_entry(e);
         const auto dec = ssd::decode_entry(enc);
         REQUIRE(dec.has_value());
+        if (!(dec)) {
+            std::abort();
+        }
         CHECK(dec->below_links == e.below_links);
         CHECK(dec->object_reuse == e.object_reuse);
 
@@ -1140,6 +1221,9 @@ TEST_CASE(
         }
         auto fork_buf = store.allocate(kCompactPointBytes);
         REQUIRE(fork_buf.has_value());
+        if (!(fork_buf)) {
+            std::abort();
+        }
         CompactRestorePointView pt_view;
         pt_view.kv_format = 2;
         pt_view.position = 1024;
@@ -1153,9 +1237,21 @@ TEST_CASE(
         auto head_buf = store.allocate(4096);
         auto pa_buf = store.allocate(4096);
         REQUIRE(b1.has_value());
+        if (!(b1)) {
+            std::abort();
+        }
         REQUIRE(b2.has_value());
+        if (!(b2)) {
+            std::abort();
+        }
         REQUIRE(head_buf.has_value());
+        if (!(head_buf)) {
+            std::abort();
+        }
         REQUIRE(pa_buf.has_value());
+        if (!(pa_buf)) {
+            std::abort();
+        }
         for (std::size_t i = 0; i < kBlockBytes; ++i) {
             b1->span()[i] = static_cast<std::byte>((i * 17 + 1) & 0xff);
             b2->span()[i] = static_cast<std::byte>((i * 23 + 2) & 0xff);
@@ -1179,6 +1275,9 @@ TEST_CASE(
         // Child entry shares prefix WITHOUT setting Turn::parent, proving persisted below[] DAG links survive restart.
         auto child_buf = store.allocate(4096);
         REQUIRE(child_buf.has_value());
+        if (!(child_buf)) {
+            std::abort();
+        }
         Turn tc{.id = "child", .chain = &c_child, .history_end = 1536, .prompt_tokens = 1536, .kv_tokens = 1536};
         tc.points = {{.position = 1536, .kind = PointKind::generation_end}};
         tc.objects.push_back({.kind = ObjectKind::point, .position = 1536, .payload = std::move(*child_buf)});
@@ -1220,6 +1319,9 @@ TEST_CASE(
 
         const auto ep = store.entry("parent");
         REQUIRE(ep.has_value());
+        if (!(ep)) {
+            std::abort();
+        }
         REQUIRE(ep->entry.points.size() == 3);
         CHECK(ep->entry.points[0].kind == PointKind::head);
         CHECK(ep->entry.points[1].kind == PointKind::pre_answer);
@@ -1231,6 +1333,9 @@ TEST_CASE(
         CHECK(store.is_dag_protected(fork_key));
         const auto fork_dag = store.point_dag(fork_key);
         REQUIRE(fork_dag.has_value());
+        if (!(fork_dag)) {
+            std::abort();
+        }
         CHECK(fork_dag->dag_protected);
         CHECK(std::find(fork_dag->below.begin(), fork_dag->below.end(), child_key) != fork_dag->below.end());
 
@@ -1238,7 +1343,13 @@ TEST_CASE(
         const auto blk1_meta = store.object(ObjectKind::block, c_parent.at(512));
         const auto fork_meta = store.object(ObjectKind::point, fork_key);
         REQUIRE(blk1_meta.has_value());
+        if (!(blk1_meta)) {
+            std::abort();
+        }
         REQUIRE(fork_meta.has_value());
+        if (!(fork_meta)) {
+            std::abort();
+        }
         CHECK(blk1_meta->use_count == 3);
         CHECK(blk1_meta->restored_count == 2);
         CHECK(fork_meta->use_count == 3);
@@ -1260,6 +1371,9 @@ TEST_CASE(
 
         const auto decoded_pt = decode_restore_point(spec, m.hold.objects()[2].host->span());
         REQUIRE(decoded_pt.has_value());
+        if (!(decoded_pt)) {
+            std::abort();
+        }
         CHECK(decoded_pt->position == 1024);
         CHECK(decoded_pt->engram.next_pos == 1024);
         CHECK(decoded_pt->engram.tail_len == 3);
@@ -1442,6 +1556,9 @@ TEST_CASE("SsdTier::flush() does not resurrect removed Entries or clobber concur
         CAPTURE(id);
         const auto ei = restored.entry(id);
         REQUIRE(ei.has_value());
+        if (!(ei)) {
+            std::abort();
+        }
         CHECK(ei->entry.ttl.mode == Ttl::fixed);
         CHECK(ei->entry.ttl.seconds == doctest::Approx(want_ttl));
     }

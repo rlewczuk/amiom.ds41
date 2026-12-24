@@ -134,7 +134,7 @@ struct StreamBatchGuard {
         if (active) {
             try {
                 release(false);
-            } catch (...) {
+            } catch (...) {  // NOLINT(bugprone-empty-catch) -- noexcept destructor cleanup
             }
         }
     }
@@ -298,7 +298,7 @@ struct HybridColdExpertHook::Impl {
             if (active) {
                 try {
                     (void)kernel->wait();
-                } catch (...) {
+                } catch (...) {  // NOLINT(bugprone-empty-catch) -- noexcept destructor cleanup
                 }
             }
         }
@@ -887,7 +887,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
                         throw std::runtime_error("HybridColdExpertHook: loaned slot rank out of range");
                     }
                     r.loaned = true;
-                    r.rank = loan->rank;
+                    r.rank = static_cast<std::int32_t>(static_cast<unsigned char>(loan->rank));
                     r.loaned_slot = *loan;
                     expert_on_device[static_cast<std::size_t>(eid)] = 1u;
                 }
@@ -953,8 +953,9 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
                     gpu.begin(), gpu.end(), [](auto* a, auto* b) { return a->entries_count > b->entries_count; });
             }
             int next = 0;
+            const int dst_world = std::max(1, world);
             for (auto* item : gpu) {
-                item->destination = next++ % world;
+                item->destination = next++ % dst_world;
                 if (!item->loaned) {
                     item->rank = item->destination;
                 }
@@ -1080,7 +1081,7 @@ void HybridColdExpertHook::Impl::dispatch_impl(const model::ColdExpertDispatchAr
             for (const hostcache::HostSlot& slot : pinned) {
                 try {
                     cache->unpin(slot);
-                } catch (...) {
+                } catch (...) {  // NOLINT(bugprone-empty-catch) -- noexcept destructor cleanup
                 }
             }
             pinned.clear();

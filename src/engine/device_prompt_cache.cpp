@@ -454,7 +454,8 @@ CaptureOutcome DevicePromptCache::capture_and_commit(
     Impl::Session& S = m.sessions[session];
     std::vector<std::int32_t> tokens(prompt.begin(), prompt.end());
     tokens.insert(tokens.end(), completion.begin(), completion.end());
-    const std::int64_t kv_tokens = std::min<std::int64_t>(m.kv.session_position(session), tokens.size());
+    const std::int64_t kv_tokens =
+        std::min<std::int64_t>(m.kv.session_position(session), static_cast<std::int64_t>(tokens.size()));
     CaptureOutcome out;
     if (kv_tokens < 1 || !m.store.stores(static_cast<std::int32_t>(prompt.size()))) {
         S.pending.clear();
@@ -479,7 +480,8 @@ CaptureOutcome DevicePromptCache::capture_and_commit(
     pc::Turn t;
     t.id = std::move(id);
     t.chain = &c;
-    t.prompt_tokens = static_cast<std::int32_t>(std::min<std::int64_t>(prompt.size(), kv_tokens));
+    t.prompt_tokens =
+        static_cast<std::int32_t>(std::min<std::int64_t>(static_cast<std::int64_t>(prompt.size()), kv_tokens));
     t.history_end = t.prompt_tokens;
     t.kv_tokens = static_cast<std::int32_t>(kv_tokens);
     t.segments = S.segments;

@@ -281,7 +281,7 @@ struct SsdTier::Impl final : TierHooks {
 
     double clock() const { return cfg.now ? cfg.now() : system_now(); }
 
-    void warn(std::string_view code, std::string message) const {
+    void warn(std::string_view code, std::string_view message) const {
         if (cfg.warn) {
             cfg.warn(code, message);
         }
@@ -360,7 +360,7 @@ struct SsdTier::Impl final : TierHooks {
             }
             std::error_code ec;
             for (const auto& f : fs::directory_iterator(dirs[i].base / "entries", ec)) {
-                const fs::path p = f.path();
+                const fs::path& p = f.path();
                 std::error_code rm;
                 if (p.extension() != ".ent") {
                     fs::remove(p, rm);
@@ -405,7 +405,7 @@ struct SsdTier::Impl final : TierHooks {
                 const fs::path dir = dirs[i].base / kind_dir(kind);
                 std::error_code ec;
                 for (const auto& f : fs::directory_iterator(dir, ec)) {
-                    const fs::path p = f.path();
+                    const fs::path& p = f.path();
                     const auto n = parse_object_name(p.filename().string());
                     struct stat st{};
                     const RecKey rk{kind, n ? n->key : Key{}};
@@ -1345,7 +1345,7 @@ struct SsdTier::Impl final : TierHooks {
                     reader.read(path, H, r->buf->padded().first(body), [this, r](bool ok) { part_done(r, ok); }));
                 --unissued;
             }
-        } catch (...) {
+        } catch (...) {  // NOLINT(bugprone-empty-catch) -- failed parts settled below
             // A part the reader did not take ends as a failed read, so the read and its waiters still end.
         }
         {
@@ -1388,7 +1388,9 @@ struct SsdTier::Impl final : TierHooks {
                 std::fill(outcome.begin(), outcome.end(), 2);
             } else {
                 for (std::size_t k = 0; k < holds.size(); ++k) {
-                    const Status s = k == 0 ? store.attach(*holds[k].first, holds[k].second, std::move(*r->buf))
+                    const Status s = k == 0 ? (r->buf.has_value()
+                                                   ? store.attach(*holds[k].first, holds[k].second, std::move(*r->buf))
+                                                   : Status::invalid)
                                             : store.attach(*holds[k].first, holds[k].second);
                     outcome[k] = s == Status::ok || s == Status::exists ? 0 : 1;
                 }
@@ -1435,6 +1437,9 @@ struct SsdTier::Impl final : TierHooks {
         }
         const auto want = hold.tokens(i);
         if (!std::equal(h->ids.begin(), h->ids.end(), want.begin(), want.end())) {
+            return false;
+        }
+        if (!r.buf.has_value()) {
             return false;
         }
         const auto body = std::span<const std::byte>(r.buf->padded()).first(round_up(r.payload));

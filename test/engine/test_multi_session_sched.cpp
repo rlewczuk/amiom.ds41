@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <array>
@@ -103,8 +104,12 @@ TEST_SUITE("host") {
         CHECK(sched.kv_stride() == expected_stride);
 
         for (std::int32_t s = 0; s < 16; ++s) {
-            const std::optional<std::int32_t> id = sched.admit(static_cast<std::uint64_t>(100 + s), 4096, 128);
+            const std::optional<std::int32_t> id =
+                sched.admit(std::uint64_t{100} + static_cast<std::uint64_t>(s), 4096, 128);
             REQUIRE(id.has_value());
+            if (!(id)) {
+                std::abort();
+            }
             CHECK(*id == s);
             const SessionKvBounds b = sched.session_bounds(s);
             CHECK(b.session == s);
@@ -124,6 +129,9 @@ TEST_SUITE("host") {
         CHECK_THROWS_AS((void)sched.session_bounds(5), std::invalid_argument);
         const std::optional<std::int32_t> reused = sched.admit(201, 512, 512);
         REQUIRE(reused.has_value());
+        if (!(reused)) {
+            std::abort();
+        }
         CHECK(*reused == 5);
         CHECK(sched.active_session_count() == 16);
         CHECK(sched.active_decoder_count() == 1);  // restored_pos == prompt_tokens -> immediately decode-ready
@@ -141,9 +149,21 @@ TEST_SUITE("host") {
         const auto d0 = sched.admit(3, 512, 512);
         const auto d1 = sched.admit(4, 512, 512);
         REQUIRE(p0.has_value());
+        if (!(p0)) {
+            std::abort();
+        }
         REQUIRE(p1.has_value());
+        if (!(p1)) {
+            std::abort();
+        }
         REQUIRE(d0.has_value());
+        if (!(d0)) {
+            std::abort();
+        }
         REQUIRE(d1.has_value());
+        if (!(d1)) {
+            std::abort();
+        }
         CHECK(sched.active_decoder_count() == 2);
 
         std::vector<std::int32_t> chunk_order;
@@ -230,6 +250,9 @@ TEST_SUITE("host") {
         // With reproducible_mode = true, even with 0 decoders ready, chunk size stays at prefill_chunk_tokens (2048).
         const auto s0 = sched.admit(10, 6000, 0, 5000);
         REQUIRE(s0.has_value());
+        if (!(s0)) {
+            std::abort();
+        }
 
         std::vector<std::int64_t> chunks;
         while (true) {
@@ -254,6 +277,9 @@ TEST_SUITE("host") {
         MultiSessionScheduler dyn(dyn_cfg);
         const auto s1 = dyn.admit(11, 10000, 0);
         REQUIRE(s1.has_value());
+        if (!(s1)) {
+            std::abort();
+        }
         dyn.set_cut_boundary(*s1, 3000);
 
         const ScheduledStep c0 = dyn.next_step();
@@ -418,6 +444,9 @@ TEST_SUITE("host") {
 
         const auto s0 = sched.admit(1, 98, 98);
         REQUIRE(s0.has_value());
+        if (!(s0)) {
+            std::abort();
+        }
         sched.set_ragged_draft_hook([](std::int32_t, std::int32_t) -> std::int32_t { return 5; });
 
         // Only 2 tokens remain before max_context=100, so rows clamps from 6 to 2.
@@ -445,7 +474,13 @@ TEST_SUITE("host") {
         const auto s0 = sched.admit(1, 98, 98);
         const auto s1 = sched.admit(2, 64, 10);
         REQUIRE(s0.has_value());
+        if (!(s0)) {
+            std::abort();
+        }
         REQUIRE(s1.has_value());
+        if (!(s1)) {
+            std::abort();
+        }
 
         // Negative live_rows must be rejected even when decode_rows is populated.
         ScheduledStep neg_step = sched.next_step();
@@ -523,6 +558,7 @@ using amiom::test::engine::max_bf16_abs_diff;
 TEST_SUITE("device") {
     // Note: first HIP device init in a process triggers ~61 MiB one-time ROCm COMGR fatbin extraction in $TMPDIR
     // (0 B written by the test itself; within the 8-64 MiB per-case band).
+    // Disk writes (~61 MiB): ROCm libamd_comgr fatbin/JIT temp files in $TMPDIR on first hipBLASLt/rocBLAS init.
     TEST_CASE("MultiSessionRunner achieves zero per-step device allocation across >= 16 interleaved steps") {
         amiom::Device dev(0);
         const BackboneWeights bw = make_synthetic_6l_weights(dev);
@@ -610,6 +646,9 @@ TEST_SUITE("device") {
         // Admit s2 mid-stream to exercise interleaved 64-token chunked prefill + decode post-warmup.
         const auto s2 = sched.admit(3, 128, 0);
         REQUIRE(s2.has_value());
+        if (!(s2)) {
+            std::abort();
+        }
 
         const std::size_t alloc_after_warmup = dev.allocated_bytes();
         int chunk_steps_seen = 0;
@@ -626,6 +665,9 @@ TEST_SUITE("device") {
         CHECK(chunk_steps_seen >= 2);
         CHECK(decode_steps_seen >= 14);
         CHECK(graph_runner.stats().decode_graph_replays > 0u);
+        if (!s0 || !s1 || !s2) {
+            std::abort();
+        }
         for (const std::int32_t s : {*s0, *s1, *s2}) {
             CHECK(kv.session_position(s) == sched.session_bounds(s).kv_len);
         }
@@ -758,8 +800,17 @@ TEST_SUITE("device") {
         const auto sb = sched_multi.admit(2, 64, 0);
         const auto sc_adv = sched_multi.admit(3, 128, 0);
         REQUIRE(sa.has_value());
+        if (!(sa)) {
+            std::abort();
+        }
         REQUIRE(sb.has_value());
+        if (!(sb)) {
+            std::abort();
+        }
         REQUIRE(sc_adv.has_value());
+        if (!(sc_adv)) {
+            std::abort();
+        }
 
         // Hold A and B decode until all 3 sessions finish prefill so all 3 decode together in bucket_rows = 4,
         // while prefill chunks of A, B, and adversarial C interleave freely across the same KvCache pools.
@@ -868,6 +919,9 @@ TEST_SUITE("device") {
 
         const auto s0 = sched.admit(1, 32, 0);
         REQUIRE(s0.has_value());
+        if (!(s0)) {
+            std::abort();
+        }
         const ScheduledStep chunk_step = sched.next_step();
         REQUIRE(chunk_step.is_chunk);
         const std::vector<std::int32_t> chunk_toks(32, 5);
@@ -1039,6 +1093,9 @@ TEST_SUITE("device") {
         for (std::int32_t s = 0; s < 16; ++s) {
             const auto sid = sched.admit(static_cast<std::uint64_t>(s), 4, 0);
             REQUIRE(sid.has_value());
+            if (!(sid)) {
+                std::abort();
+            }
             REQUIRE(*sid == s);
         }
         for (int c = 0; c < 16; ++c) {

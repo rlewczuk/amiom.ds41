@@ -134,11 +134,9 @@ DsparkSessionCursor advance_cursor(
     const std::int64_t old_valid = std::min<std::int64_t>(old_cursor.valid_len, w);
     std::int64_t new_committed = start_pos + rows;
     std::int64_t new_valid = 0;
-    if (old_valid == 0) {
-        new_valid = std::min(w, rows);
-    } else if (start_pos == old_cursor.committed_pos) {
+    if (old_valid > 0 && start_pos == old_cursor.committed_pos) {
         new_valid = std::min(w, old_valid + rows);
-    } else if (start_pos < old_cursor.committed_pos) {
+    } else if (old_valid > 0 && start_pos < old_cursor.committed_pos) {
         const std::int64_t old_start = std::max<std::int64_t>(0, old_cursor.committed_pos - old_valid);
         if (start_pos >= old_start) {
             // Overlapping re-projection: keep the union end of the old valid suffix and the new rows.
@@ -290,10 +288,10 @@ struct DsparkRingPool::Impl {
 
     ~Impl() {
         for (std::size_t r = 0; r < metadata_recorded.size(); ++r) {
-            if (metadata_recorded[r] && r < metadata_done_events.size() && metadata_done_events[r]) {
+            if (r < metadata_done_events.size() && metadata_recorded[r] && metadata_done_events[r]) {
                 try {
                     metadata_done_events[r]->synchronize();
-                } catch (...) {
+                } catch (...) {  // NOLINT(bugprone-empty-catch) -- noexcept destructor cleanup
                 }
             }
         }

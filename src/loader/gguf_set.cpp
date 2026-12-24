@@ -186,10 +186,12 @@ GgufSet::GgufSet(const std::filesystem::path& path, const GgufSetOptions& option
             const std::string name = std::format("{}-{:05d}-of-{:05d}.gguf", parsed.prefix, s + 1, count);
             paths_.push_back(dir / name);
         }
-        for (std::uint32_t s = 0; s < count; ++s) {
-            if (s == parsed.index) {
-                headers_.push_back(std::move(initial));
-            } else if (s + 1 == count && allow_omit) {
+        for (std::uint32_t s = 0; s < parsed.index; ++s) {
+            headers_.emplace_back(paths_[s]);
+        }
+        headers_.push_back(std::move(initial));
+        for (std::uint32_t s = parsed.index + 1; s < count; ++s) {
+            if (s + 1 == count && allow_omit) {
                 std::error_code ec;
                 const bool present = std::filesystem::exists(paths_[s], ec);
                 if (!present && !ec) {
@@ -348,12 +350,12 @@ void GgufSet::open_engram_store(const std::filesystem::path& path) {
             const std::string name = std::format("{}-{:05d}-of-{:05d}.gguf", parsed.prefix, s + 1, count);
             engram_paths_.push_back(dir / name);
         }
-        for (std::uint32_t s = 0; s < count; ++s) {
-            if (s == parsed.index) {
-                engram_headers_.push_back(std::move(initial));
-            } else {
-                engram_headers_.emplace_back(engram_paths_[s]);
-            }
+        for (std::uint32_t s = 0; s < parsed.index; ++s) {
+            engram_headers_.emplace_back(engram_paths_[s]);
+        }
+        engram_headers_.push_back(std::move(initial));
+        for (std::uint32_t s = parsed.index + 1; s < count; ++s) {
+            engram_headers_.emplace_back(engram_paths_[s]);
         }
         const auto declared_total = engram_headers_[0].get<std::int32_t>("split.tensors.count");
         std::uint64_t total_tensors = 0;

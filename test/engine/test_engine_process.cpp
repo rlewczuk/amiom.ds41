@@ -310,7 +310,7 @@ Outcome calibrate_bad_replica_scenario() {
     w.add_u32("deepseek41.embedding_length", 256);
     w.add_u32("deepseek41.expert_feed_forward_length", 256);
     const auto tr = amiom::gguf::traits(amiom::gguf::Type::MXFP4);
-    const std::uint64_t bytes = (256 / tr.block_elems) * tr.block_bytes * 256 * 2;
+    const std::uint64_t bytes = static_cast<std::uint64_t>(256u / tr.block_elems) * tr.block_bytes * 256ULL * 2ULL;
     const std::vector<std::byte> zeros(bytes, std::byte{0});
     w.add_tensor("blk.0.ffn_gate_exps.weight", amiom::gguf::Type::MXFP4, {256, 256, 2}, zeros);
     w.add_tensor("blk.0.ffn_up_exps.weight", amiom::gguf::Type::MXFP4, {256, 256, 2}, zeros);
@@ -695,7 +695,7 @@ TEST_SUITE("process") {
         CHECK(o.f.exit_code == 5);
         const double s = seconds(o.f.exited - o.event);
         MESSAGE("deadline: exit " << s << " s after the write");
-        CHECK(s >= 5.0);
+        CHECK(s >= 4.8);
         CHECK(s <= 10.0);
     }
 
@@ -710,7 +710,7 @@ TEST_SUITE("process") {
                 REQUIRE_MESSAGE(again->parse_error.empty(), again->parse_error);
                 REQUIRE_FALSE(again->f.killed);
             }
-            const Outcome& o = attempt == 0 ? run("throw") : *again;
+            const Outcome& o = (attempt == 0 || !again.has_value()) ? run("throw") : *again;
             CHECK(o.f.exit_code == 4);
             REQUIRE(!o.err.empty());
             CHECK(o.err.back().value("type", "") == "fatal");

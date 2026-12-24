@@ -5,6 +5,7 @@
 // expected position, offset and excerpt comes from the test's own texts.
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <cstddef>
@@ -139,7 +140,13 @@ struct Live {
             }
         }
         REQUIRE(e);
+        if (!(e)) {
+            std::abort();
+        }
         REQUIRE(p);
+        if (!(p)) {
+            std::abort();
+        }
         CHECK(h->err().arrival(*e) <= h->out().arrival(*p));
         const auto parsed = amiom::protocol::parse_event(err[*e], amiom::protocol::Mode::strict);
         REQUIRE(std::holds_alternative<amiom::protocol::Event>(parsed));
@@ -221,7 +228,7 @@ std::vector<Item> tool_items(bool system, bool edit) {
     }
     items.push_back({.text = "## Tools\n", .message = tools_message, .kind = "tools"});
     for (int t = 0; t < 40; ++t) {
-        std::string schema = letters(30, static_cast<std::size_t>(t + 2));
+        std::string schema = letters(30, static_cast<std::size_t>(t) + 2u);
         if (edit && t == 5) {
             schema.replace(10, 20, std::string(20, 'Z'));
         }
@@ -481,6 +488,7 @@ TEST_SUITE("cache_break") {
         Live live(with({"prompt_cache.log.break_tokens=0"}));
         const std::string A = letters(1200), G = "The generated reply.";
         std::vector<Item> items;  // A's map: three user messages, so the generated entry's index is 3
+        items.reserve(3);
         for (std::int64_t m = 0; m < 3; ++m) {
             items.push_back({A.substr(static_cast<std::size_t>(m) * 400, 400), false, m, "user"});
         }
@@ -532,6 +540,9 @@ TEST_SUITE("cache_break") {
         CHECK(new_text == dump_text('Z', ""));
         const std::optional<std::string> applied = apply_diff(old_text, read_file(paths[2]));
         REQUIRE(applied);
+        if (!(applied)) {
+            std::abort();
+        }
         CHECK(*applied == new_text);
         CHECK(mode_of(tmp.path("logs")) == 0700);
         CHECK(mode_of(dir) == 0700);
@@ -550,6 +561,7 @@ TEST_SUITE("cache_break") {
         Live live(with({"prompt_cache.log.break_tokens=0", "prompt_cache.log.dir=" + dir}));
         const std::string A = letters(1200), G = "The generated reply.";
         std::vector<Item> items;
+        items.reserve(3);
         for (std::int64_t m = 0; m < 3; ++m) {
             items.push_back({A.substr(static_cast<std::size_t>(m) * 400, 400), false, m, "user"});
         }
@@ -572,6 +584,9 @@ TEST_SUITE("cache_break") {
         CHECK(read_file(paths[1]) == Marked{}.put(B.substr(0, 1205)).mark("break", 1205).put(B.substr(1205)).done());
         const std::optional<std::string> applied = apply_diff(read_file(paths[0]), read_file(paths[2]));
         REQUIRE(applied);
+        if (!(applied)) {
+            std::abort();
+        }
         CHECK(*applied == read_file(paths[1]));
         dump_paths(live.the_break("anon"), dir, "anon");
     }

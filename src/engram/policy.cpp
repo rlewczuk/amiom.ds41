@@ -123,9 +123,9 @@ HashTables from_ple_kvs(const GgufSet& set, const std::array<EngramTableInfo, kE
     if (token_map.empty() || pad_token_id >= token_map.size()) {
         fail(path, "deepseek41.engram.pad_token_id out of range for deepseek41.engram.token_map");
     }
-    if (primes.size() != static_cast<std::size_t>(kEngramLayers * kColumns) ||
-        offsets.size() != static_cast<std::size_t>(kEngramLayers * kColumns) ||
-        mults.size() != static_cast<std::size_t>(kEngramLayers * kMultipliers)) {
+    if (primes.size() != static_cast<std::size_t>(kEngramLayers) * kColumns ||
+        offsets.size() != static_cast<std::size_t>(kEngramLayers) * kColumns ||
+        mults.size() != static_cast<std::size_t>(kEngramLayers) * kMultipliers) {
         fail(path, "unexpected deepseek41.ple.* array lengths");
     }
 

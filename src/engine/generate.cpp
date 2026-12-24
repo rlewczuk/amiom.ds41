@@ -101,7 +101,7 @@ public:
                 .tier = match->tier,
                 .restore_ms = r_.restore_ms};
         }
-        progress(std::move(cache));  // fail() during the prefill reports the prompt length
+        progress(cache);  // fail() during the prefill reports the prompt length
     }
 
     std::optional<Feed> feed() override {
@@ -299,7 +299,7 @@ private:
             .prompt_tokens = r_.prompt_tokens,
             .prefilled = static_cast<std::int64_t>(fed_),
             .session = r_.session,
-            .cache = std::move(cache)}});
+            .cache = cache}});
     }
 
     // prompt: chunks or the short part to feed; prompt_due: all fed, end_prompt next; sample: a row to sample;

@@ -24,6 +24,7 @@ TEST_CASE("pool: allocate fails when live Buffers fill it, and succeeds once one
     Clock clock;
     Store s(test_ns(), config(clock, 3 * charge));
     std::vector<Buffer> live;
+    live.reserve(3);
     for (int i = 0; i < 3; ++i) {
         live.push_back(buffer(s));
     }

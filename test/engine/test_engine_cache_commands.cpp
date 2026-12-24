@@ -7,6 +7,7 @@
 // (Engine::prompt_cache()).
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <chrono>
@@ -127,7 +128,10 @@ void check_shape(const json& v, const json& schema, const std::string& at = "res
         }
         REQUIRE(got == want);  // both sorted (nlohmann's object order)
         for (const auto& [k, x] : schema.items()) {
-            check_shape(v.at(k), x, at + "." + k);
+            std::string child = at;
+            child += '.';
+            child += k;
+            check_shape(v.at(k), x, child);
         }
     }
 }
@@ -462,6 +466,9 @@ TEST_SUITE("cache_commands") {
         for (const std::int32_t end : {512, 1024}) {
             const auto o = c.store().object(pc::ObjectKind::block, chain.at(end));
             REQUIRE(o);
+            if (!(o)) {
+                std::abort();
+            }
             shared += o->object.bytes;
         }
         CHECK(a.at("bytes").at("shared") == shared);
@@ -541,10 +548,16 @@ TEST_SUITE("cache_commands") {
         const pc::Chain chain(c.store().ns(), c.ha);
         const auto own = c.store().object(pc::ObjectKind::block, chain.at(1536));
         REQUIRE(own);
+        if (!(own)) {
+            std::abort();
+        }
         CHECK(own->refs == 0);
         CHECK(std::isfinite(own->unreferenced_since));
         const auto shared = c.store().object(pc::ObjectKind::block, chain.at(1024));
         REQUIRE(shared);
+        if (!(shared)) {
+            std::abort();
+        }
         CHECK(shared->refs == 2);
     }
 
@@ -571,7 +584,8 @@ TEST_SUITE("cache_commands") {
     }
 
     TEST_CASE("Concurrency: commands during a prefill are answered at once; a deleted running Entry comes back") {
-        Cache c({"fake.step_ms=200"});
+        const int step_ms = 200 * std::min(AMIOM_TEST_TIMEOUT_FACTOR, 5);
+        Cache c({"fake.step_ms=" + std::to_string(step_ms)});
         c.generate(prompt_ids(1600), "a", 1);  // one 200 ms step
         const Ids pn = concat(prompt_ids(1100), prompt_ids(700, 3));
         // FakeRecord::steps counts from engine start and is raised before the step's sleep: steps > s0 is inside g's
@@ -598,7 +612,7 @@ TEST_SUITE("cache_commands") {
             const json f = c.wait_final(id);
             CHECK(f.at("finish_reason") == "done");
             MESSAGE(type << " answered in " << ms << " ms, load " << load1());
-            CHECK(ms <= 50);
+            CHECK(ms <= 50 * AMIOM_TEST_TIMEOUT_FACTOR);
             CHECK(of(c.h.out().lines(), "final", "g").empty());
         }
         CHECK(c.h.fake().record().steps == s0 + 1);  // all answered within the prefill step
@@ -627,6 +641,9 @@ TEST_SUITE("cache_commands") {
             scanned = raw.size();
         }
         REQUIRE_MESSAGE(g_final, "g's final not seen within 5 s");
+        if (!(g_final)) {
+            std::abort();
+        }
         REQUIRE(c.h.out().wait_for([&](const Lines& l) {
             return std::all_of(
                 sent.begin(), sent.end(), [&](const std::string& id) { return !of(l, "final", id).empty(); });

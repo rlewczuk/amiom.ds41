@@ -138,7 +138,7 @@ TEST_SUITE("host") {
         CHECK(gl1.a_fp8_off % kMoeMxfp4ScratchAlign == 0u);
         CHECK(gl1.a_scales_off % kMoeMxfp4ScratchAlign == 0u);
         CHECK(gl1.split_k_off % kMoeMxfp4ScratchAlign == 0u);
-        CHECK(gl1.split_k_bytes >= 4u * 256u * sizeof(float));
+        CHECK(gl1.split_k_bytes >= std::size_t{4} * 256u * sizeof(float));
         CHECK(gl1.total_bytes <= gl32.total_bytes);
         CHECK(gl32.split_k_bytes == gl1.split_k_bytes);
 
@@ -182,7 +182,7 @@ TEST_SUITE("host") {
         CHECK(ml64.stage_buf_off % kMoeMxfp4ScratchAlign == 0u);
         CHECK(ml64.up_f32_off > ml64.stage_buf_off);
         CHECK(ml64.up_f32_off % kMoeMxfp4ScratchAlign == 0u);
-        CHECK(ml64.stage_buf_off + 384u * 5120u * sizeof(float) <= ml64.total_bytes);
+        CHECK(ml64.stage_buf_off + std::size_t{384} * 5120u * sizeof(float) <= ml64.total_bytes);
     }
 
     TEST_CASE("repack_adjacent_fp4_to_block_mxfp4 converts adjacent nibbles to GGML split-half block_mxfp4") {
@@ -869,7 +869,7 @@ TEST_SUITE("device") {
                 } else {
                     std::vector<float> has(c.m * s_cols);
                     for (std::size_t i = 0; i < has.size(); ++i) {
-                        has[i] = 0.05f + 0.15f * static_cast<float>(splitmix32(seed * 1000u + i) & 15u);
+                        has[i] = 0.05f + 0.15f * static_cast<float>(splitmix32(std::uint64_t{seed} * 1000u + i) & 15u);
                     }
                     ++seed;
                     const std::vector<double> a_deq = dequant_fp8_fp64(ha, {}, has, c.m, c.k, c.act_block_size);
@@ -1026,7 +1026,7 @@ TEST_SUITE("device") {
                 } else {
                     std::vector<float> has(c.m * s_cols);
                     for (std::size_t i = 0; i < has.size(); ++i) {
-                        has[i] = 0.05f + 0.15f * static_cast<float>(splitmix32(seed * 1000u + i) & 15u);
+                        has[i] = 0.05f + 0.15f * static_cast<float>(splitmix32(std::uint64_t{seed} * 1000u + i) & 15u);
                     }
                     ++seed;
                     const std::vector<double> a_deq = dequant_fp8_fp64(ha, {}, has, c.m, c.k, c.act_block_size);
@@ -1051,7 +1051,7 @@ TEST_SUITE("device") {
 
             const amiom::Tensor xk0 = amiom::create_device_tensor(Shape{4, 0}, DataType::BF16, dev);
             const amiom::Tensor wk0 = amiom::create_device_tensor(Shape{16, 0}, DataType::MXFP4, dev);
-            std::vector<float> init_vals(4u * 16u, 9.0f);
+            std::vector<float> init_vals(std::size_t{4} * 16u, 9.0f);
             amiom::Tensor ok0 =
                 amiom::Tensor::from_vector(std::span<const float>{init_vals}, Shape{4, 16}, DataType::F32, dev);
             amiom::ops::mxfp4_gemm(xk0, wk0, ok0);
@@ -1221,9 +1221,12 @@ TEST_SUITE("device") {
                     // Force row 1 (when m >= 3) to all -1 skipped, row 0 to include a duplicate + a skip,
                     // and bias some picks to expert 0 to trigger >16 WMMA buckets on larger M.
                     std::int32_t eid = static_cast<std::int32_t>(r % eff_e);
-                    if (m >= 3u && tok == 1u) {
+                    if ((r & 15u) == 0u) {
                         eid = -1;
-                    } else if (tok == 0u && top_k >= 3u && s == 0u) {
+                    } else if ((r & 3u) == 0u) {
+                        eid = 0;  // hot expert
+                    }
+                    if ((m >= 3u && tok == 1u) || (tok == 0u && top_k >= 3u && s == 0u)) {
                         eid = -1;
                     } else if (tok == 0u && top_k >= 3u && (s == 1u || s == 2u)) {
                         eid = 0;  // duplicate expert ID
@@ -1231,10 +1234,6 @@ TEST_SUITE("device") {
                         // Span all 256-expert chunks (including final partial chunk) to exercise s_carry propagation.
                         constexpr std::size_t kChunkTargets[4] = {1u, 256u, 513u, 1024u};
                         eid = static_cast<std::int32_t>(std::min(kChunkTargets[s], eff_e - 1u));
-                    } else if ((r & 15u) == 0u) {
-                        eid = -1;
-                    } else if ((r & 3u) == 0u) {
-                        eid = 0;  // hot expert
                     }
                     hids[tok * top_k + s] = eid;
                     const float wv = 0.1f + 0.15f * static_cast<float>((r >> 8) & 7u);

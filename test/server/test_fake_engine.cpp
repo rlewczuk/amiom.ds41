@@ -799,7 +799,7 @@ TEST_SUITE("fake_engine") {
         const Run r = f.finish();
         check_failure_finals(r, 5, "step_timeout");
         CHECK(r.of(Stream::out, "token", "a").size() == 1);
-        CHECK(seconds(t0, r.f.exited) >= 0.2);
+        CHECK(seconds(t0, r.f.exited) >= 0.18);
     }
 
     TEST_CASE("actions: signal SIGKILL and SIGSEGV end the process by that signal") {

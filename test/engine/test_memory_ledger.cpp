@@ -705,7 +705,9 @@ TEST_SUITE("memory") {
         CHECK(vram_promotion_spare_bytes(4, 40, {}) == 0);
         CHECK(vram_promotion_spare_bytes(0, 40, {kMxfp4Slot}) == 0);
         CHECK(vram_promotion_spare_bytes(4, 0, {kMxfp4Slot}) == 0);
-        CHECK(vram_promotion_spare_bytes(4, 40, std::vector<std::uint64_t>(40 * 384, kMxfp4Slot)) == 160 * kMxfp4Slot);
+        CHECK(
+            vram_promotion_spare_bytes(4, 40, std::vector<std::uint64_t>(std::size_t{40} * 384, kMxfp4Slot)) ==
+            160 * kMxfp4Slot);
         CHECK(vram_promotion_spare_bytes(4, 40, {kA, kG, kC}) == 160 * kG);
         CHECK(
             vram_promotion_spare_bytes(4, 40, {std::numeric_limits<std::uint64_t>::max()}) ==

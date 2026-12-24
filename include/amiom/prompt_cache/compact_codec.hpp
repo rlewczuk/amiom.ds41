@@ -89,7 +89,7 @@ struct EngramLookback {
     std::uint8_t tail_len = 0;
 };
 
-enum CompactPointFlags : std::uint32_t {
+enum CompactPointFlags : std::uint8_t {
     kFlagNone = 0,
     kFlagHasCarry = 1u << 0,
     kFlagHasDsparkTaps = 1u << 1,

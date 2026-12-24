@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <cstdint>
 #include <limits>
@@ -126,9 +127,14 @@ TEST_SUITE("host") {
         {
             ScopedCpuKernel cpu_guard(Type::IQ2_S, KernelBinding{.impl = &dummy_cpu, .abi_tag = 10, .backend = "avx2"});
             CHECK(reg.cpu_kernel(Type::IQ2_S).has_value());
-            CHECK(reg.cpu_kernel(Type::IQ2_S)->impl == &dummy_cpu);
-            CHECK(reg.cpu_kernel(Type::IQ2_S)->abi_tag == 10);
-            CHECK(reg.cpu_kernel(Type::IQ2_S)->backend == "avx2");
+            const auto cpu_k = reg.cpu_kernel(Type::IQ2_S);
+            REQUIRE(cpu_k.has_value());
+            if (!cpu_k) {
+                std::abort();
+            }
+            CHECK(cpu_k->impl == &dummy_cpu);
+            CHECK(cpu_k->abi_tag == 10);
+            CHECK(cpu_k->backend == "avx2");
             CHECK((reg.capabilities(Type::IQ2_S) & QuantCapability::kHasCpuKernel) != 0);
             CHECK((reg.capabilities(Type::IQ2_S) & QuantCapability::kHasGpuKernel) == 0);
 
@@ -142,7 +148,12 @@ TEST_SUITE("host") {
                 ScopedGpuKernel gpu_guard(
                     Type::IQ2_S, KernelBinding{.impl = &dummy_gpu, .abi_tag = 20, .backend = "gfx1201"});
                 CHECK(reg.gpu_kernel(Type::IQ2_S).has_value());
-                CHECK(reg.gpu_kernel(Type::IQ2_S)->impl == &dummy_gpu);
+                const auto gpu_k = reg.gpu_kernel(Type::IQ2_S);
+                REQUIRE(gpu_k.has_value());
+                if (!gpu_k) {
+                    std::abort();
+                }
+                CHECK(gpu_k->impl == &dummy_gpu);
                 CHECK((reg.capabilities(Type::IQ2_S) & QuantCapability::kHasCpuKernel) != 0);
                 CHECK((reg.capabilities(Type::IQ2_S) & QuantCapability::kHasGpuKernel) != 0);
                 CHECK_THROWS_AS(
@@ -172,6 +183,7 @@ TEST_SUITE("host") {
         CHECK_THROWS_AS(reg.register_descriptor(reg.require(Type::MXFP4)), std::logic_error);
 
         const QuantFormatDescriptor bad_geom{
+            // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange) -- intentional invalid GGUF type test
             .gguf_type = static_cast<Type>(777U),
             .dtype = DataType::MXFP4,
             .name = "BAD_MXFP4",
@@ -185,6 +197,7 @@ TEST_SUITE("host") {
         // Dynamically registered descriptor with a DataType not in static dtype_to_gguf() must be found via
         // find(DataType).
         const auto& f8_info = amiom::dtype_info(DataType::F8_E4M3);
+        // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange) -- intentional custom GGUF type test
         const auto custom_type = static_cast<Type>(778U);
         const QuantFormatDescriptor f8_desc{
             .gguf_type = custom_type,
@@ -198,9 +211,15 @@ TEST_SUITE("host") {
         reg.register_descriptor(f8_desc);
         const auto by_gguf = reg.find(custom_type);
         REQUIRE(by_gguf.has_value());
+        if (!(by_gguf)) {
+            std::abort();
+        }
         CHECK(by_gguf->name == "CUSTOM_F8_E4M3");
         const auto by_dtype = reg.find(DataType::F8_E4M3);
         REQUIRE(by_dtype.has_value());
+        if (!(by_dtype)) {
+            std::abort();
+        }
         CHECK(by_dtype->gguf_type == custom_type);
         CHECK(by_dtype->name == "CUSTOM_F8_E4M3");
     }

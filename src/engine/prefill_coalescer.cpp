@@ -52,7 +52,7 @@ std::int64_t matched_prefix_tokens(
 
 }  // namespace
 
-PrefillCoalescer::Impl::Impl(CoalesceConfig config) : cfg(config) {
+PrefillCoalescer::Impl::Impl(const CoalesceConfig& config) : cfg(config) {
     if (cfg.block_tokens <= 0) {
         throw std::invalid_argument(
             "PrefillCoalescer: block_tokens must be positive, got " + std::to_string(cfg.block_tokens));

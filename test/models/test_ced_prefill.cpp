@@ -556,8 +556,8 @@ amiom::Tensor make_det_bf16_tensor(amiom::Shape shape, float scale, int seed, am
     const std::size_t n = shape.numel();
     std::vector<std::uint16_t> host(n);
     for (std::size_t i = 0u; i < n; ++i) {
-        const std::uint32_t h =
-            static_cast<std::uint32_t>((i * 2654435761u) ^ (static_cast<std::uint32_t>(seed) * 2246822519u));
+        const std::uint32_t h = static_cast<std::uint32_t>(
+            (i * 2654435761ULL) ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(seed)) * 2246822519ULL));
         const float v = (static_cast<float>(h & 0xFFFFu) / 32768.0f - 1.0f) * scale;
         host[i] = amiom::BFloat16::from_float_rne(v).bits;
     }
@@ -699,7 +699,8 @@ amiom::model::BackboneWeights make_synthetic_40l_weights(amiom::Device& dev) {
             .matrix_dtypes = {amiom::DataType::MXFP4, amiom::DataType::MXFP4, amiom::DataType::MXFP4},
             .matrix_slice_bytes = {exp_w1_bytes.size() / E, exp_w3_bytes.size() / E, exp_w2_bytes.size() / E},
         });
-    bw.expert_slots.map.resize(static_cast<std::size_t>(args.n_layers * args.n_routed_experts));
+    bw.expert_slots.map.resize(
+        static_cast<std::size_t>(args.n_layers) * static_cast<std::size_t>(args.n_routed_experts));
     bw.expert_slots.pools.resize(1);
     bw.expert_slots.pools[0].resize(static_cast<std::size_t>(args.n_layers));
     for (int l = 0; l < args.n_layers; ++l) {
@@ -709,8 +710,9 @@ amiom::model::BackboneWeights make_synthetic_40l_weights(amiom::Device& dev) {
         pool.w2 = exp_w2;
         pool.expert_ids = {0, 1, 2, 3};
         for (int e = 0; e < args.n_routed_experts; ++e) {
-            bw.expert_slots.map[static_cast<std::size_t>(l * args.n_routed_experts + e)] =
-                amiom::model::ExpertSlot{.rank = 0, .slot = e};
+            bw.expert_slots.map
+                [static_cast<std::size_t>(l) * static_cast<std::size_t>(args.n_routed_experts) +
+                 static_cast<std::size_t>(e)] = amiom::model::ExpertSlot{.rank = 0, .slot = e};
         }
     }
     return bw;
@@ -1349,6 +1351,9 @@ TEST_SUITE("device") {
         CHECK(stats.skip_phase_ms > 0.0);
         CHECK(stats.tail_phase_ms > 0.0);
         REQUIRE(argmax_ids.size() == 1u);
+        if (argmax_ids.empty()) {
+            return;
+        }
         CHECK(argmax_ids[0] >= 0);
         CHECK(argmax_ids[0] < bw.args.vocab_size);
 

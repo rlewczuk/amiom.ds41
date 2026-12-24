@@ -97,6 +97,7 @@ public:
 
     [[nodiscard]] const MultiSessionSchedulerConfig& config() const noexcept;
     [[nodiscard]] std::int64_t kv_stride() const noexcept;
+    // cppcheck-suppress returnByReference
     [[nodiscard]] KvEnvelope envelope() const;
     [[nodiscard]] std::optional<std::int32_t> admit(
         std::uint64_t request_id,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <atomic>
@@ -79,6 +80,9 @@ Hold publish_test_hold(Store& store, std::span<const std::int32_t> tokens, std::
             (existing->object.tiers & amiom::prompt_cache::tier_bit(amiom::prompt_cache::Tier::host)) == 0) {
             auto buf = store.allocate(64);
             REQUIRE(buf.has_value());
+            if (!(buf)) {
+                std::abort();
+            }
             objs.push_back({.kind = ObjectKind::block, .position = p, .payload = std::move(*buf)});
         }
     }
@@ -86,6 +90,9 @@ Hold publish_test_hold(Store& store, std::span<const std::int32_t> tokens, std::
         !existing || (existing->object.tiers & amiom::prompt_cache::tier_bit(amiom::prompt_cache::Tier::host)) == 0) {
         auto buf = store.allocate(64);
         REQUIRE(buf.has_value());
+        if (!(buf)) {
+            std::abort();
+        }
         objs.push_back({.kind = ObjectKind::point, .position = pos, .payload = std::move(*buf)});
     }
     Hold h = store.publish_pinned(chain, pos, std::move(objs));
@@ -697,6 +704,9 @@ TEST_SUITE("host") {
             const auto adm =
                 sched.admit_with_coalescing(req_ids[static_cast<std::size_t>(i)], prompts[static_cast<std::size_t>(i)]);
             REQUIRE(adm.has_value());
+            if (!(adm)) {
+                std::abort();
+            }
             sessions[static_cast<std::size_t>(i)] = adm->session;
             backend->reset(adm->session);
             if (i == 0) {
@@ -884,9 +894,15 @@ TEST_SUITE("host") {
                 .id = "noise-" + std::to_string(wave), .chain = &uc, .prompt_tokens = 1024, .kv_tokens = 1024};
             auto b0 = cache.store()->allocate(pol->rows_bytes(0, 512));
             REQUIRE(b0.has_value());
+            if (!(b0)) {
+                std::abort();
+            }
             t.objects.push_back({.kind = ObjectKind::block, .position = 512, .payload = std::move(*b0)});
             auto b1 = cache.store()->allocate(pol->rows_bytes(512, 1024));
             REQUIRE(b1.has_value());
+            if (!(b1)) {
+                std::abort();
+            }
             t.objects.push_back({.kind = ObjectKind::block, .position = 1024, .payload = std::move(*b1)});
             cache.store()->commit(std::move(t));
         }
@@ -905,14 +921,28 @@ TEST_SUITE("host") {
             coal.ack_attach(2);
         }
         CHECK(coal.stats().active_holds == 1);
-        CHECK(cache.store()->object(ObjectKind::point, chain.at(1024))->pinned);
+        const auto obj_p1024 = cache.store()->object(ObjectKind::point, chain.at(1024));
+        REQUIRE(obj_p1024.has_value());
+        if (!obj_p1024) {
+            std::abort();
+        }
+        CHECK(obj_p1024->pinned);
 
         // Follower 3 cancels -> last Hold drops, active_holds == 0, objects unpin and become evictable.
         coal.cancel(3);
         CHECK(coal.stats().active_holds == 0);
-        CHECK_FALSE(cache.store()->object(ObjectKind::block, chain.at(512))->pinned);
-        CHECK_FALSE(cache.store()->object(ObjectKind::block, chain.at(1024))->pinned);
-        CHECK_FALSE(cache.store()->object(ObjectKind::point, chain.at(1024))->pinned);
+        const auto obj_b512 = cache.store()->object(ObjectKind::block, chain.at(512));
+        const auto obj_b1024 = cache.store()->object(ObjectKind::block, chain.at(1024));
+        const auto obj_p1024_b = cache.store()->object(ObjectKind::point, chain.at(1024));
+        REQUIRE(obj_b512.has_value());
+        REQUIRE(obj_b1024.has_value());
+        REQUIRE(obj_p1024_b.has_value());
+        if (!obj_b512 || !obj_b1024 || !obj_p1024_b) {
+            std::abort();
+        }
+        CHECK_FALSE(obj_b512->pinned);
+        CHECK_FALSE(obj_b1024->pinned);
+        CHECK_FALSE(obj_p1024_b->pinned);
 
         // Allocating tight_bytes worth of buffers now evicts the previously pinned blocks + point.
         std::vector<amiom::prompt_cache::Buffer> pressure;
@@ -1018,6 +1048,9 @@ TEST_SUITE("host") {
             const auto adm =
                 sched.admit_with_coalescing(req_ids[static_cast<std::size_t>(i)], prompts[static_cast<std::size_t>(i)]);
             REQUIRE(adm.has_value());
+            if (!(adm)) {
+                std::abort();
+            }
             REQUIRE(adm->session == i);
             backend->reset(i);
         }
@@ -1194,6 +1227,9 @@ TEST_SUITE("host") {
         {
             auto b0 = cache.store()->allocate(pol->rows_bytes(0, 512));
             REQUIRE(b0.has_value());
+            if (!(b0)) {
+                std::abort();
+            }
             backend.read_rows(0, 0, 512, b0->span());
             amiom::prompt_cache::Turn t0{
                 .id = "seed-prefix", .chain = &chain, .prompt_tokens = 1024, .kv_tokens = 1024};
@@ -1209,15 +1245,28 @@ TEST_SUITE("host") {
             amiom::prompt_cache::Turn tn{.id = "filler", .chain = &nc, .prompt_tokens = 1024, .kv_tokens = 1024};
             auto nb0 = cache.store()->allocate(pol->rows_bytes(0, 512));
             REQUIRE(nb0.has_value());
+            if (!(nb0)) {
+                std::abort();
+            }
             tn.objects.push_back({.kind = ObjectKind::block, .position = 512, .payload = std::move(*nb0)});
             auto np = cache.store()->allocate(pol->point_bytes(1024));
             REQUIRE(np.has_value());
+            if (!(np)) {
+                std::abort();
+            }
             tn.points.push_back({.position = 1024, .kind = amiom::prompt_cache::PointKind::prompt_end});
             tn.objects.push_back({.kind = ObjectKind::point, .position = 1024, .payload = std::move(*np)});
             cache.store()->commit(std::move(tn));
         }
         REQUIRE(cache.store()->object(ObjectKind::block, chain.at(512)).has_value());
-        REQUIRE_FALSE(cache.store()->object(ObjectKind::block, chain.at(512))->pinned);
+        {
+            const auto obj_b512_c = cache.store()->object(ObjectKind::block, chain.at(512));
+            REQUIRE(obj_b512_c.has_value());
+            if (!obj_b512_c) {
+                std::abort();
+            }
+            REQUIRE_FALSE(obj_b512_c->pinned);
+        }
 
         // Publishing 1024 must survive self-eviction of the old unpinned block@512 and return a full host Hold.
         Hold h = cache.publish_shared_prefix(backend, 0, prompt, 1024);
@@ -1265,12 +1314,21 @@ TEST_SUITE("host") {
         std::vector<NewObject> objs;
         auto b256 = bad_store.allocate(64);
         REQUIRE(b256.has_value());
+        if (!(b256)) {
+            std::abort();
+        }
         objs.push_back({.kind = ObjectKind::block, .position = 256, .payload = std::move(*b256)});
         auto b512 = bad_store.allocate(pol->rows_bytes(0, 512));
         REQUIRE(b512.has_value());
+        if (!(b512)) {
+            std::abort();
+        }
         objs.push_back({.kind = ObjectKind::block, .position = 512, .payload = std::move(*b512)});
         auto p512 = bad_store.allocate(pol->point_bytes(512));
         REQUIRE(p512.has_value());
+        if (!(p512)) {
+            std::abort();
+        }
         objs.push_back({.kind = ObjectKind::point, .position = 512, .payload = std::move(*p512)});
         Hold bad_hold = bad_store.publish_pinned(bad_chain, 512, std::move(objs));
         REQUIRE_FALSE(bad_hold.empty());
@@ -1307,6 +1365,9 @@ TEST_SUITE("host") {
 
         const auto adm_l = sched.admit_with_coalescing(1, base);
         REQUIRE(adm_l.has_value());
+        if (!(adm_l)) {
+            std::abort();
+        }
         REQUIRE(adm_l->decision.role == CoalesceRole::leader);
 
         // Without followers, full 2048-token chunk is scheduled.
@@ -1319,7 +1380,13 @@ TEST_SUITE("host") {
         const auto adm_f2 = sched.admit_with_coalescing(2, f_2048);
         const auto adm_f1 = sched.admit_with_coalescing(3, f_1024);
         REQUIRE(adm_f2.has_value());
+        if (!(adm_f2)) {
+            std::abort();
+        }
         REQUIRE(adm_f1.has_value());
+        if (!(adm_f1)) {
+            std::abort();
+        }
         REQUIRE(adm_f2->decision.shared_prefix_tokens == 2048);
         REQUIRE(adm_f1->decision.shared_prefix_tokens == 1024);
 
@@ -1474,6 +1541,7 @@ void copy_session_kv_prefix(KvCache& kv, int src_s, int dst_s, std::int64_t pref
 TEST_SUITE("device") {
     // Note: first HIP device init in a process triggers ~61 MiB one-time ROCm COMGR fatbin extraction in $TMPDIR
     // (0 B written by the test itself; within the 8-64 MiB per-case band).
+    // Disk writes (~61 MiB): ROCm libamd_comgr fatbin/JIT temp files in $TMPDIR on first hipBLASLt/rocBLAS init.
     TEST_CASE(
         "device_prefill_coalescing: >= 1.8x wall-time speedup, exact BF16 logit parity, and live leader-cancel "
         "recovery") {
@@ -1518,8 +1586,8 @@ TEST_SUITE("device") {
         }
         for (int r = 0; r < 4; ++r) {
             for (std::int64_t i = kShared; i < kPromptLen; ++i) {
-                prompts[static_cast<std::size_t>(r)][static_cast<std::size_t>(i)] =
-                    static_cast<std::int32_t>(((r + 1) * 31 + (i - kShared) * 13 + 7) % bw.args.vocab_size);
+                prompts[static_cast<std::size_t>(r)][static_cast<std::size_t>(i)] = static_cast<std::int32_t>(
+                    (static_cast<std::size_t>(r + 1) * 31u + (i - kShared) * 13u + 7u) % bw.args.vocab_size);
             }
         }
 
@@ -1562,7 +1630,7 @@ TEST_SUITE("device") {
             MultiSessionRunner runner(sched, graph_runner, kv);
             for (int r = 0; r < 4; ++r) {
                 runner.reset_session(r);
-                const auto s = sched.admit(static_cast<std::uint64_t>(r + 1), kPromptLen, 0);
+                const auto s = sched.admit(static_cast<std::uint64_t>(r) + 1u, kPromptLen, 0);
                 REQUIRE(s.has_value());
                 REQUIRE(*s == r);
             }
@@ -1608,6 +1676,9 @@ TEST_SUITE("device") {
                 const auto adm = sched.admit_with_coalescing(
                     req_ids[static_cast<std::size_t>(r)], prompts[static_cast<std::size_t>(r)]);
                 REQUIRE(adm.has_value());
+                if (!(adm)) {
+                    std::abort();
+                }
                 REQUIRE(adm->session == r);
                 if (r == 0) {
                     CHECK(adm->decision.role == CoalesceRole::leader);
@@ -1689,6 +1760,9 @@ TEST_SUITE("device") {
                 const auto adm = sched.admit_with_coalescing(
                     req_ids[static_cast<std::size_t>(r)], prompts[static_cast<std::size_t>(r)]);
                 REQUIRE(adm.has_value());
+                if (!(adm)) {
+                    std::abort();
+                }
                 REQUIRE(adm->session == r);
             }
 

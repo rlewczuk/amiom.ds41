@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <array>
@@ -775,10 +776,16 @@ TEST_SUITE("host") {
         for (const DataType dt : kBuiltins) {
             const auto gguf_dt = amiom::dtype_to_gguf(dt);
             REQUIRE(gguf_dt.has_value());
+            if (!(gguf_dt)) {
+                std::abort();
+            }
             CHECK((reg.capabilities(*gguf_dt) & QuantCapability::kHasGpuKernel) != 0u);
 
             const auto binding = reg.gpu_kernel(*gguf_dt);
             REQUIRE(binding.has_value());
+            if (!(binding)) {
+                std::abort();
+            }
             CHECK(binding->abi_tag == kGpuQuantKernelAbiTag);
             CHECK(binding->backend == "hip_gfx1201");
 
@@ -1067,7 +1074,7 @@ TEST_SUITE("host") {
         // Previously sub_scratch reserved 2 * 12288 * 5120 * 4 B = 480 MiB for non-fused w2 (total ~894.15 MiB).
         // With fused_workspace_bytes only queried for fused w1/w3 (inter_dim=2304 -> 216 MiB), total drops by 264 MiB
         // to ~630.15 MiB (well below 632 MiB and >= 220 MiB below the 894 MiB baseline).
-        constexpr std::size_t kMiB = 1024u * 1024u;
+        constexpr std::size_t kMiB = std::size_t{1024} * 1024u;
         const std::size_t iq3_ws =
             moe_ggml_workspace_bytes(DataType::IQ3_XXS, DataType::IQ3_XXS, DataType::IQ3_XXS, 2048, 6, 5120, 2304, 1);
         CHECK(iq3_ws <= 632u * kMiB);
@@ -1653,6 +1660,7 @@ TEST_SUITE("device") {
 
             // Verify a deterministic subset covering head, strided middle, and tail tokens against fp64 reference.
             std::vector<std::size_t> check_toks;
+            check_toks.reserve(8u + kM / 64u + 8u);
             for (std::size_t t = 0u; t < 8u; ++t) {
                 check_toks.push_back(t);
             }

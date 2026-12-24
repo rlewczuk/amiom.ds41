@@ -392,11 +392,15 @@ void dispatch_index_topk(
     amiom::detail::ScopedDevice guard(scores.device().ordinal());
 
     if (v.use_split_k) {
-        const auto raw_addr = reinterpret_cast<std::uintptr_t>(scratch->data());
-        constexpr auto kAlignMask = static_cast<std::uintptr_t>(detail::kTopkScratchAlign - 1u);
-        const std::uintptr_t aligned_addr = (raw_addr + kAlignMask) & ~kAlignMask;
-        auto* cand_buf = reinterpret_cast<std::uint64_t*>(aligned_addr);
-        auto* counts_buf = reinterpret_cast<std::uint32_t*>(aligned_addr + v.plan.counts_offset);
+        if (scratch == nullptr) {
+            throw std::invalid_argument("amiom::ops::index_topk: split-K requires a non-null scratch tensor");
+        }
+        auto* raw_bytes = static_cast<std::byte*>(scratch->data());
+        const std::size_t rem = reinterpret_cast<std::uintptr_t>(raw_bytes) % detail::kTopkScratchAlign;
+        const std::size_t pad = (rem == 0u) ? 0u : (detail::kTopkScratchAlign - rem);
+        auto* aligned = raw_bytes + pad;
+        auto* cand_buf = reinterpret_cast<std::uint64_t*>(aligned);
+        auto* counts_buf = reinterpret_cast<std::uint32_t*>(aligned + v.plan.counts_offset);
 
         detail::launch_index_topk_split_k_kernels(
             scores.data(),

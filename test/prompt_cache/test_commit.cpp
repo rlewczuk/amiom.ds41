@@ -11,6 +11,7 @@ namespace {
 
 std::vector<std::int32_t> positions(const EntryInfo& e) {
     std::vector<std::int32_t> out;
+    out.reserve(e.entry.points.size());
     for (const PointRef& p : e.entry.points) {
         out.push_back(p.position);
     }
@@ -30,6 +31,9 @@ TEST_CASE("commit: an Entry records its chain, Blocks, points and turn") {
     CHECK(out.expires_at == std::numeric_limits<double>::infinity());
     const auto e = s.entry("a");
     REQUIRE(e);
+    if (!(e)) {
+        std::abort();
+    }
     CHECK(e->entry.tokens == ids(40));
     CHECK(e->entry.kv_tokens == 40);
     CHECK(e->entry.created == clock.t);
@@ -59,6 +63,9 @@ TEST_CASE("commit: a moved head drops the old points past the common prefix") {
     CHECK(out.dropped_tokens == 40 - 25);
     const auto e = s.entry("a");
     REQUIRE(e);
+    if (!(e)) {
+        std::abort();
+    }
     CHECK(positions(*e) == std::vector<std::int32_t>{20, 39});
     REQUIRE(e->entry.turns.size() == 2);
     CHECK(e->entry.turns[1].matched == 25);
@@ -67,8 +74,9 @@ TEST_CASE("commit: a moved head drops the old points past the common prefix") {
     CHECK(s.referrers(ObjectKind::block, first.at(32)).empty());
     CHECK(s.referrers(ObjectKind::point, first.at(37)).empty());
     CHECK(s.referrers(ObjectKind::block, first.at(24)) == std::vector<std::string>{"a"});
-    CHECK(std::isnan(s.object(ObjectKind::block, first.at(24))->unreferenced_since));
-    CHECK(s.object(ObjectKind::block, first.at(32))->unreferenced_since == clock.t);
+    CHECK(
+        std::isnan(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, first.at(24))).unreferenced_since));
+    CHECK(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, first.at(32))).unreferenced_since == clock.t);
 }
 
 TEST_CASE("commit: a Block committed twice is stored once and the second charge released") {
@@ -83,7 +91,7 @@ TEST_CASE("commit: a Block committed twice is stored once and the second charge 
     CHECK(s.stats().used_bytes[0] == used);
     CHECK(s.stats().blocks[0] == 5);
     CHECK(s.referrers(ObjectKind::block, c.at(8)) == std::vector<std::string>{"a", "b"});
-    CHECK(s.entry("a")->tiers[0].shared == 6 * payload);
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry("a")).tiers[0].shared == 6 * payload);
     CHECK(s.objects(Tier::host).size() == 6);
     CHECK(s.objects(Tier::host).front().refs == 2);
 }
@@ -94,9 +102,9 @@ TEST_CASE("commit: a Block saved later joins every chain that names it") {
     const Chain c(test_ns(), ids(16));
     Turn t{.id = "a", .chain = &c, .prompt_tokens = 16, .kv_tokens = 16};
     s.commit(std::move(t));
-    CHECK(s.entry("a")->block_tiers == std::vector<Tiers>{0, 0});
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry("a")).block_tiers == std::vector<Tiers>{0, 0});
     save(s, c, "b", {});
-    CHECK(s.entry("a")->block_tiers == std::vector<Tiers>(2, tier_bit(Tier::host)));
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry("a")).block_tiers == std::vector<Tiers>(2, tier_bit(Tier::host)));
     CHECK(s.referrers(ObjectKind::block, c.at(16)) == std::vector<std::string>{"a", "b"});
 }
 
@@ -151,14 +159,14 @@ TEST_CASE("commit: an anonymous Turn continues the Entry whose last prompt prefi
     const Chain c1(test_ns(), user1);
     const Committed a = save(s, c1, "", {16}, -1, "g");
     CHECK(a.id == "~" + c1.at(16).hex());
-    CHECK(s.entry(a.id)->entry.anonymous());
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry(a.id)).entry.anonymous());
 
     // The next turn of that Conversation: its prompt extends the first one.
     const Chain c2(test_ns(), concat(user1, ids(8, 200)));
     const Committed a2 = save(s, c2, "", {24}, -1, "g");
     CHECK(a2.id == a.id);
     CHECK(a2.dropped_tokens == 0);
-    CHECK(s.entry(a.id)->entry.turns.size() == 2);
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry(a.id)).entry.turns.size() == 2);
 
     // Another Conversation sharing only the system prompt (one Block) is a new Entry.
     const Chain other(test_ns(), concat(system, ids(8, 300)));
@@ -189,8 +197,8 @@ TEST_CASE("commit: an anonymous Turn whose prompt id is taken creates its own En
     CHECK(b.dropped_tokens == 0);
     CHECK(s.stats().entries == 2);
     REQUIRE(s.entry(a.id));
-    CHECK(s.entry(a.id)->entry.tokens.size() == 32);  // A keeps its Q turn
-    CHECK(s.entry(a.id)->entry.turns.size() == 2);
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry(a.id)).entry.tokens.size() == 32);  // A keeps its Q turn
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry(a.id)).entry.turns.size() == 2);
     CHECK(s.referrers(ObjectKind::block, longer.at(32)) == std::vector<std::string>{a.id});
 
     // The same prompt in group h: an Entry of h, not g's moved back.
@@ -200,9 +208,9 @@ TEST_CASE("commit: an anonymous Turn whose prompt id is taken creates its own En
     CHECK(h.id.size() == 33);
     CHECK(s.stats().entries == 3);
     CHECK(s.stats().groups == 2);
-    CHECK(s.entry(h.id)->entry.group == "h");
-    CHECK(s.entry(a.id)->entry.group == "g");
-    CHECK(s.entry(a.id)->entry.tokens.size() == 32);
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry(h.id)).entry.group == "h");
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry(a.id)).entry.group == "g");
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry(a.id)).entry.tokens.size() == 32);
 
     // Each continues as its own Entry.
     const Chain h2(test_ns(), concat(p, ids(8, 500)));
@@ -231,6 +239,9 @@ TEST_CASE("commit: a ninth anonymous Entry in a group removes its least recently
     // Its objects stay, unreferenced (the orphan rule decides).
     const auto orphan = s.object(ObjectKind::block, chains[1].at(8));
     REQUIRE(orphan);
+    if (!(orphan)) {
+        std::abort();
+    }
     CHECK(orphan->refs == 0);
     CHECK(orphan->unreferenced_since == clock.t);
 }

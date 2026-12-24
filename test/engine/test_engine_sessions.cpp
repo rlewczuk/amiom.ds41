@@ -331,6 +331,7 @@ TEST_SUITE("sessions") {
     TEST_CASE("running cap: sessions 2 + 2 extra sets, 6 requests at once; at most 2 sets a step, sets 0-3 used") {
         const std::vector<std::string> sets{"sessions=2", "prompt_cache.device.sessions=2", "fake.eos_after=8"};
         std::vector<json> requests;
+        requests.reserve(6);
         for (std::size_t k = 0; k < 6; ++k) {
             requests.push_back(numbered(k, 40 + k * 52, 64));
         }
@@ -449,7 +450,9 @@ TEST_SUITE("sessions") {
             g["tokens"] = sequence(5000, 1);
             serve(h, {g});
             std::vector<std::size_t> lengths;
-            for (const auto& c : h.fake().record().chunks) {
+            const auto rec = h.fake().record();
+            lengths.reserve(rec.chunks.size());
+            for (const auto& c : rec.chunks) {
                 lengths.push_back(c.length);
             }
             return lengths;

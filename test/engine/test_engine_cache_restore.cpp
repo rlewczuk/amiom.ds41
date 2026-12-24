@@ -6,6 +6,7 @@
 // independent FakeBackend fed the same ids.
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <atomic>
@@ -579,6 +580,9 @@ TEST_SUITE("cache_restore") {
             const pc::Chain c(store->ns(), head);
             auto bad = store->allocate(16);
             REQUIRE(bad);
+            if (!(bad)) {
+                std::abort();
+            }
             pc::Turn t{.id = "bad", .chain = &c, .history_end = 1540, .prompt_tokens = 1540, .kv_tokens = 1540};
             t.points.push_back({.position = 1530, .kind = pc::PointKind::prompt_end});
             t.objects.push_back({.kind = pc::ObjectKind::point, .position = 1530, .payload = std::move(*bad)});

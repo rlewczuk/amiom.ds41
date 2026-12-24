@@ -6,6 +6,7 @@
 // bit-identically onto ranks 0..3. Run with scripts/device-run --all-gpus --ram.
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <array>
@@ -271,7 +272,7 @@ TEST_SUITE("model") {
             std::map<std::int32_t, int> by_slot;  // scheduler Session -> test Session
             for (const int s : sessions) {
                 const auto slot = sched.admit(
-                    static_cast<std::uint64_t>(s + 1),
+                    static_cast<std::uint64_t>(s) + 1u,
                     static_cast<std::int64_t>(prompts[static_cast<std::size_t>(s)].size()));
                 REQUIRE(slot.has_value());
                 msr.reset_session(*slot);
@@ -394,7 +395,13 @@ TEST_SUITE("model") {
         auto block = store->allocate(kBlockBytes);
         auto point = store->allocate(pc::restore_point_bytes(spec, R, false));
         REQUIRE(block);
+        if (!(block)) {
+            std::abort();
+        }
         REQUIRE(point);
+        if (!(point)) {
+            std::abort();
+        }
         CHECK(point->size() <= 7'088'373u);  // 6.76 MiB
         REQUIRE(io.capture_block(0, 512, *block));
         amiom::engram::SessionHasherState eng{};

@@ -504,6 +504,7 @@ TEST_SUITE("device") {
         }
     }
 
+    // Disk writes (~36 MiB): ROCm libamd_comgr fatbin/JIT temp files in $TMPDIR on first BF16 hipBLASLt/rocBLAS init.
     TEST_CASE("amiom::ops::matmul matches fp64 reference across shapes for BF16") {
         amiom::Device dev(0);
         for (const MatmulCase& mc : default_matmul_cases()) {
@@ -511,6 +512,7 @@ TEST_SUITE("device") {
         }
     }
 
+    // Disk writes (~32 MiB): ROCm libamd_comgr fatbin/JIT temp files in $TMPDIR on first F16 hipBLASLt/rocBLAS init.
     TEST_CASE("amiom::ops::matmul matches fp64 reference across shapes for F16") {
         amiom::Device dev(0);
         for (const MatmulCase& mc : default_matmul_cases()) {

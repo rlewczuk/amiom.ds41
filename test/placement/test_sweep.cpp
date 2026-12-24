@@ -6,6 +6,7 @@
 // the Cold fit.
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <array>
 #include <cmath>
@@ -244,7 +245,7 @@ sw::ReaderModel hand_reader(std::uint64_t part_bytes = 4'194'304) {
     return r;
 }
 
-sw::Options timed(const sw::ReaderModel& r, sw::ColdFit cold = {}) {
+sw::Options timed(const sw::ReaderModel& r, const sw::ColdFit& cold = {}) {
     sw::Options o;
     o.keep_detail = true;
     o.reader = r;
@@ -690,6 +691,7 @@ TEST_SUITE("sweep") {
         sw::ReaderEmu r(two);
         // At 0: A to 0 (5 < 9), B to 1 (10 > 9), C to 0 (10 < 18), D to 0 (15 < 18).
         std::vector<std::uint32_t> t;
+        t.reserve(4);
         for (int i = 0; i < 4; ++i) {
             t.push_back(r.submit(0, 4'000'000, C::demand));
         }
@@ -734,9 +736,15 @@ TEST_SUITE("sweep") {
         CHECK(r.queued() == std::array<std::uint64_t, 3>{});
         const std::optional<std::uint32_t> c3 = r.claim(3, 1);
         REQUIRE(c3);
+        if (!(c3)) {
+            std::abort();
+        }
         CHECK(r.demand_end(*c3) == doctest::Approx(10.0));
         const std::optional<std::uint32_t> c1 = r.claim(1, 1);
         REQUIRE(c1);
+        if (!(c1)) {
+            std::abort();
+        }
         CHECK(r.demand_end(*c1) == doctest::Approx(5.0));
         CHECK_FALSE(r.claim(99, 1));
         r.cancel_tag(4, 12);
@@ -790,7 +798,7 @@ TEST_SUITE("sweep") {
         REQUIRE(m.read_log.size() == 6);
         CHECK(m.read_log[3].start_ms == doctest::Approx(6.0));  // the replay clock: layer 1's second read
         CHECK(m.read_log[5].start_ms == doctest::Approx(21.0));
-        CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{6 * 4096, 0, 0, 0});
+        CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{6ULL * 4096, 0, 0, 0});
         // Without the reader nothing of it: no felt wait, no reads.
         ScriptedPolicy plain;
         const sw::Metrics u = sw::replay(trace, profile, small_budgets(2, 8, 4, 2), plain, {.keep_detail = true});
@@ -834,7 +842,7 @@ TEST_SUITE("sweep") {
             CHECK(seen[2].results[0].status == Result::Status::done);
             CHECK(seen[2].results[0].queue_ms == doctest::Approx(0.0));
             CHECK(seen[2].results[0].read_ms == doctest::Approx(5.0));
-            CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{3 * 4096, 0, 4096, 0});
+            CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{3ULL * 4096, 0, 4096, 0});
         }
         {
             // Step 2 at 14 picks 5, loading: a join, tier host, no read of its own; its unstarted part is raised and
@@ -844,7 +852,7 @@ TEST_SUITE("sweep") {
             CHECK(m.layer_felt[1] == doctest::Approx(3.0));
             CHECK(m.read_log.size() == 3);  // step 1's two and the prefetch
             CHECK(read_of(m, f).end_ms == doctest::Approx(17.0));
-            CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{2 * 4096, 0, 4096, 0});
+            CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{2ULL * 4096, 0, 4096, 0});
             CHECK(m.wasted_prefetch_bytes == 0);
         }
     }
@@ -872,7 +880,7 @@ TEST_SUITE("sweep") {
         REQUIRE(policy.seen.size() == 4);
         CHECK(policy.seen[0].queued == std::array<std::uint64_t, 3>{});
         CHECK(policy.seen[0].drive_rates == 1);
-        CHECK(policy.seen[1].queued == std::array<std::uint64_t, 3>{0, 0, 6 * 256});
+        CHECK(policy.seen[1].queued == std::array<std::uint64_t, 3>{0, 0, 6ULL * 256});
         CHECK(policy.seen[2].queued == std::array<std::uint64_t, 3>{});
         const sw::ReadEnd& pf = read_of(m, f);
         CHECK(pf.cancelled);
@@ -945,7 +953,7 @@ TEST_SUITE("sweep") {
         CHECK(ids == std::vector<std::uint32_t>{f + 1, f + 3, f, f + 2});   // the fill's start order: 2, 3, 4, 5
         CHECK(policy.seen[1].results[1].queue_ms == doctest::Approx(4.0));  // fill 3: submitted at 2, started at 6
         CHECK(m.layer_tiers[1] == tiers_of({'h', 'h'}));
-        CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{2 * 4096, 0, 0, 3 * 4096});
+        CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{2ULL * 4096, 0, 0, 3ULL * 4096});
         // io.fill 0: no fill reads; everything landed at step 1, its Results at tick 1.
         ScriptedPolicy filled;
         filled.fill = policy.fill;
@@ -1021,7 +1029,7 @@ TEST_SUITE("sweep") {
             sw::ReaderModel r = hand_reader();
             r.free_swaps = true;
             const auto [m, seen] = run(false, r);
-            CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{2 * 4096, 0, 0, 0});
+            CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{2ULL * 4096, 0, 0, 0});
             CHECK(at(seen, 1).first == 2);
             CHECK(at(seen, 2).first == 2);
             CHECK(at(seen, 2).second.bytes == 0);
@@ -1035,6 +1043,7 @@ TEST_SUITE("sweep") {
         // wait 15. Then decode: step 2 (10 + 15) all host, step 3 (20 + 15) reads 0: 35-37, felt 2.
         const UsageProfile profile = small_profile("chunk-wait", 1, 16);
         std::vector<Expert> chunk;
+        chunk.reserve(66);
         for (std::size_t i = 0; i < 66; ++i) {
             chunk.push_back(static_cast<Expert>(i < 64 ? i % 11 : 10));
         }
@@ -1083,7 +1092,7 @@ TEST_SUITE("sweep") {
         CHECK(m.layer_tiers[1] == tiers_of({'h', 'h'}));
         CHECK(read_of(m, f + 2).end_ms == doctest::Approx(20.0));
         CHECK(read_of(m, f + 1).end_ms == doctest::Approx(22.0));
-        CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{2 * 4096, 4096, 2 * 4096, 4096});
+        CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{2ULL * 4096, 4096, 2ULL * 4096, 4096});
         CHECK(m.wasted_prefetch_bytes == 4096);
         CHECK(m.host_evictions == 1);
     }
@@ -1096,6 +1105,7 @@ TEST_SUITE("sweep") {
         CHECK(sw::parse_trace_arg("dir/t.trace").category == "t");
         const auto names = [](const std::vector<sw::Category>& c) {
             std::vector<std::pair<std::string, std::vector<std::size_t>>> out;
+            out.reserve(c.size());
             for (const sw::Category& x : c) {
                 out.emplace_back(x.name, x.traces);
             }
@@ -1387,8 +1397,9 @@ TEST_SUITE("sweep") {
         // leases, waves, stream slots and Host Results all reach the recording.
         const UsageProfile profile = small_profile("record", 1, 8);
         Budgets budgets = small_budgets(1, 8, 4, 2);
-        budgets.cards[0].cache_bytes = 3 * 4096;
+        budgets.cards[0].cache_bytes = 3ULL * 4096;
         std::vector<Expert> chunk;
+        chunk.reserve(66);
         for (std::size_t i = 0; i < 66; ++i) {
             chunk.push_back(static_cast<Expert>((i * 3) % 8));
         }

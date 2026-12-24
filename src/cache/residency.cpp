@@ -223,7 +223,7 @@ std::optional<model::ExpertSlot> Residency::evict(int layer, int expert) {
         return std::nullopt;
     }
     const model::ExpertSlot freed = mapped;
-    const auto ru = static_cast<std::size_t>(freed.rank);
+    const auto ru = static_cast<std::size_t>(static_cast<unsigned char>(freed.rank));
     const auto lu = static_cast<std::size_t>(layer);
     const auto su = static_cast<std::size_t>(freed.slot);
     mapped = model::ExpertSlot{-1, -1};

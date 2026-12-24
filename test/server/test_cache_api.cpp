@@ -277,6 +277,7 @@ TEST_SUITE("cache_api") {
         InProcess s({}, {script({{"rules", {{{"tokens", {"Hi", EOS}}}}}})});
         wait_healthy(s.port());
         std::vector<json> seventeen;
+        seventeen.reserve(17);
         for (int i = 0; i < 17; ++i) {
             seventeen.emplace_back(i);
         }

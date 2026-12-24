@@ -101,6 +101,7 @@ public:
     [[nodiscard]] std::span<const DsparkStepTelemetry> last_step_telemetry() const noexcept {
         return last_step_telemetry_;
     }
+    // cppcheck-suppress returnByReference
     [[nodiscard]] DsparkStepTelemetry batch_telemetry() const noexcept { return batch_telemetry_; }
 
 private:

@@ -884,7 +884,7 @@ TEST_SUITE("device") {
         const std::vector<double> cos_sin_ref = reference_cos_sin_fp64(0u, kMaxPos, cfg);
 
         const Shape shape{6u, 4u, 128u};
-        const std::size_t row_elems = 4u * 128u;
+        const std::size_t row_elems = std::size_t{4} * 128u;
         const std::size_t total = shape.numel();
         const std::vector<std::int32_t> positions = {-1, 3, 16, -42, 15, 999};
         const amiom::Tensor pos_dev =

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <atomic>
@@ -23,6 +24,15 @@
 #include "amiom/prompt_cache/store.hpp"
 
 namespace amiom::prompt_cache::test {
+
+template <typename T>
+[[nodiscard]] T must_opt(std::optional<T> opt) {
+    REQUIRE(opt.has_value());
+    if (!opt.has_value()) {
+        std::abort();
+    }
+    return std::move(*opt);
+}
 
 constexpr std::int32_t B = 8;           // block_tokens in the tests
 constexpr std::uint64_t payload = 64;   // every test object's payload bytes
@@ -56,6 +66,9 @@ inline std::vector<std::int32_t> concat(std::vector<std::int32_t> a, const std::
 inline Buffer buffer(Store& s, std::uint64_t bytes = payload) {
     auto b = s.allocate(bytes);
     REQUIRE(b.has_value());
+    if (!(b)) {
+        std::abort();
+    }
     return std::move(*b);
 }
 
@@ -64,7 +77,7 @@ inline Turn turn(
     Store& s,
     const Chain& c,
     std::string id,
-    std::vector<std::int32_t> points,
+    const std::vector<std::int32_t>& points,
     std::int32_t kv = -1,
     std::string group = "") {
     if (kv < 0) {
@@ -85,10 +98,10 @@ inline Committed save(
     Store& s,
     const Chain& c,
     std::string id,
-    std::vector<std::int32_t> points,
+    const std::vector<std::int32_t>& points,
     std::int32_t kv = -1,
     std::string group = "") {
-    return s.commit(turn(s, c, std::move(id), std::move(points), kv, std::move(group)));
+    return s.commit(turn(s, c, std::move(id), points, kv, std::move(group)));
 }
 
 inline LookupOptions dry() { return {.touch = false, .hold = false}; }

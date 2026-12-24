@@ -97,7 +97,7 @@ std::vector<HardwareRow> test_rows() {
     for (const int cores : {8, 16}) {
         for (const std::uint64_t gib : {64, 128, 160}) {
             const std::string name = std::to_string(cores) + "c-" + std::to_string(gib);
-            const auto mark = static_cast<std::int64_t>(cores * 1000 + gib);
+            const auto mark = static_cast<std::int64_t>(cores) * 1000 + gib;
             rows.push_back(
                 {.cores = cores,
                  .cap_mib = gib * 1024,

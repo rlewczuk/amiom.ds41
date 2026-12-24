@@ -33,6 +33,7 @@ TEST_CASE("counters: stats() sums what the calls returned") {
         }
     };
     std::vector<Chain> chains;
+    chains.reserve(4);
     for (int i = 0; i < 4; ++i) {
         chains.emplace_back(test_ns(), ids(33, 100 * (i + 1)));
     }

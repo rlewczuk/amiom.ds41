@@ -179,7 +179,7 @@ void fill_dspark_topk_rows(
     if (static_cast<int>(cursors.size()) != active_sessions) {
         throw std::invalid_argument(std::string(kPrefix) + "cursors size does not match active_sessions");
     }
-    const std::size_t width = static_cast<std::size_t>(window_size + block_size);
+    const std::size_t width = static_cast<std::size_t>(window_size) + static_cast<std::size_t>(block_size);
     const std::size_t bucket_rows = static_cast<std::size_t>(bucket_sessions) * static_cast<std::size_t>(block_size);
     if (out.size() != bucket_rows * width) {
         throw std::invalid_argument(std::string(kPrefix) + "topk row output size mismatch");
@@ -639,7 +639,7 @@ struct DsparkDrafter::Impl {
                 try {
                     ranks[static_cast<std::size_t>(r)]->device->compute_stream().synchronize();
                     ranks[static_cast<std::size_t>(r)]->device->transfer_stream().synchronize();
-                } catch (...) {
+                } catch (...) {  // NOLINT(bugprone-empty-catch) -- noexcept destructor cleanup
                 }
             }
         }

@@ -6,6 +6,7 @@
 // cancelled Request, a generated-span tool-call break).
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <chrono>
 #include <memory>
@@ -360,7 +361,7 @@ TEST_SUITE("cache_break") {
         constexpr int n = 50;
         // A long line, so the stderr reader is often still inside it when the final comes on stdout.
         json brk = break_fields();
-        brk["before"] = std::string(96 * 1024, 'x');
+        brk["before"] = std::string(std::size_t{96} * 1024, 'x');
         const json rules = json::array(
             {{{"when", {{"contains", "brk"}}},
               {"cache_break", brk},
@@ -470,6 +471,9 @@ TEST_SUITE("cache_break") {
             }
         }
         REQUIRE(at);
+        if (!(at)) {
+            std::abort();
+        }
         const chat::Segment& seg = render->segments[*at];
         const std::string before =
             "</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter "

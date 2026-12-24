@@ -144,9 +144,10 @@ std::optional<HotTier::Swap> HotTier::eligible(std::uint16_t l, Accept&& accept)
             if (pinned[e] != 0 || card_spare_[std::size_t{l} * cards_ + where[e]] == 0) {
                 continue;  // a pin is never a victim; nor is an expert of a card without a spare
             }
-            if (cold < 0 || heat[e] < cold_heat || (heat[e] == cold_heat && e < cold)) {
+            const float he = heat[e];
+            if (cold < 0 || he < cold_heat || (he == cold_heat && e < cold)) {
                 cold = e;
-                cold_heat = heat[e];
+                cold_heat = he;
             }
         }
         if (cold < 0) {

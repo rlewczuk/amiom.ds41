@@ -681,7 +681,7 @@ struct GraphRunner::Impl {
                 try {
                     dev->compute_stream().synchronize();
                     dev->transfer_stream().synchronize();
-                } catch (...) {
+                } catch (...) {  // NOLINT(bugprone-empty-catch) -- best-effort stream sync on teardown
                 }
             }
         }

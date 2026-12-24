@@ -213,7 +213,8 @@ TEST_SUITE("host") {
         CHECK(bad_res.first_bad_scale == 247);
 
         // MXFP4 blocks: 17 B each, byte 0 is the scale.
-        std::vector<std::byte> mxfp4(3 * 17, std::byte{0xFF});  // nibbles 0xFF must not trigger scale violations
+        std::vector<std::byte> mxfp4(
+            std::size_t{3} * 17, std::byte{0xFF});  // nibbles 0xFF must not trigger scale violations
         mxfp4[0] = std::byte{127};
         mxfp4[17] = std::byte{246};
         mxfp4[34] = std::byte{100};
@@ -226,7 +227,7 @@ TEST_SUITE("host") {
         CHECK_THROWS_AS((void)amiom::scan_mxfp4_blocks_ue8m0(std::span(mxfp4).first(18)), std::invalid_argument);
 
         // Native Engram rows: 264 B each, bytes 256..263 are the 8 scales.
-        std::vector<std::byte> engram(2 * 264, std::byte{0xFF});
+        std::vector<std::byte> engram(std::size_t{2} * 264, std::byte{0xFF});
         for (std::size_t r = 0; r < 2; ++r) {
             for (std::size_t k = 0; k < 8; ++k) {
                 engram[r * 264 + 256 + k] = std::byte{246};
@@ -248,7 +249,7 @@ TEST_SUITE("host") {
         const TempDir dir;
         const auto path = dir.root() / "ue8m0-tensor.gguf";
         // 1 layer, 2 experts, hidden=64, inter=32 => gate slice = 32 * (64/32 * 17) = 1088 B per expert.
-        constexpr std::size_t kSliceBytes = 32 * 2 * 17;
+        constexpr std::size_t kSliceBytes = std::size_t{32} * 2 * 17;
         std::vector<std::byte> gate_payload(2 * kSliceBytes, std::byte{0});
         // Expert 0: all scales 246 (safe).
         for (std::size_t b = 0; b < kSliceBytes / 17; ++b) {
@@ -258,7 +259,7 @@ TEST_SUITE("host") {
         for (std::size_t b = 0; b < kSliceBytes / 17; ++b) {
             gate_payload[kSliceBytes + b * 17] = std::byte{127};
         }
-        gate_payload[kSliceBytes + 3 * 17] = std::byte{247};
+        gate_payload[kSliceBytes + std::size_t{3} * 17] = std::byte{247};
 
         GgufWriter w;
         w.set_alignment(4096);

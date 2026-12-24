@@ -409,7 +409,7 @@ TEST_SUITE("host") {
         CHECK(rows[6].position == 2);
         const std::vector<FakeCell> point = f.point_cells(5);
         REQUIRE(point.size() == 40 * 127 + 3);
-        CHECK(point[40 * 127].tag == tag(4, 2));
+        CHECK(point[std::size_t{40} * 127].tag == tag(4, 2));
         CHECK(point[40 * 127 + 2].tag == tag(4, 14));
 
         deepseek::KvLayout l;
@@ -424,7 +424,10 @@ TEST_SUITE("host") {
                 for (const std::uint32_t kind : {0u, 1u}) {
                     for (std::int64_t j = first / s.ratio; j < end / s.ratio; ++j) {
                         for (std::uint32_t b = 0; b < (kind == 0 ? s.kv_row_bytes : s.key_row_bytes); ++b) {
-                            out.push_back(static_cast<std::byte>(k * 64 + kind * 32 + static_cast<std::uint64_t>(j)));
+                            out.push_back(
+                                static_cast<std::byte>(
+                                    static_cast<std::uint64_t>(k) * 64u + static_cast<std::uint64_t>(kind) * 32u +
+                                    static_cast<std::uint64_t>(j)));
                         }
                     }
                 }
@@ -525,7 +528,7 @@ TEST_SUITE("host") {
         std::vector<std::int64_t> offsets(48, 0);
         for (int t = 0; t < 2; ++t) {
             for (int c = 0; c < 24; ++c) {
-                offsets[t * 24 + c] = c * 11;
+                offsets[t * 24 + c] = static_cast<std::int64_t>(c) * 11;
             }
         }
         const std::vector<std::int64_t> mults{3, 5, 7, 11, 13, 17, 19, 23};

@@ -17,6 +17,7 @@ namespace amiom::engram {
 
 namespace detail {
 struct LookupAccess {
+    // cppcheck-suppress returnByReference
     static std::array<std::chrono::steady_clock::time_point, RowReader::kSlots> issued(const Lookup&);
     static std::vector<cpu_set_t> reader_masks(const Lookup&);
     static Path last_path(const Lookup&);

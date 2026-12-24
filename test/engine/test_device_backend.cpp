@@ -129,8 +129,8 @@ std::vector<std::byte> make_f32_payload(std::size_t n, float val) {
 std::vector<std::byte> make_bf16_payload(std::size_t n, float scale, int seed) {
     std::vector<std::byte> out(n * 2u);
     for (std::size_t i = 0; i < n; ++i) {
-        const std::uint32_t h =
-            static_cast<std::uint32_t>((i * 2654435761u) ^ (static_cast<std::uint32_t>(seed) * 2246822519u));
+        const std::uint32_t h = static_cast<std::uint32_t>(
+            (i * 2654435761ULL) ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(seed)) * 2246822519ULL));
         const float v = (static_cast<float>(h & 0xFFFFu) / 32768.0f - 1.0f) * scale;
         const std::uint16_t bits = BFloat16::from_float_rne(v).bits;
         std::memcpy(out.data() + i * 2u, &bits, 2u);
@@ -575,6 +575,7 @@ private:
 }  // namespace
 
 TEST_SUITE("device") {
+    // Disk writes (~64 MiB): ROCm libamd_comgr fatbin/JIT temp files in $TMPDIR on first hipBLASLt/rocBLAS init.
     TEST_CASE(
         "DeviceBackend 1-GPU lifecycle: Engine generate/score/count/cache/reproducible and 0 B decode replay growth") {
         const auto& model_path = shared_tiny_ds41_gguf();

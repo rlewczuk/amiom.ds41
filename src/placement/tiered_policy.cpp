@@ -54,7 +54,11 @@ std::array<Expert, kMaxTails> coldest_hot(
     if (keep == 0) {
         return out;
     }
-    const auto colder = [&](Expert a, Expert b) { return h[a] < h[b] || (h[a] == h[b] && a < b); };
+    const auto colder = [&](Expert a, Expert b) {
+        const float ha = h[a];
+        const float hb = h[b];
+        return ha < hb || (ha == hb && a < b);
+    };
     const auto consider = [&](Expert e) {
         if (out[0] < 0 || colder(e, out[0])) {
             if (keep > 1) {
@@ -502,7 +506,7 @@ Decisions TieredPolicy::tick(const Tick& tick) {
             const auto in = [](const std::array<Expert, kMaxTails>& a, Expert e) {
                 return e >= 0 && (a[0] == e || a[1] == e);
             };
-            std::array<Expert, kMaxTails * 2> set{}, clear{};
+            std::array<Expert, std::size_t{kMaxTails} * 2> set{}, clear{};
             std::size_t ns = 0, nc = 0;
             for (const Expert e : next) {
                 if (e >= 0 && !in(prev, e)) {

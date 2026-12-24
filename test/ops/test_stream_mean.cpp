@@ -245,7 +245,8 @@ TEST_SUITE("host") {
         // Decode (R == 1) allocating BF16 D = 5120 -> Vec, use_nontemporal = true.
         {
             const Shape s_shape{1, 4, 5120};
-            const auto streams = make_meta(s_shape, DataType::F32, &dev0, &buf_in, 0u, 4 * 5120 * 4, 0x10000u);
+            const auto streams =
+                make_meta(s_shape, DataType::F32, &dev0, &buf_in, 0u, std::size_t{4} * 5120 * 4, 0x10000u);
             const StreamMeanPlan plan =
                 validate_stream_mean_inputs(streams, nullptr, DataType::BF16, 0u, false, nullptr);
             CHECK(plan.out_shape == Shape{1, 5120});
@@ -265,8 +266,10 @@ TEST_SUITE("host") {
         {
             const Shape s_shape{7, 4, 5120};
             const Shape o_shape{7, 15360};
-            const auto streams = make_meta(s_shape, DataType::F32, &dev0, &buf_in, 0u, 7 * 4 * 5120 * 4, 0x10000u);
-            const auto out = make_meta(o_shape, DataType::BF16, &dev0, &buf_out, 0u, 7 * 15360 * 2, 0x40000u);
+            const auto streams =
+                make_meta(s_shape, DataType::F32, &dev0, &buf_in, 0u, std::size_t{7} * 4 * 5120 * 4, 0x10000u);
+            const auto out =
+                make_meta(o_shape, DataType::BF16, &dev0, &buf_out, 0u, std::size_t{7} * 15360 * 2, 0x40000u);
             const StreamMeanPlan plan = validate_stream_mean_inputs(streams, &out, DataType::BF16, 5120u, true, &dev0);
             CHECK(plan.out_shape == o_shape);
             CHECK(plan.out_dtype == DataType::BF16);
@@ -298,8 +301,8 @@ TEST_SUITE("host") {
         {
             const Shape s_shape{2, 4, 17};
             const Shape o_shape{2, 17};
-            const std::size_t s_bytes = 2 * 4 * 17 * 4;
-            const std::size_t o_bytes = 2 * 17 * 4;
+            const std::size_t s_bytes = std::size_t{2} * 4 * 17 * 4;
+            const std::size_t o_bytes = std::size_t{2} * 17 * 4;
             const auto streams = make_meta(s_shape, DataType::F32, &dev0, &buf_in, 0u, s_bytes, 0x10000u);
             const auto out = make_meta(o_shape, DataType::F32, &dev0, &buf_in, s_bytes, o_bytes, 0x10000u + s_bytes);
             const StreamMeanPlan plan = validate_stream_mean_inputs(streams, &out, DataType::F32, 0u, false, &dev0);
@@ -317,8 +320,8 @@ TEST_SUITE("host") {
         const int buf_out = 0;
         const Shape valid_s{2, 4, 16};
         const Shape valid_o{2, 16};
-        const auto s_ok = make_meta(valid_s, DataType::F32, &dev0, &buf_in, 0u, 2 * 4 * 16 * 4, 0x10000u);
-        const auto o_ok = make_meta(valid_o, DataType::BF16, &dev0, &buf_out, 0u, 2 * 16 * 2, 0x20000u);
+        const auto s_ok = make_meta(valid_s, DataType::F32, &dev0, &buf_in, 0u, std::size_t{2} * 4 * 16 * 4, 0x10000u);
+        const auto o_ok = make_meta(valid_o, DataType::BF16, &dev0, &buf_out, 0u, std::size_t{2} * 16 * 2, 0x20000u);
 
         // Uninitialized / empty buffers.
         {
@@ -433,7 +436,7 @@ TEST_SUITE("host") {
         // Contiguous overload rejects out.shape() != [R, D] or nonzero offset.
         {
             const Shape wide_o{2, 48};
-            const auto wide = make_meta(wide_o, DataType::BF16, &dev0, &buf_out, 0u, 2 * 48 * 2, 0x20000u);
+            const auto wide = make_meta(wide_o, DataType::BF16, &dev0, &buf_out, 0u, std::size_t{2} * 48 * 2, 0x20000u);
             CHECK_THROWS_AS(
                 (void)validate_stream_mean_inputs(s_ok, &wide, DataType::BF16, 0u, false, nullptr),
                 std::invalid_argument);
@@ -491,7 +494,7 @@ TEST_SUITE("host") {
         // Valid decode (R == 1) allocating BF16 D = 5120 -> Vec, use_nontemporal = true.
         {
             const Shape e_shape{1, 5120};
-            const auto embed = make_meta(e_shape, DataType::BF16, &dev0, &buf_in, 0u, 5120 * 2, 0x10000u);
+            const auto embed = make_meta(e_shape, DataType::BF16, &dev0, &buf_in, 0u, std::size_t{5120} * 2, 0x10000u);
             const StreamExpandPlan plan = validate_stream_expand_inputs(embed, nullptr, nullptr);
             CHECK(plan.out_shape == Shape{1, 4, 5120});
             CHECK(plan.embed_dtype == DataType::BF16);
@@ -508,8 +511,10 @@ TEST_SUITE("host") {
         {
             const Shape e_shape{8, 5120};
             const Shape o_shape{8, 4, 5120};
-            const auto embed = make_meta(e_shape, DataType::F32, &dev0, &buf_in, 0u, 8 * 5120 * 4, 0x10000u);
-            const auto out = make_meta(o_shape, DataType::F32, &dev0, &buf_out, 0u, 8 * 4 * 5120 * 4, 0x40000u);
+            const auto embed =
+                make_meta(e_shape, DataType::F32, &dev0, &buf_in, 0u, std::size_t{8} * 5120 * 4, 0x10000u);
+            const auto out =
+                make_meta(o_shape, DataType::F32, &dev0, &buf_out, 0u, std::size_t{8} * 4 * 5120 * 4, 0x40000u);
             const StreamExpandPlan plan = validate_stream_expand_inputs(embed, &out, &dev0);
             CHECK(plan.path == StreamMeanPath::Vec);
             CHECK(plan.units_per_row == 1280u);
@@ -533,8 +538,8 @@ TEST_SUITE("host") {
         // Rejections.
         const Shape valid_e{2, 16};
         const Shape valid_o{2, 4, 16};
-        const auto e_ok = make_meta(valid_e, DataType::BF16, &dev0, &buf_in, 0u, 2 * 16 * 2, 0x10000u);
-        const auto o_ok = make_meta(valid_o, DataType::F32, &dev0, &buf_out, 0u, 2 * 4 * 16 * 4, 0x20000u);
+        const auto e_ok = make_meta(valid_e, DataType::BF16, &dev0, &buf_in, 0u, std::size_t{2} * 16 * 2, 0x10000u);
+        const auto o_ok = make_meta(valid_o, DataType::F32, &dev0, &buf_out, 0u, std::size_t{2} * 4 * 16 * 4, 0x20000u);
 
         {
             auto bad = e_ok;

@@ -795,7 +795,7 @@ void PromptCache::save_point(
 
 void PromptCache::after_call(const Running& r, std::span<const PlannedPoint> points) {
     Pending& p = pending_.at(static_cast<std::size_t>(r.session));
-    if (!p.targets.on || points.empty()) {
+    if (!p.targets.on || points.empty() || !p.chain.has_value()) {
         return;
     }
     const auto t0 = std::chrono::steady_clock::now();

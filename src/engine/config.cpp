@@ -513,7 +513,7 @@ std::string check_value(const KeyDef& def, json& raw) {
     return "unknown kind";
 }
 
-std::string expand_home(std::string path) {
+std::string expand_home(const std::string& path) {
     if (path.size() >= 2 && path[0] == '~' && path[1] == '/') {
         if (const char* home = std::getenv("HOME");
             home != nullptr && home[0] != '\0') {  // NOLINT(concurrency-mt-unsafe): at startup

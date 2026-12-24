@@ -118,7 +118,7 @@ Machine machine() {
 // docs/TESTING_MANUAL.md § Quiet machine: load under the physical cores (this SMT-2 host's threads / 2), idle disks.
 bool quiet(const Machine& m) { return m.load1 < std::thread::hardware_concurrency() / 2.0 && m.io_full60 < 5; }
 
-enum class Verdict { within, over, not_quiet };
+enum class Verdict : std::uint8_t { within, over, not_quiet };
 
 Verdict verdict(double best_us, double bound_us, const Machine& m) {
     if (best_us <= bound_us) {

@@ -5,6 +5,7 @@
 // generation, so every expected position, count and excerpt comes from the test's own texts.
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <chrono>
@@ -693,7 +694,13 @@ TEST_SUITE("render_check") {
         }
         const std::optional<std::size_t> progress = index_of(out, "progress", "b");
         REQUIRE(check_at);
+        if (!(check_at)) {
+            std::abort();
+        }
         REQUIRE(progress);
+        if (!(progress)) {
+            std::abort();
+        }
         CHECK(*check_at < *progress);
     }
 
@@ -730,6 +737,9 @@ TEST_SUITE("render_check") {
         CHECK(new_text.find("⟦trailer") == std::string::npos);
         const std::optional<std::string> applied = apply_diff(old_text, read_file(paths[2]));
         REQUIRE(applied);
+        if (!(applied)) {
+            std::abort();
+        }
         CHECK(*applied == new_text);
         CHECK(of(live.h->err().lines(), "warning").empty());
     }

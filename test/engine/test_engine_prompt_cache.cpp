@@ -6,6 +6,7 @@
 // boundary's position is the sum of the item lengths before it).
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <atomic>
@@ -241,6 +242,9 @@ Points expected_points(std::int64_t P, const CacheTargets& t, std::int64_t F, st
 Points entry_points(const pc::Store& s, const std::string& id) {
     const auto e = s.entry(id);
     REQUIRE(e);
+    if (!(e)) {
+        std::abort();
+    }
     Points out;
     for (const pc::PointRef& p : e->entry.points) {
         out.emplace_back(p.position, kind_name(p.kind));
@@ -271,12 +275,18 @@ void check_objects(const pc::Store& s, const Ids& head, std::int64_t F, const Po
         CAPTURE(end);
         const auto block = s.object(pc::ObjectKind::block, c.at(static_cast<std::int32_t>(end)));
         REQUIRE(block);
+        if (!(block)) {
+            std::abort();
+        }
         CHECK(bytes_of(block->object.host) == o.rows(end - B, end));
     }
     for (const auto& [R, kind] : points) {
         CAPTURE(R);
         const auto point = s.object(pc::ObjectKind::point, c.at(static_cast<std::int32_t>(R)));
         REQUIRE(point);
+        if (!(point)) {
+            std::abort();
+        }
         CHECK(bytes_of(point->object.host) == o.point(head, R));
     }
 }
@@ -298,8 +308,9 @@ void check_save(std::int32_t sessions, int n, const std::vector<std::string>& ex
         json parts = json::array();
         std::string text;
         for (int i = 0; i < 61; ++i) {
-            const std::string item =
-                letters(i < 59 ? 100 : (i == 59 ? 90 : 10), static_cast<std::size_t>(i + (100 * k)));
+            const std::string item = letters(
+                i < 59 ? 100 : (i == 59 ? 90 : 10),
+                static_cast<std::size_t>(i) + std::size_t{100} * static_cast<std::size_t>(k));
             parts.push_back(item);
             text += item;
         }
@@ -594,7 +605,9 @@ TEST_SUITE("prompt_cache") {
         h.close();
         CHECK(h.join() == 0);
         std::vector<std::size_t> got;
-        for (const auto& c : h.fake().record().chunks) {
+        const auto rec = h.fake().record();
+        got.reserve(rec.chunks.size());
+        for (const auto& c : rec.chunks) {
             got.push_back(c.length);
         }
         CHECK(got == std::vector<std::size_t>{700, 801, 99});
@@ -675,6 +688,9 @@ TEST_SUITE("prompt_cache") {
         CHECK(b.at("dropped_tokens") == 0);
         const auto e = r.store().entry("e1");
         REQUIRE(e);
+        if (!(e)) {
+            std::abort();
+        }
         Ids head = stored;
         head.push_back(token_ids(r.out, "a").at(0));
         CHECK(e->entry.tokens == head);
@@ -704,6 +720,9 @@ TEST_SUITE("prompt_cache") {
         CHECK(b.at("dropped_tokens") == 120);
         const auto e1 = r.store().entry("e1");
         REQUIRE(e1);
+        if (!(e1)) {
+            std::abort();
+        }
         CHECK(e1->entry.parent == "p0");
         CHECK(e1->entry.turns.size() == 2);
         CHECK(e1->entry.tokens.size() == 3402);
@@ -797,6 +816,7 @@ TEST_SUITE("prompt_cache") {
         const auto a = off.h->fake().record(), b = on.h->fake().record();
         const auto chunks = [](const amiom::engine::FakeRecord& r) {
             std::vector<std::tuple<std::int32_t, std::uint64_t, std::size_t>> v;
+            v.reserve(r.chunks.size());
             for (const auto& c : r.chunks) {
                 v.emplace_back(c.session, c.step, c.length);
             }
@@ -804,6 +824,7 @@ TEST_SUITE("prompt_cache") {
         };
         const auto windows = [](const amiom::engine::FakeRecord& r) {
             std::vector<std::tuple<std::int64_t, std::size_t, bool, std::int32_t, std::uint64_t>> v;
+            v.reserve(r.windows.size());
             for (const auto& w : r.windows) {
                 v.emplace_back(w.start, w.length, w.all_logits, w.session, w.step);
             }
@@ -811,6 +832,7 @@ TEST_SUITE("prompt_cache") {
         };
         const auto samples = [](const amiom::engine::FakeRecord& r) {
             std::vector<std::pair<std::int32_t, std::uint64_t>> v;
+            v.reserve(r.samples.size());
             for (const auto& x : r.samples) {
                 v.emplace_back(x.session, x.step);
             }

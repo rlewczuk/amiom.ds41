@@ -44,7 +44,7 @@ std::vector<std::byte> canonical(Key k) {
     std::vector<std::byte> out(16);
     for (int i = 0; i < 8; ++i) {
         out[static_cast<std::size_t>(i)] = static_cast<std::byte>(k.hi >> (56 - 8 * i));
-        out[static_cast<std::size_t>(8 + i)] = static_cast<std::byte>(k.lo >> (56 - 8 * i));
+        out[std::size_t{8} + static_cast<std::size_t>(i)] = static_cast<std::byte>(k.lo >> (56 - 8 * i));
     }
     return out;
 }
@@ -246,7 +246,9 @@ TEST_SUITE("ssd") {
                 CHECK(x.points[j].position == y.points[j].position);
                 CHECK(x.points[j].kind == y.points[j].kind);
             }
-            CHECK(store->entry(x.id)->entry.tokens == (i == 0 ? ids(32) : concat(ids(16), ids(16, 500))));
+            CHECK(
+                amiom::prompt_cache::test::must_opt(store->entry(x.id)).entry.tokens ==
+                (i == 0 ? ids(32) : concat(ids(16), ids(16, 500))));
         }
         CHECK(store->stats().blocks[1] == 6);
         CHECK(store->stats().points[1] == 4);
@@ -328,6 +330,9 @@ TEST_SUITE("ssd") {
         const auto a = store->entry("a");
         const auto f = store->entry("f");
         REQUIRE(a);
+        if (!(a)) {
+            std::abort();
+        }
         REQUIRE(f);
         const Entry& x = a->entry;
         // The values the test set, not those read back before the restart.
@@ -368,6 +373,9 @@ TEST_SUITE("ssd") {
             CHECK(x.points[i].position == std::get<0>(want[i]));
             CHECK(x.points[i].kind == std::get<1>(want[i]));
             CHECK(x.points[i].turn == std::get<2>(want[i]));
+        }
+        if (!f) {
+            std::abort();
         }
         const Entry& y = f->entry;
         CHECK(y.parent == "a");
@@ -644,7 +652,7 @@ TEST_SUITE("ssd") {
         for (std::uint64_t i = 0; i < 2000; ++i) {
             std::ofstream(object_file(tmp.path, ObjectKind::block, Key{.lo = i + 1, .hi = i * 7919}, 8, 4096));
         }
-        std::ofstream(blocks / "not-an-object.blk");
+        const std::ofstream junk(blocks / "not-an-object.blk");
         auto store = ssd_store(clock);
         PreadReader reader;
         const auto t0 = std::chrono::steady_clock::now();

@@ -316,7 +316,7 @@ TEST_SUITE("host") {
 
         const auto rope1 = build_dspark_rope_rows(std::span<const DsparkDraftRequest>{reqs.data(), 1u}, p1, 64);
         REQUIRE(rope1.size() == 10u * 64u);
-        for (std::size_t i = 5u * 64u; i < rope1.size(); ++i) {
+        for (std::size_t i = std::size_t{5} * 64u; i < rope1.size(); ++i) {
             CHECK(rope1[i] == 0.0f);
         }
 
@@ -525,8 +525,8 @@ TEST_SUITE("device") {
     TEST_CASE(
         "device_dspark_forward: eager 3-stage forward, Markov, confidence, single LM head and ring immutability") {
         using namespace amiom::test::models;
-        amiom::Device dev(0);
-        auto fx = make_synthetic_dspark_fixture(dev);
+        amiom::Device dev_eager(0);
+        auto fx = make_synthetic_dspark_fixture(dev_eager);
         const DsparkConfig& dcfg = fx.dspark.config;
         Backbone backbone(fx.backbone);
         const LayerTable table = LayerTable::build(fx.backbone.args, 128, 32, 1);
@@ -540,10 +540,11 @@ TEST_SUITE("device") {
             .block_size = dcfg.block_size,
             .mode = DsparkKvMode::Bf16Debug,
         };
-        DsparkRingPool rings(dcfg, {&dev}, ring_cfg);
-        DsparkRingScratch scratch = DsparkRingScratch::allocate({&dev}, 16u, dcfg, DsparkKvMode::Bf16Debug);
-        const auto taps24 = make_synthetic_dspark_taps(dev, 24u, static_cast<std::size_t>(dcfg.dim), 5u);
-        const auto taps128 = make_synthetic_dspark_taps(dev, 128u, static_cast<std::size_t>(dcfg.dim), 6u);
+        const std::vector<amiom::Device*> devs{&dev_eager};
+        DsparkRingPool rings(dcfg, devs, ring_cfg);
+        DsparkRingScratch scratch = DsparkRingScratch::allocate(devs, 16u, dcfg, DsparkKvMode::Bf16Debug);
+        const auto taps24 = make_synthetic_dspark_taps(dev_eager, 24u, static_cast<std::size_t>(dcfg.dim), 5u);
+        const auto taps128 = make_synthetic_dspark_taps(dev_eager, 128u, static_cast<std::size_t>(dcfg.dim), 6u);
         const std::size_t tap_cols = 3u * static_cast<std::size_t>(dcfg.dim);
         // Update in <=16-row chunks so ring projection uses the skinny kernel (no hipBLASLt Tensile cache write).
         auto prime_chunked = [&](int session, std::int64_t prompt_len, const amiom::Tensor& taps, std::size_t rows) {
@@ -569,7 +570,7 @@ TEST_SUITE("device") {
         dcfg_ui.batch_buckets = {1, 2, 4};
         dcfg_ui.enable_graphs = false;
         dcfg_ui.poison_pad_rows = false;
-        DsparkDrafter drafter(fx.dspark, fx.backbone.embed, backbone, {&dev}, dcfg_ui);
+        DsparkDrafter drafter(fx.dspark, fx.backbone.embed, backbone, devs, dcfg_ui);
         CHECK(drafter.world_size() == 1);
         CHECK(drafter.config().batch_buckets == std::vector<std::int32_t>{1, 2, 4});
         CHECK(drafter.workspace_bytes(0) > 0u);
@@ -639,7 +640,7 @@ TEST_SUITE("device") {
 
             // Stage outputs: device session-major [R, 4, D], reference [5, 4, D].
             for (int s = 0; s < 3; ++s) {
-                std::vector<float> dev(5u * 4u * D);
+                std::vector<float> dev(std::size_t{5} * 4u * D);
                 const auto& all = taps.tensors.at("stage." + std::to_string(s) + ".out");
                 REQUIRE(all.size() == R * 4u * D);
                 for (std::size_t j = 0; j < 5u; ++j) {
@@ -751,8 +752,9 @@ TEST_SUITE("device") {
             .block_size = dcfg.block_size,
             .mode = DsparkKvMode::Bf16Debug,
         };
-        DsparkRingPool rings(dcfg, {&dev}, ring_cfg);
-        DsparkRingScratch scratch = DsparkRingScratch::allocate({&dev}, 16u, dcfg, DsparkKvMode::Bf16Debug);
+        const std::vector<amiom::Device*> devs{&dev};
+        DsparkRingPool rings(dcfg, devs, ring_cfg);
+        DsparkRingScratch scratch = DsparkRingScratch::allocate(devs, 16u, dcfg, DsparkKvMode::Bf16Debug);
         const std::size_t tap_cols = 3u * static_cast<std::size_t>(dcfg.dim);
         const std::array<int, 4> prompt_lens{24, 130, 10, 50};
         for (int sess = 0; sess < 4; ++sess) {
@@ -1011,7 +1013,7 @@ TEST_SUITE("model") {
                 const auto R = static_cast<std::size_t>(taps_shape[0]);
                 REQUIRE(taps_shape[1] == static_cast<std::int64_t>(3u * D));
                 REQUIRE(R == static_cast<std::size_t>(std::min<std::int64_t>(128, anchor_pos)));
-                const auto check_shape = [&](const char* key, std::vector<std::int64_t> expected) {
+                const auto check_shape = [&](const char* key, const std::vector<std::int64_t>& expected) {
                     INFO("golden tensor " << key << " shape");
                     REQUIRE(dump.shape(key) == expected);
                 };

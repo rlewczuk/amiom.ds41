@@ -301,6 +301,7 @@ struct Supervisor::Impl {
             ssize_t n = 0;
             if (count != nullptr) {
                 const std::lock_guard lock(count->mutex);
+                // NOLINTNEXTLINE(clang-analyzer-unix.BlockInCriticalSection) -- non-blocking after poll()
                 n = ::read(fd, buf.data(), buf.size());
                 count->read += n > 0 ? static_cast<std::uint64_t>(n) : 0;
             } else {

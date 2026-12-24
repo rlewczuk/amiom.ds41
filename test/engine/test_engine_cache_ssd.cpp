@@ -7,6 +7,7 @@
 // § Prompt Cache files).
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 #include <stdlib.h>  // mkdtemp
 #include <unistd.h>  // geteuid
 
@@ -371,6 +372,9 @@ TEST_SUITE("cache_ssd") {
         CHECK(warnings(e2.h->err().lines(), "prompt_cache_read_failed").empty());
         const auto reads = e2.h->engine().prompt_cache_reads();
         REQUIRE(reads.has_value());
+        if (!(reads)) {
+            std::abort();
+        }
         CHECK_FALSE(reads->empty());
     }
 
@@ -404,7 +408,7 @@ TEST_SUITE("cache_ssd") {
             return *it;
         };
         REQUIRE_FALSE(files.empty());  // nothing flushed (e.g. the Tier's limit 0) fails here, not in back()
-        const ObjectFile end_point = files.back();  // the deepest point
+        const ObjectFile& end_point = files.back();  // the deepest point
         REQUIRE(end_point.point);
         struct Case {
             const char* name;
@@ -505,10 +509,11 @@ TEST_SUITE("cache_ssd") {
         const fs::path dir = tmp.path / "pc";
         const Ids f = prime(dir);
         const std::int64_t end_point = deepest_point(dir, 1 << 30);
-        // Scale the simulated read/step delays with AMIOM_TEST_TIMEOUT_FACTOR so sanitizer CPU overhead inside
-        // PromptCache::begin (FakeBackend::write_rows for 3,008 tokens) stays well below one read delay while waiting
-        // on even a single un-prefetched read still fails `restore_ms < read_ms`.
-        const int read_ms = 100 * AMIOM_TEST_TIMEOUT_FACTOR;
+        // Scale the simulated read/step delays with AMIOM_TEST_TIMEOUT_FACTOR (capped at 500 ms so 12 SSD reads stay
+        // within the SSD read timeout under Valgrind's factor 20) so sanitizer CPU overhead inside PromptCache::begin
+        // stays well below one read delay while waiting on even a single un-prefetched read fails `restore_ms <
+        // read_ms`.
+        const int read_ms = std::min(100 * AMIOM_TEST_TIMEOUT_FACTOR, 500);
         const std::string read_set = "fake.cache_read_ms=" + std::to_string(read_ms);
         {
             Live e(sets_for(dir, {read_set}));
@@ -549,6 +554,9 @@ TEST_SUITE("cache_ssd") {
         CHECK(e.ids("f") == Ids(want.begin(), want.begin() + 4));
         const auto reads = e.h->engine().prompt_cache_reads();
         REQUIRE(reads.has_value());
+        if (!(reads)) {
+            std::abort();
+        }
         std::vector<fs::path> headers;
         for (const auto& [file, offset] : *reads) {
             if (offset == 0) {

@@ -199,9 +199,9 @@ TEST_SUITE("host") {
             const Shape src_shape{4, 528};
             const Shape ids_shape{4};
             const Shape dst_shape{128, 528};
-            const auto src = make_meta(src_shape, DataType::U8, &dev0, &buf_src, 0, 4 * 528, 0x10000u);
-            const auto ids = make_meta(ids_shape, DataType::I32, &dev0, &buf_ids, 0, 4 * 4, 0x20000u);
-            const auto dst = make_meta(dst_shape, DataType::U8, &dev0, &buf_dst, 0, 128 * 528, 0x30000u);
+            const auto src = make_meta(src_shape, DataType::U8, &dev0, &buf_src, 0, std::size_t{4} * 528, 0x10000u);
+            const auto ids = make_meta(ids_shape, DataType::I32, &dev0, &buf_ids, 0, std::size_t{4} * 4, 0x20000u);
+            const auto dst = make_meta(dst_shape, DataType::U8, &dev0, &buf_dst, 0, std::size_t{128} * 528, 0x30000u);
 
             const RowWritePlan plan = validate_row_write_inputs(src, ids, &dst, 0u, 7, &dev0);
             CHECK(plan.dst_shape == dst_shape);
@@ -218,8 +218,8 @@ TEST_SUITE("host") {
         {
             const Shape src_shape{3, 4, 32};
             const Shape ids_shape{3};
-            const auto src = make_meta(src_shape, DataType::BF16, &dev0, &buf_src, 0, 3 * 256, 0x10000u);
-            const auto ids = make_meta(ids_shape, DataType::I32, &dev0, &buf_ids, 0, 3 * 4, 0x20000u);
+            const auto src = make_meta(src_shape, DataType::BF16, &dev0, &buf_src, 0, std::size_t{3} * 256, 0x10000u);
+            const auto ids = make_meta(ids_shape, DataType::I32, &dev0, &buf_ids, 0, std::size_t{3} * 4, 0x20000u);
 
             const RowWritePlan plan = validate_row_write_inputs(src, ids, nullptr, 10u, 0, nullptr);
             CHECK(plan.dst_shape == Shape{10, 4, 32});
@@ -237,9 +237,9 @@ TEST_SUITE("host") {
             const Shape src_shape{6, 68};
             const Shape ids_shape{6};
             const Shape dst_shape{32, 68};
-            const auto src = make_meta(src_shape, DataType::U8, &dev0, &buf_src, 4u, 6 * 68, 0x10004u);
-            const auto ids = make_meta(ids_shape, DataType::I32, &dev0, &buf_ids, 0, 6 * 4, 0x20000u);
-            const auto dst = make_meta(dst_shape, DataType::U8, &dev0, &buf_dst, 8u, 32 * 68, 0x30008u);
+            const auto src = make_meta(src_shape, DataType::U8, &dev0, &buf_src, 4u, std::size_t{6} * 68, 0x10004u);
+            const auto ids = make_meta(ids_shape, DataType::I32, &dev0, &buf_ids, 0, std::size_t{6} * 4, 0x20000u);
+            const auto dst = make_meta(dst_shape, DataType::U8, &dev0, &buf_dst, 8u, std::size_t{32} * 68, 0x30008u);
 
             const RowWritePlan plan = validate_row_write_inputs(src, ids, &dst, 0u, 0, &dev0);
             CHECK(plan.row_bytes == 68u);
@@ -256,7 +256,7 @@ TEST_SUITE("host") {
             const Shape dst_shape{16, 68};
             const auto src = make_meta(src_shape, DataType::U8, &dev0, &buf_src, 0, 0, 0u);
             const auto ids = make_meta(ids_shape, DataType::I32, &dev0, &buf_ids, 0, 0, 0u);
-            const auto dst = make_meta(dst_shape, DataType::U8, &dev0, &buf_dst, 0, 16 * 68, 0x30000u);
+            const auto dst = make_meta(dst_shape, DataType::U8, &dev0, &buf_dst, 0, std::size_t{16} * 68, 0x30000u);
 
             const RowWritePlan plan = validate_row_write_inputs(src, ids, &dst, 0u, 0, &dev0);
             CHECK(plan.src_rows == 0u);
@@ -271,7 +271,7 @@ TEST_SUITE("host") {
             const Shape src_shape{4, 16};
             const Shape ids_shape{4};
             const Shape dst_shape{0, 16};
-            const auto src = make_meta(src_shape, DataType::F32, &dev0, &buf_src, 0, 4 * 64, 0x10000u);
+            const auto src = make_meta(src_shape, DataType::F32, &dev0, &buf_src, 0, std::size_t{4} * 64, 0x10000u);
             const auto ids = make_meta(ids_shape, DataType::I32, &dev0, &buf_ids, 0, 16, 0x20000u);
             const auto dst = make_meta(dst_shape, DataType::F32, &dev0, &buf_dst, 0, 0, 0u);
 
@@ -313,9 +313,9 @@ TEST_SUITE("host") {
         const Shape src_shape{4, 68};
         const Shape ids_shape{4};
         const Shape dst_shape{16, 68};
-        const auto valid_src = make_meta(src_shape, DataType::U8, &dev0, &buf_src, 0, 4 * 68, 0x10000u);
-        const auto valid_ids = make_meta(ids_shape, DataType::I32, &dev0, &buf_ids, 0, 4 * 4, 0x20000u);
-        const auto valid_dst = make_meta(dst_shape, DataType::U8, &dev0, &buf_dst, 0, 16 * 68, 0x30000u);
+        const auto valid_src = make_meta(src_shape, DataType::U8, &dev0, &buf_src, 0, std::size_t{4} * 68, 0x10000u);
+        const auto valid_ids = make_meta(ids_shape, DataType::I32, &dev0, &buf_ids, 0, std::size_t{4} * 4, 0x20000u);
+        const auto valid_dst = make_meta(dst_shape, DataType::U8, &dev0, &buf_dst, 0, std::size_t{16} * 68, 0x30000u);
 
         // Uninitialized tensors.
         {
@@ -627,7 +627,7 @@ TEST_SUITE("device") {
         {
             const amiom::Tensor src = amiom::create_device_tensor(Shape{0, 68}, DataType::U8, dev);
             const amiom::Tensor ids = amiom::create_device_tensor(Shape{0}, DataType::I32, dev);
-            const auto dst_init = make_pattern_bytes(8u * 68u, 3001u);
+            const auto dst_init = make_pattern_bytes(std::size_t{8} * 68u, 3001u);
             amiom::Tensor dst = amiom::Tensor::from_vector<std::uint8_t>(dst_init, Shape{8, 68}, DataType::U8, dev);
 
             amiom::ops::row_write(src, ids, dst);
@@ -635,12 +635,12 @@ TEST_SUITE("device") {
 
             const amiom::Tensor alloc_dst = amiom::ops::row_write(src, ids, 8u);
             CHECK(alloc_dst.shape() == Shape{8, 68});
-            CHECK(alloc_dst.to_vector<std::uint8_t>() == std::vector<std::uint8_t>(8u * 68u, 0u));
+            CHECK(alloc_dst.to_vector<std::uint8_t>() == std::vector<std::uint8_t>(std::size_t{8} * 68u, 0u));
         }
 
         // T == 0 no-op.
         {
-            const auto src_host = make_pattern_bytes(3u * 16u, 3002u);
+            const auto src_host = make_pattern_bytes(std::size_t{3} * 16u, 3002u);
             const std::vector<std::int32_t> ids_host{0, 1, 2};
             const amiom::Tensor src =
                 amiom::Tensor::from_vector<std::uint8_t>(src_host, Shape{3, 16}, DataType::U8, dev);

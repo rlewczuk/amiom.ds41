@@ -4,6 +4,7 @@
 // namespace separation, and compact Restore Point binary codec.
 
 #include <doctest/doctest.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <array>
@@ -269,6 +270,7 @@ TEST_CASE("tp_dedup: invalid arguments throw std::invalid_argument without mutat
         dst_ranks.emplace_back(plan, 0, false);
     }
     std::vector<std::span<const std::span<std::byte>>> rank_tables;
+    rank_tables.reserve(4);
     for (int r = 0; r < 4; ++r) {
         rank_tables.emplace_back(dst_ranks[static_cast<std::size_t>(r)].mut_spans);
     }
@@ -424,6 +426,9 @@ TEST_CASE("tp_dedup: compact Restore Point round-trip across full matrix (v2 and
 
                 const std::optional<pc::CompactRestorePointView> decoded = pc::decode_restore_point(spec, wire);
                 REQUIRE(decoded.has_value());
+                if (!(decoded)) {
+                    std::abort();
+                }
                 CHECK(decoded->kv_format == spec.kv_format);
                 CHECK(decoded->position == pos);
                 CHECK(decoded->swa.size() == orig.swa.size());
@@ -554,6 +559,9 @@ TEST_CASE("tp_dedup: encode_restore_point validation and strong exception safety
         CHECK(short_out != short_untouched);
         const std::optional<pc::CompactRestorePointView> decoded = pc::decode_restore_point(v2, short_out);
         REQUIRE(decoded.has_value());
+        if (!(decoded)) {
+            std::abort();
+        }
         CHECK(decoded->engram.tail == good.engram.tail);
     }
     {
@@ -602,6 +610,9 @@ TEST_CASE("tp_dedup: decode_restore_point rejects every corrupt input with std::
     {
         const std::optional<pc::CompactRestorePointView> decoded = pc::decode_restore_point(v2, valid_short);
         REQUIRE(decoded.has_value());
+        if (!(decoded)) {
+            std::abort();
+        }
         CHECK(decoded->engram.next_pos == 2);
         CHECK(decoded->engram.tail_len == 2);
         CHECK(decoded->engram.tail[2] < 0);

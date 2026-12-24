@@ -1094,6 +1094,7 @@ TEST_SUITE("sessions") {
             CacheTargets t{.on = true, .policy = &policy(), .start = uniform(0, 1) == 0 ? 0 : uniform(0, p - 1)};
             const auto positions = [&](std::int64_t count) {  // ascending, unique, in (start, P]
                 std::vector<std::int64_t> out;
+                out.reserve(static_cast<std::size_t>(count));
                 for (std::int64_t i = 0; i < count; ++i) {
                     out.push_back(uniform(t.start + 1, p));
                 }

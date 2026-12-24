@@ -67,7 +67,7 @@ struct MoeMxfp4LaunchConfig {
     [[nodiscard]] bool operator==(const MoeMxfp4LaunchConfig&) const noexcept = default;
 };
 
-enum class MoeMxfp4GemmBackend : int {
+enum class MoeMxfp4GemmBackend : std::uint8_t {
     Empty = 0,
     ZeroOut = 1,
     DecodeGemv = 2,

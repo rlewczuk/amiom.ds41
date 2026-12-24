@@ -55,6 +55,9 @@ TEST_CASE("sweep: expired Entries go first, their objects at the Policy's drop t
     CHECK_FALSE(s.entry("a"));
     const auto o = s.object(ObjectKind::block, c.at(8));
     REQUIRE(o);
+    if (!(o)) {
+        std::abort();
+    }
     CHECK(o->unreferenced_since == 1010);  // the expiry time, not the sweep's
     clock.t = 1014.9;
     s.sweep();

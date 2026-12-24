@@ -46,6 +46,9 @@ TEST_CASE("lower: a queued write is in no Tier until mark reports it") {
     CHECK(s.stats().used_bytes[0] == 3 * charge);  // 2 Blocks and the new Buffer
     const auto queued = s.object(ObjectKind::point, c.at(16));
     REQUIRE(queued);
+    if (!(queued)) {
+        std::abort();
+    }
     CHECK(queued->object.tiers == 0);
     CHECK(s.lookup(c, dry()).cached_tokens == 0);
 
@@ -62,14 +65,18 @@ TEST_CASE("lower: a queued write is in no Tier until mark reports it") {
     b.reset();
     CHECK(s.attach(m.hold, 2, buffer(s)) == Status::ok);
     CHECK(m.hold.objects()[2].host);
-    CHECK(s.object(ObjectKind::point, c.at(16))->object.tiers == (tier_bit(Tier::host) | tier_bit(Tier::ssd)));
+    CHECK(
+        amiom::prompt_cache::test::must_opt(s.object(ObjectKind::point, c.at(16))).object.tiers ==
+        (tier_bit(Tier::host) | tier_bit(Tier::ssd)));
     s.set_host_capacity(8 * charge);  // room for the Buffers attach refuses
     CHECK(s.attach(m.hold, 2, buffer(s)) == Status::exists);
     CHECK(s.attach(m.hold, 0, buffer(s)) == Status::exists);
 
     CHECK(s.mark(Tier::ssd, ObjectKind::block, Key{.lo = 1}, true) == Status::not_found);
     CHECK(s.mark(Tier::ssd, ObjectKind::point, c.at(16), false) == Status::ok);
-    CHECK(s.object(ObjectKind::point, c.at(16))->object.tiers == tier_bit(Tier::host));
+    CHECK(
+        amiom::prompt_cache::test::must_opt(s.object(ObjectKind::point, c.at(16))).object.tiers ==
+        tier_bit(Tier::host));
 }
 
 TEST_CASE("lower: a failed write drops the record") {
@@ -84,7 +91,7 @@ TEST_CASE("lower: a failed write drops the record") {
     CHECK(s.mark(Tier::ssd, ObjectKind::point, c.at(16), false) == Status::ok);
     CHECK_FALSE(s.object(ObjectKind::point, c.at(16)));
     REQUIRE(q.drops.size() == 1);
-    CHECK(s.entry("a")->entry.points.empty());
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry("a")).entry.points.empty());
 }
 
 TEST_CASE("lower: restored Entries and objects from a lower Tier are found, then attached") {
@@ -92,7 +99,7 @@ TEST_CASE("lower: restored Entries and objects from a lower Tier are found, then
     Store first(test_ns(), config(clock));
     const Chain c(test_ns(), ids(17));
     save(first, c, "a", {16}, 16);
-    const Entry saved = first.entry("a")->entry;
+    const Entry saved = amiom::prompt_cache::test::must_opt(first.entry("a")).entry;
 
     Store s(test_ns(), config(clock));
     s.restore_entry(saved);
@@ -101,9 +108,9 @@ TEST_CASE("lower: restored Entries and objects from a lower Tier are found, then
     s.insert_lower(Tier::ssd, ObjectKind::point, c.at(16), 16, payload, 900);
     CHECK(s.stats().blocks[1] == 2);
     CHECK(s.stats().used_bytes[0] == 0);
-    CHECK(s.entry("a")->block_tiers == std::vector<Tiers>(2, tier_bit(Tier::ssd)));
-    CHECK(s.object(ObjectKind::block, c.at(8))->refs == 1);
-    CHECK(s.object(ObjectKind::block, c.at(8))->last_used == 900);
+    CHECK(amiom::prompt_cache::test::must_opt(s.entry("a")).block_tiers == std::vector<Tiers>(2, tier_bit(Tier::ssd)));
+    CHECK(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, c.at(8))).refs == 1);
+    CHECK(amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, c.at(8))).last_used == 900);
 
     Match m = s.lookup(c);
     CHECK(m.cached_tokens == 16);
@@ -119,7 +126,9 @@ TEST_CASE("lower: restored Entries and objects from a lower Tier are found, then
     CHECK(ssd[0].pinned);
     // A lower object never named by an Entry is unreferenced from its insertion.
     s.insert_lower(Tier::ssd, ObjectKind::block, Key{.lo = 1, .hi = 2}, 8, payload, 900);
-    CHECK(s.object(ObjectKind::block, Key{.lo = 1, .hi = 2})->unreferenced_since == clock.t);
+    CHECK(
+        amiom::prompt_cache::test::must_opt(s.object(ObjectKind::block, Key{.lo = 1, .hi = 2})).unreferenced_since ==
+        clock.t);
 }
 
 TEST_CASE("lower: a restored Entry's turns past its tokens are left out, and its head clamped") {
@@ -127,7 +136,7 @@ TEST_CASE("lower: a restored Entry's turns past its tokens are left out, and its
     Store first(test_ns(), config(clock));
     const Chain c(test_ns(), ids(16));
     const Committed out = save(first, c, "", {16}, -1, "g");
-    Entry e = first.entry(out.id)->entry;
+    Entry e = amiom::prompt_cache::test::must_opt(first.entry(out.id)).entry;
     e.turns.push_back({.prompt_end = 0, .prompt_tokens = 100, .generation_end = 120, .matched = 16});
     e.prompt_tokens = 100;
     e.kv_tokens = 120;
@@ -136,6 +145,9 @@ TEST_CASE("lower: a restored Entry's turns past its tokens are left out, and its
     s.restore_entry(e);
     const auto r = s.entry(out.id);
     REQUIRE(r);
+    if (!(r)) {
+        std::abort();
+    }
     CHECK(r->entry.turns.size() == 1);
     CHECK(r->entry.prompt_tokens == 16);
     CHECK(r->entry.kv_tokens == 16);
@@ -150,7 +162,7 @@ TEST_CASE("lower: a second Hold over a loaded object takes its payload by attach
     const Chain c(test_ns(), ids(17));
     save(first, c, "a", {16}, 16);
     Store s(test_ns(), config(clock));
-    s.restore_entry(first.entry("a")->entry);
+    s.restore_entry(amiom::prompt_cache::test::must_opt(first.entry("a")).entry);
     s.insert_lower(Tier::ssd, ObjectKind::block, c.at(8), 8, payload, 900);
     s.insert_lower(Tier::ssd, ObjectKind::block, c.at(16), 16, payload, 900);
     s.insert_lower(Tier::ssd, ObjectKind::point, c.at(16), 16, payload, 900);

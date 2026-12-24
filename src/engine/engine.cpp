@@ -188,13 +188,30 @@ struct RenderCheck {
 struct EngineState {
     EngineState(const Config& config, std::istream& in_, std::ostream& out_, std::ostream& err_, Clock::time_point t0) :
         context_length(config.get_int("context_length")),
-        limits{
-            .context_length = context_length,
-            .max_line_bytes = static_cast<std::size_t>(config.get_int("input.max_line_bytes"))},
-        sessions(static_cast<std::int32_t>(config.get_int("sessions"))),
         beat(std::min<std::int64_t>(config.get_int("step_timeout_ms") / 2, 10'000)),
         chunk_tokens(config.get_int("prefill.chunk_tokens")),
         shared_chunk_tokens(config.get_int("prefill.shared_chunk_tokens")),
+        break_tokens(config.get_int("prompt_cache.log.break_tokens")),
+        ssd_write_mib_s(config.get_int("prompt_cache.ssd.write_mib_s")),
+        ssd_min_free_pct(config.get_number("prompt_cache.ssd.min_free_pct")),
+        ssd_disk_gib(config.fake() ? static_cast<std::uint64_t>(config.get_int("fake.ssd_disk_gib")) : 0),
+        in(in_),
+        out(out_),
+        err(err_),
+        start(t0),
+        last_out(t0),
+        limits{
+            .context_length = context_length,
+            .max_line_bytes = static_cast<std::size_t>(config.get_int("input.max_line_bytes"))},
+        aux_cpus(config.get_cpus("threads.aux_cpus")),
+        retention{
+            .ttl_s = static_cast<double>(config.get_int("prompt_cache.ttl")),
+            .orphan_ttl_s = static_cast<double>(config.get_int("prompt_cache.orphan_ttl")),
+            .min_tokens = static_cast<std::int32_t>(config.get_int("prompt_cache.min_tokens"))},
+        salt(config.get_string("prompt_cache.salt")),
+        dump_dir(config.get_string("prompt_cache.log.dir")),
+        sessions(static_cast<std::int32_t>(config.get_int("sessions"))),
+        cache_read_ms(config.fake() ? static_cast<int>(config.get_int("fake.cache_read_ms")) : 0),
         reproducible(config.get_bool("reproducible")),
         deterministic_exec(reproducible || config.get_bool("deterministic_exec")),
         writable(!config.placement().profile.read_only && !config.placement().profile.shipped_only),
@@ -202,26 +219,9 @@ struct EngineState {
         breakdown(config.get_bool("perf.breakdown")),
         sync_segments(config.get_bool("perf.sync_segments")),
         layer_events(config.get_bool("perf.layer_events")),
-        aux_cpus(config.get_cpus("threads.aux_cpus")),
-        retention{
-            .ttl_s = static_cast<double>(config.get_int("prompt_cache.ttl")),
-            .orphan_ttl_s = static_cast<double>(config.get_int("prompt_cache.orphan_ttl")),
-            .min_tokens = static_cast<std::int32_t>(config.get_int("prompt_cache.min_tokens"))},
-        salt(config.get_string("prompt_cache.salt")),
-        break_tokens(config.get_int("prompt_cache.log.break_tokens")),
-        dump_dir(config.get_string("prompt_cache.log.dir")),
         ssd_persist(config.get_bool("prompt_cache.ssd.persist")),
         ssd_fsync(config.get_bool("prompt_cache.ssd.fsync")),
-        ssd_write_mib_s(config.get_int("prompt_cache.ssd.write_mib_s")),
-        ssd_min_free_pct(config.get_number("prompt_cache.ssd.min_free_pct")),
-        cache_read_ms(config.fake() ? static_cast<int>(config.get_int("fake.cache_read_ms")) : 0),
-        ssd_disk_gib(config.fake() ? static_cast<std::uint64_t>(config.get_int("fake.ssd_disk_gib")) : 0),
-        cache_arrival_first(config.fake() && config.get_bool("fake.cache_arrival_first")),
-        in(in_),
-        out(out_),
-        err(err_),
-        start(t0),
-        last_out(t0) {}
+        cache_arrival_first(config.fake() && config.get_bool("fake.cache_arrival_first")) {}
 
     struct RunningState {  // a running request as fail() reports it: its counts and timings so far
         std::string id;
@@ -233,28 +233,19 @@ struct EngineState {
         Timings timings;
     };
 
+    // Ordered by alignment/size to minimize padding.
     const std::int64_t context_length;  // the config's; L is min(context_length, info.max_context)
-    protocol::Limits limits;            // parse()'s; queue_mutex
-    const std::int32_t sessions;
     // step_progress()'s `busy` after this much stdout silence: with a mark at least every step_timeout_ms, stdout is
     // silent for at most beat + step_timeout_ms, under the Liveness guarantee's step_timeout_ms + 30 s.
     const std::chrono::milliseconds beat;
     const std::int64_t chunk_tokens, shared_chunk_tokens;  // the shared size clamped to the chunk (Config::finish)
-    const bool reproducible, deterministic_exec, writable, request_diag, breakdown, sync_segments, layer_events;
-    const std::vector<int> aux_cpus;
-    const prompt_cache::RetentionConfig retention;  // prompt_cache.ttl, orphan_ttl, min_tokens
-    const std::string salt;                         // prompt_cache.salt
-    const std::int64_t break_tokens;                // prompt_cache.log.break_tokens
+    const std::int64_t break_tokens;                       // prompt_cache.log.break_tokens
     // The Prompt Cache, made by run() before `ready` while it is on, else null (fully off): the Step Thread's part,
     // and the store it owns (thread-safe), which outlives run() for Engine::prompt_cache().
     std::unique_ptr<PromptCache> prompt_cache;
-    const std::string dump_dir;          // prompt_cache.log.dir
-    const bool ssd_persist, ssd_fsync;   // prompt_cache.ssd.persist, .fsync
     const std::int64_t ssd_write_mib_s;  // prompt_cache.ssd.write_mib_s
     const double ssd_min_free_pct;       // prompt_cache.ssd.min_free_pct
-    const int cache_read_ms;             // fake.cache_read_ms: FakeBackend's SSD reads' delay
     const std::uint64_t ssd_disk_gib;    // fake.ssd_disk_gib: FakeBackend's SSD dirs' empty disk; 0: statvfs
-    const bool cache_arrival_first;      // fake.cache_arrival_first: SsdSettings::arrival_first
     // The cache_break dump writer, made by run() with prompt_cache (no thread without dump_dir) and reset before run()
     // returns: it drains its queue there, and run()'s Codec must outlive it. Its warnings come from its own thread.
     std::unique_ptr<CacheDump> dump;
@@ -262,34 +253,40 @@ struct EngineState {
     std::ostream& out;
     std::ostream& err;
     const Clock::time_point start;
-
-    std::mutex queue_mutex;  // guards the members down to out_mutex
-    std::condition_variable queue_cv;
-    std::deque<Request> queue;
-    std::set<std::string, std::less<>> live;  // queued and running ids
-    std::vector<RunningState> running;        // in admission order
-    std::deque<RenderCheck> checks;           // run by the Step Thread before its next admission
-    std::optional<std::string> checking;      // the check the Step Thread runs; its id, never live
-    bool reader_started = false, input_done = false;
-    bool counting = false;  // while the reader encodes, compiles or answers a cache command with the hand-off below
     // The hand-off to the reader's arrival checks (a count, every generate; docs/ENGINE-JSONL.md § Prompts):
     // run()'s Codec, ModelInfo and Vocabulary, set before `ready` and revoked before run() returns; L is
     // limits.context_length.
     const Codec* codec = nullptr;
-    ModelInfo info{};
+    const PromptCache* commands = nullptr;          // prompt_cache, for the reader's cache commands; null while off
+    PromptCache* arrival = nullptr;                 // prompt_cache with its SSD Tier open, for the arrival prefetch
+    Clock::time_point last_out;                     // the last stdout line's write (out_mutex)
+    std::atomic<std::int64_t> exit_deadline_ms{0};  // 0: off
+    protocol::Limits limits;                        // parse()'s; queue_mutex
+    const std::vector<int> aux_cpus;
+    const prompt_cache::RetentionConfig retention;  // prompt_cache.ttl, orphan_ttl, min_tokens
+    std::vector<RunningState> running;              // in admission order
     std::optional<grammar::Vocabulary> vocabulary;
-    const PromptCache* commands = nullptr;  // prompt_cache, for the reader's cache commands; null while off
-    PromptCache* arrival = nullptr;         // prompt_cache with its SSD Tier open, for the arrival prefetch
-
-    std::mutex out_mutex;        // guards writes to out and err, and `silent`
-    Clock::time_point last_out;  // the last stdout line's write (out_mutex)
-    bool silent = false;         // fail() has written its last line, or the engine is gone
-
-    // Grouped by size, not meaning, against padding.
+    const std::string salt;               // prompt_cache.salt
+    const std::string dump_dir;           // prompt_cache.log.dir
+    std::mutex queue_mutex;               // guards the queue/live/running/checks/checking/reader/counting state
+    std::optional<std::string> checking;  // the check the Step Thread runs; its id, never live
+    std::mutex out_mutex;                 // guards writes to out and err, and `silent`
+    std::condition_variable queue_cv;
+    std::set<std::string, std::less<>> live;  // queued and running ids
+    std::deque<Request> queue;
+    std::deque<RenderCheck> checks;  // run by the Step Thread before its next admission
+    ModelInfo info{};
+    const std::int32_t sessions;
+    const int cache_read_ms;  // fake.cache_read_ms: FakeBackend's SSD reads' delay
+    std::atomic<int> fail_code{0};
+    const bool reproducible, deterministic_exec, writable, request_diag, breakdown, sync_segments, layer_events;
+    const bool ssd_persist, ssd_fsync;  // prompt_cache.ssd.persist, .fsync
+    const bool cache_arrival_first;     // fake.cache_arrival_first: SsdSettings::arrival_first
+    bool reader_started = false, input_done = false;
+    bool counting = false;  // while the reader encodes, compiles or answers a cache command with the hand-off below
+    bool silent = false;    // fail() has written its last line, or the engine is gone
     std::atomic<bool> stop{false}, failed{false}, out_bad{false};
     std::atomic<bool> deadline_started{false};
-    std::atomic<int> fail_code{0};
-    std::atomic<std::int64_t> exit_deadline_ms{0};  // 0: off
 
     double t() const { return std::chrono::duration<double>(Clock::now() - start).count(); }
 
@@ -1272,7 +1269,7 @@ json check_render(EngineState& s, Backend& backend, const Codec& codec, const Re
     PromptCache& cache = *s.prompt_cache;
     const std::optional<prompt_cache::EntryInfo> info = cache.store()->entry(c.entry);
     const PromptCache::LastTurn* last = info ? cache.last_turn(*info, c.id) : nullptr;
-    if (!last) {
+    if (!info || !last) {
         return stale_answer(c.entry);
     }
     const prompt_cache::Entry& e = info->entry;
@@ -1876,6 +1873,7 @@ int Engine::run(Backend& backend, const Codec& codec) {
                 std::unique_ptr<prompt_cache::ObjectReader> reads;
                 if (reader::Reader* r = backend.reader()) {
                     std::vector<std::filesystem::path> paths;
+                    paths.reserve(info.prompt_cache_ssd_dirs.size());
                     for (const PromptCacheDir& d : info.prompt_cache_ssd_dirs) {
                         paths.push_back(d.path);
                     }

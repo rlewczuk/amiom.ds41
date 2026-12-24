@@ -184,12 +184,13 @@ public:
         }
         call.hysteresis = hysteresis;
         call.min_gain = min_gain;
+        const bool clearing = call.slots.empty();
         calls.push_back(std::move(call));
         if (inner_ != nullptr) {
             inner_->set_loaned_capacity(slots_per_card_layer, hysteresis, min_gain);
         }
         if (on_set) {
-            on_set(call.slots.empty());
+            on_set(clearing);
         }
     }
 
@@ -630,7 +631,7 @@ TEST_SUITE("host") {
             }
             UsageProfile profile = profile_file(std::move(counts), 40, 384, 1);
             Budgets budgets{.layers = 40, .experts = 384, .picks = 1};
-            budgets.cards.push_back({40 * 2 * kSlotBytes, std::vector<std::uint64_t>(40, kSlotBytes)});
+            budgets.cards.push_back({std::uint64_t{40} * 2 * kSlotBytes, std::vector<std::uint64_t>(40, kSlotBytes)});
             HysteresisPolicy policy(StrataConfig{}, TieredConfig{}, HysteresisConfig{});
             const Placement initial = policy.initial(budgets, profile);
             REQUIRE(initial.cards.size() == 1);
@@ -720,7 +721,8 @@ TEST_SUITE("device") {
         ec_table.num_layers = kLayers;
         ec_table.num_experts = kExperts;
         ec_table.layer_formats.assign(kLayers, fmt);
-        ec_table.map.assign(kLayers * kExperts, model::ExpertSlot{-1, -1});
+        ec_table.map.assign(
+            static_cast<std::size_t>(kLayers) * static_cast<std::size_t>(kExperts), model::ExpertSlot{-1, -1});
         ec_table.pools.resize(1);
         ec_table.pools[0].resize(kLayers);
         for (int l = 0; l < kLayers; ++l) {
@@ -891,7 +893,7 @@ TEST_SUITE("device") {
         HookedDeviceSlotWriter writer;
         PromotionPacingGate gate;
         ExpertCacheConfig ecfg{};
-        ecfg.promotion_chunk_bytes = 16 * 1024;
+        ecfg.promotion_chunk_bytes = std::size_t{16} * 1024;
         ecfg.enable_d2h_demotion = true;
         ecfg.copies_feed_promotions = true;
         ExpertCache cache(ec_table, writer, &host_cache, nullptr, gate, ecfg);
@@ -1225,7 +1227,7 @@ TEST_SUITE("device") {
         {
             const std::size_t order_tail =
                 static_cast<std::size_t>(kLayers) * LoanedSlotPool::required_bytes(1, fmt, exp_shapes);
-            constexpr std::size_t kSyncCopyBytes = 64u * 1024u * 1024u;
+            constexpr std::size_t kSyncCopyBytes = std::size_t{64} * 1024u * 1024u;
             hostcache::ThpPoolConfig sync_pool_cfg{};
             sync_pool_cfg.bytes = kSyncCopyBytes;
             sync_pool_cfg.register_with_hip = true;

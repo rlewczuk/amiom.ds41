@@ -44,6 +44,7 @@ target_compile_definitions(test_conformance
     PRIVATE
         AMIOM_BIN="$<TARGET_FILE:amiom>"
         AMIOM_FAKE_ENGINE_BIN="$<TARGET_FILE:amiom_fake_engine>"
+        AMIOM_TEST_TIMEOUT_FACTOR=${AMIOM_TEST_TIMEOUT_FACTOR}
 )
 amiom_add_test(NAME host_protocol_conformance COMMAND test_conformance LABEL host)
 # The driver's timing bounds are multiplied by this factor, which sanitizer builds raise.

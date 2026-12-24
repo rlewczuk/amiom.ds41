@@ -33,7 +33,7 @@ inline constexpr std::size_t kMoeGgmlLdsSortMaxExperts = 1024u;
 inline constexpr std::size_t kMoeGgmlLdsSortMaxPicks = 4096u;
 inline constexpr std::size_t kMoeGgmlMaxGridYz = 65535u;
 
-enum class GgmlQuantKind : std::uint32_t {
+enum class GgmlQuantKind : std::uint8_t {
     Q8_0 = 0,
     Q6_K = 1,
     Q3_K = 2,
@@ -102,7 +102,7 @@ struct MoeGgmlLaunchConfig {
     [[nodiscard]] bool operator==(const MoeGgmlLaunchConfig&) const noexcept = default;
 };
 
-enum class MoeGgmlGemmBackend : int {
+enum class MoeGgmlGemmBackend : std::uint8_t {
     Empty = 0,
     ZeroOut = 1,
     DecodeGemv = 2,

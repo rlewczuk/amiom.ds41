@@ -13,8 +13,9 @@
 TEST_CASE("thread CPU time counts this thread's work, not its waits") {
     const amiom::test::CpuTimer waiting;
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    MESSAGE("CPU time over a 100 ms sleep: " << waiting.ms() << " ms");
-    CHECK(waiting.ms() < 20.0);
+    const double waited_ms = waiting.ms();
+    MESSAGE("CPU time over a 100 ms sleep: " << waited_ms << " ms");
+    CHECK(waited_ms < 20.0);
     // Work advances it, so a bound on it can fail.
     const amiom::test::CpuTimer work;
     volatile std::uint64_t x = 1;

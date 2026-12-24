@@ -353,7 +353,7 @@ std::optional<KernelBinding> QuantFormatRegistry::gpu_kernel(gguf::Type type) co
     return it->second;
 }
 
-ScopedCpuKernel::ScopedCpuKernel(gguf::Type type, KernelBinding binding) : type_(type), active_(true) {
+ScopedCpuKernel::ScopedCpuKernel(gguf::Type type, const KernelBinding& binding) : type_(type), active_(true) {
     QuantFormatRegistry::instance().register_cpu_kernel(type_, binding);
 }
 
@@ -377,7 +377,7 @@ ScopedCpuKernel& ScopedCpuKernel::operator=(ScopedCpuKernel&& other) noexcept {
     return *this;
 }
 
-ScopedGpuKernel::ScopedGpuKernel(gguf::Type type, KernelBinding binding) : type_(type), active_(true) {
+ScopedGpuKernel::ScopedGpuKernel(gguf::Type type, const KernelBinding& binding) : type_(type), active_(true) {
     QuantFormatRegistry::instance().register_gpu_kernel(type_, binding);
 }
 

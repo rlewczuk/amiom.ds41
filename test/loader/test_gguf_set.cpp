@@ -75,6 +75,7 @@ std::vector<fs::path> write_sharded(const fs::path& dir, const std::string& pref
     const std::uint16_t count = 3;
     const std::int32_t total_tensors = static_cast<std::int32_t>(4 + 3 * spec.layers);
     std::vector<fs::path> paths;
+    paths.reserve(count);
     for (std::uint16_t s = 0; s < count; ++s) {
         paths.push_back(dir / std::format("{}-{:05d}-of-{:05d}.gguf", prefix, s + 1, count));
     }
@@ -221,7 +222,7 @@ TEST_SUITE("host") {
             CHECK(s0.offset == gate_info->info->offset);
             CHECK(s0.size == 34816);
             CHECK(s2.file == 0);
-            CHECK(s2.offset == gate_info->info->offset + 2 * 34816);
+            CHECK(s2.offset == gate_info->info->offset + 2ULL * 34816ULL);
             CHECK(s2.size == 34816);
 
             const auto up_s1 = set.expert_slice(0, Matrix::up, 1);
@@ -408,7 +409,7 @@ TEST_SUITE("host") {
 
     TEST_CASE("gguf_set: rejects invalid headers, shards, duplicates, and shapes with LoadError") {
         const TempDir dir;
-        const fs::path base = dir.root();
+        const fs::path& base = dir.root();
         const MiniModelSpec spec{};
 
         SUBCASE("wrong general.architecture") {

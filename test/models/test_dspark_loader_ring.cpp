@@ -150,7 +150,7 @@ std::vector<std::int32_t> expected_topk(DsparkSessionCursor cursor, int window_s
         }
     }
     for (int j = 0; j < block_size; ++j) {
-        out[static_cast<std::size_t>(window_size + j)] = window_size + j;
+        out[static_cast<std::size_t>(window_size) + static_cast<std::size_t>(j)] = window_size + j;
     }
     return out;
 }
@@ -706,6 +706,7 @@ TEST_SUITE("host") {
             amiom::model::detail::validate_dspark_ring_config(
                 dspark,
                 {&d0, 1},
+                // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange) -- intentional invalid mode test
                 DsparkRingConfig{.world_size = 1, .mode = static_cast<amiom::model::DsparkKvMode>(7)}),
             std::invalid_argument);
     }
@@ -840,7 +841,7 @@ std::filesystem::path write_dspark_fixture(const std::filesystem::path& path, co
     if (spec.q8_0) {
         fc_patches.push_back({0u, q8_patch});
     }
-    add(gpref + "fc.weight", dense_t, {3u * kFixDim, kFixDim}, std::move(fc_patches));
+    add(gpref + "fc.weight", dense_t, {std::uint64_t{3} * kFixDim, kFixDim}, std::move(fc_patches));
     add(gpref + "markov_w1.weight", Type::BF16, {kFixMarkov, kFixVocab});
     std::vector<GgufWriter::SparsePatch> mw2_patches;
     if (spec.q8_0) {
@@ -864,14 +865,20 @@ std::filesystem::path write_dspark_fixture(const std::filesystem::path& path, co
         if (spec.non_exact_bf16 && !spec.q8_0 && s == 0) {
             wqb_patches.push_back({0u, bf16_patch(non_exact_bits)});
         }
-        add(sp + "attn_q_b.weight", dense_t, {kFixQLora, kFixHeads * kFixHeadDim}, std::move(wqb_patches));
+        add(sp + "attn_q_b.weight",
+            dense_t,
+            {kFixQLora, std::uint64_t{kFixHeads} * kFixHeadDim},
+            std::move(wqb_patches));
         add(sp + "attn_kv.weight", dense_t, {kFixDim, kFixHeadDim});
         std::vector<GgufWriter::SparsePatch> woa_patches;
         if (spec.q8_0 && s == 0) {
             woa_patches.push_back({0u, q8_patch});
         }
-        add(sp + "attn_output_a.weight", dense_t, {kFixGroupIn, kFixOGroups * kFixOLora}, std::move(woa_patches));
-        add(sp + "attn_output_b.weight", dense_t, {kFixOGroups * kFixOLora, kFixDim});
+        add(sp + "attn_output_a.weight",
+            dense_t,
+            {kFixGroupIn, std::uint64_t{kFixOGroups} * kFixOLora},
+            std::move(woa_patches));
+        add(sp + "attn_output_b.weight", dense_t, {std::uint64_t{kFixOGroups} * kFixOLora, kFixDim});
         add(sp + "ffn_norm.weight", Type::F32, {kFixDim});
         add(sp + "ffn_gate_inp.weight", Type::F32, {kFixDim, kFixExperts});
         add(sp + "exp_probs_b.bias", Type::F32, {kFixExperts});
@@ -882,10 +889,10 @@ std::filesystem::path write_dspark_fixture(const std::filesystem::path& path, co
         }
         add(sp + "ffn_up_shexp.weight", dense_t, {kFixDim, kFixInter});
         add(sp + "ffn_down_shexp.weight", dense_t, {kFixInter, kFixDim});
-        add(sp + "hc_attn_fn.weight", Type::F32, {kFixHcMult * kFixDim, kFixHcMix});
+        add(sp + "hc_attn_fn.weight", Type::F32, {std::uint64_t{kFixHcMult} * kFixDim, kFixHcMix});
         add(sp + "hc_attn_base.weight", Type::F32, {kFixHcMix});
         add(sp + "hc_attn_scale.weight", Type::F32, {3});
-        add(sp + "hc_ffn_fn.weight", Type::F32, {kFixHcMult * kFixDim, kFixHcMix});
+        add(sp + "hc_ffn_fn.weight", Type::F32, {std::uint64_t{kFixHcMult} * kFixDim, kFixHcMix});
         add(sp + "hc_ffn_base.weight", Type::F32, {kFixHcMix});
         add(sp + "hc_ffn_scale.weight", Type::F32, {3});
         std::vector<GgufWriter::SparsePatch> gate_patches;
@@ -1028,7 +1035,7 @@ TEST_SUITE("device") {
             CHECK(dw.config.target_layer_ids == std::array<int, 3>{37, 38, 39});
             REQUIRE(dw.ranks.size() == 1u);
             const auto& rw = dw.ranks[0];
-            CHECK(rw.main_proj.shape() == Shape{static_cast<std::size_t>(kFixDim), 3u * kFixDim});
+            CHECK(rw.main_proj.shape() == Shape{static_cast<std::size_t>(kFixDim), std::size_t{3} * kFixDim});
             CHECK(rw.main_proj.dtype() == amiom::DataType::BF16);
             CHECK(rw.main_norm.shape() == Shape{static_cast<std::size_t>(kFixDim)});
             CHECK(rw.main_norm.dtype() == amiom::DataType::F32);
@@ -1138,7 +1145,7 @@ TEST_SUITE("device") {
                     CHECK(dw.experts.local_slot(s, e) == e);
                 }
             }
-            CHECK(dw.experts.resident_bytes(0) == 3u * kFixExperts * 3u * kFixExpertSliceBytes);
+            CHECK(dw.experts.resident_bytes(0) == std::size_t{3} * kFixExperts * 3u * kFixExpertSliceBytes);
             CHECK(dw.total_vram_bytes(0) == dev.allocated_bytes() - before);
             CHECK_THROWS_AS((void)dw.total_vram_bytes(1), std::out_of_range);
             CHECK_THROWS_AS((void)dw.total_vram_bytes(-1), std::out_of_range);
@@ -1189,7 +1196,7 @@ TEST_SUITE("device") {
             CHECK(dw.config.markov_rank == kFixMarkov);
             CHECK(dw.config.expert_count == kFixExperts);
             const auto& rw = dw.ranks[0];
-            CHECK(rw.main_proj.shape() == Shape{static_cast<std::size_t>(kFixDim), 3u * kFixDim});
+            CHECK(rw.main_proj.shape() == Shape{static_cast<std::size_t>(kFixDim), std::size_t{3} * kFixDim});
             CHECK(rw.main_proj.dtype() == amiom::DataType::BF16);
             CHECK(rw.conf_proj.dtype() == amiom::DataType::F32);
             CHECK(rw.conf_proj.shape() == Shape{1u, static_cast<std::size_t>(kFixDim + kFixMarkov)});
@@ -1206,7 +1213,7 @@ TEST_SUITE("device") {
             CHECK(dw.fp8_repack_stats.attempted_matrices == 15u);
             CHECK(dw.fp8_repack_stats.repacked_matrices == 15u);
             CHECK(dw.fp8_repack_stats.fallback_matrices == 0u);
-            CHECK(dw.experts.resident_bytes(0) == 3u * kFixExperts * 3u * kFixExpertSliceBytes);
+            CHECK(dw.experts.resident_bytes(0) == std::size_t{3} * kFixExperts * 3u * kFixExpertSliceBytes);
             CHECK(dw.total_vram_bytes(0) == dev.allocated_bytes() - before);
         }
 
@@ -1226,7 +1233,7 @@ TEST_SUITE("device") {
             CHECK(dw.config.markov_rank == kFixMarkov);
             CHECK(dw.config.expert_count == kFixExperts);
             const auto& rw = dw.ranks[0];
-            CHECK(rw.main_proj.shape() == Shape{static_cast<std::size_t>(kFixDim), 3u * kFixDim});
+            CHECK(rw.main_proj.shape() == Shape{static_cast<std::size_t>(kFixDim), std::size_t{3} * kFixDim});
             CHECK(rw.main_proj.dtype() == amiom::DataType::BF16);
             CHECK(first_bf16_element(rw.main_proj, dev) == doctest::Approx(0.5f));
             CHECK(rw.conf_proj.dtype() == amiom::DataType::F32);
@@ -1272,7 +1279,7 @@ TEST_SUITE("device") {
             CHECK(dw.fp8_repack_stats.attempted_matrices == 0u);
             CHECK(dw.fp8_repack_stats.repacked_matrices == 0u);
             CHECK(dw.fp8_repack_stats.fallback_matrices == 0u);
-            CHECK(dw.experts.resident_bytes(0) == 3u * kFixExperts * 3u * kFixExpertSliceBytes);
+            CHECK(dw.experts.resident_bytes(0) == std::size_t{3} * kFixExperts * 3u * kFixExpertSliceBytes);
             CHECK(dw.total_vram_bytes(0) == dev.allocated_bytes() - before);
         }
     }
@@ -1388,6 +1395,7 @@ std::vector<std::int32_t> pool_topk(const DsparkRingPool& pool, int session) {
 TEST_SUITE("device") {
     // Disk writes: 8-64 MiB transient amd_comgr Tensile .co unpack on the first M > 8 hipBLASLt BF16 dispatch
     // (128-row prime/restore); the rest of the case writes ~0 B.
+    // Disk writes (~58 MiB): ROCm libamd_comgr fatbin/JIT temp files in $TMPDIR on first hipBLASLt/rocBLAS init.
     TEST_CASE("device_dspark_loader_ring: ring projection, double aliasing, prime/restore parity, zero-alloc") {
         const DsparkConfig cfg = make_ring_cfg();
 
@@ -1409,10 +1417,10 @@ TEST_SUITE("device") {
                 mode == DsparkKvMode::CompactFp8 ? amiom::DataType::U8 : amiom::DataType::BF16;
             CHECK(pool.mode() == mode);
             CHECK(pool.config().mode == mode);
-            CHECK(pool.total_vram_bytes(0) == 12u * 256u * row_bytes * 3u);
+            CHECK(pool.total_vram_bytes(0) == std::size_t{12} * 256u * row_bytes * 3u);
             for (int s = 0; s < 3; ++s) {
                 const auto ring = pool.stage_ring(0, s);
-                CHECK(ring.shape() == Shape{12u * 256u, row_width});
+                CHECK(ring.shape() == Shape{std::size_t{12} * 256u, row_width});
                 CHECK(ring.dtype() == ring_dtype);
                 const auto view = pool.session_ring_view(0, s, 0);
                 CHECK(view.shape() == Shape{256u, row_width});
@@ -1569,7 +1577,7 @@ TEST_SUITE("device") {
             const auto taps_first2 = make_ring_taps(dev, {+1, -1}, 2u);
             pool.update_context_from_taps(weights, 6, 0, taps_first2, scratch);
             const auto taps_rows23 = taps4.view(
-                2u * 3u * kRingDim * sizeof(std::uint16_t),
+                std::size_t{2} * 3u * kRingDim * sizeof(std::uint16_t),
                 Shape{2u, 3u * static_cast<std::size_t>(kRingDim)},
                 amiom::DataType::BF16);
             pool.update_context_from_taps(weights, 7, 5, taps_rows23, scratch);
@@ -2121,7 +2129,7 @@ TEST_SUITE("model") {
                 DsparkRingPool rpool(dw.config, {&d0, &d1, &d2, &d3}, rcfg);
                 auto rscratch = amiom::model::DsparkRingScratch::allocate(
                     {&d0, &d1, &d2, &d3}, 128u, dw.config, DsparkKvMode::CompactFp8);
-                const std::size_t cols = 3u * 5120u;
+                const std::size_t cols = std::size_t{3} * 5120u;
                 std::vector<std::uint16_t> taps_host(128u * cols);
                 for (std::size_t row = 0; row < 128u; ++row) {
                     for (std::size_t c = 0; c < cols; ++c) {

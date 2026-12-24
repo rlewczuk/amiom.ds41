@@ -135,10 +135,11 @@ public:
             if (errors[i]) {
                 std::rethrow_exception(errors[i]);
             }
-            if (!opened[i]) {
+            auto& slot = opened[i];
+            if (!slot) {
                 throw std::logic_error("RefDump::open_all: " + paths[i].string() + " was neither opened nor failed");
             }
-            out.push_back(std::move(*opened[i]));
+            out.push_back(std::move(*slot));
         }
         return out;
     }
@@ -515,6 +516,9 @@ struct PromptIds {
     for (std::size_t i = 0; i < golden_logits.size(); ++i) {
         sum_exp_g += std::exp(static_cast<double>(golden_logits[i]) - max_g);
         sum_exp_a += std::exp(static_cast<double>(actual_logits[i]) - max_a);
+    }
+    if (!(sum_exp_g > 0.0) || !(sum_exp_a > 0.0)) {
+        return std::numeric_limits<double>::quiet_NaN();
     }
     const double lse_g = max_g + std::log(sum_exp_g);
     const double lse_a = max_a + std::log(sum_exp_a);
@@ -1093,8 +1097,8 @@ struct RefCompareDriver {
         model::KvCache& kv_cache,
         int world_size,
         std::vector<model::KvCacheScratch>& scratches,
-        std::function<std::vector<float>(const std::vector<float>&)> pad_compress_kv = {},
-        std::function<std::vector<float>(const std::vector<float>&)> pad_index_k = {},
+        const std::function<std::vector<float>(const std::vector<float>&)>& pad_compress_kv = {},
+        const std::function<std::vector<float>(const std::vector<float>&)>& pad_index_k = {},
         std::optional<std::int64_t> decode_step_pos = std::nullopt) {
         const auto& table = kv_cache.layer_table();
         const int kv_group = table[kv_source_layer].kv_group;

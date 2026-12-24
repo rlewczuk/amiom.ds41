@@ -253,11 +253,11 @@ struct DoubleBufferedPrefillH2d::Impl {
                     }
                     try {
                         xfer.synchronize();
-                    } catch (...) {
+                    } catch (...) {  // NOLINT(bugprone-empty-catch) -- noexcept destructor cleanup
                     }
                     try {
                         comp->synchronize();
-                    } catch (...) {
+                    } catch (...) {  // NOLINT(bugprone-empty-catch) -- noexcept destructor cleanup
                     }
                 }
             }

@@ -369,8 +369,9 @@ inline std::vector<float> hc_post(
                 const float v1 = residual[(r * 4u + 1u) * dim + d];
                 const float v2 = residual[(r * 4u + 2u) * dim + d];
                 const float v3 = residual[(r * 4u + 3u) * dim + d];
-                const float res_mix =
-                    cv[3u * 4u + j] * v3 + (cv[2u * 4u + j] * v2 + (cv[1u * 4u + j] * v1 + cv[0u * 4u + j] * v0));
+                const float res_mix = cv[std::size_t{3} * 4u + j] * v3 +
+                                      (cv[std::size_t{2} * 4u + j] * v2 +
+                                       (cv[std::size_t{1} * 4u + j] * v1 + cv[std::size_t{0} * 4u + j] * v0));
                 out[(r * 4u + j) * dim + d] = pv[j] * x[r * dim + d] + res_mix;
             }
         }

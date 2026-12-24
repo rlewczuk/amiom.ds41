@@ -159,8 +159,8 @@ TEST_SUITE("host") {
         // Valid allocating, out-of-place, and exact in-place views across all modes.
         for (RoundingMode mode : {RoundingMode::Fp8E8m0, RoundingMode::Fp4E8m0, RoundingMode::Fp4E4m3}) {
             const std::size_t bs = default_block_size(mode);
-            const auto x = make_meta(s2d, DataType::BF16, &dev0, &buf_x, 2u, 4u * 512u * 2u);
-            const auto out = make_meta(s2d, DataType::BF16, &dev0, &buf_out, 6u, 4u * 512u * 2u);
+            const auto x = make_meta(s2d, DataType::BF16, &dev0, &buf_x, 2u, std::size_t{4} * 512u * 2u);
+            const auto out = make_meta(s2d, DataType::BF16, &dev0, &buf_out, 6u, std::size_t{4} * 512u * 2u);
             const QuantizedOutputSpec spec = validate_round_inputs(x, mode, bs, nullptr, &dev0);
             CHECK(spec.rows == 4u);
             CHECK(spec.cols == 512u);
@@ -172,7 +172,7 @@ TEST_SUITE("host") {
 
         // Rank-3 and zero-row shapes are valid; odd block_size allowed for Fp8E8m0, rejected for Fp4*.
         {
-            const auto x3 = make_meta(s3d, DataType::BF16, &dev0, &buf_x, 0u, 2u * 3u * 64u * 2u);
+            const auto x3 = make_meta(s3d, DataType::BF16, &dev0, &buf_x, 0u, std::size_t{2} * 3u * 64u * 2u);
             const QuantizedOutputSpec spec = validate_round_inputs(x3, RoundingMode::Fp8E8m0, 32u, nullptr, nullptr);
             CHECK(spec.rows == 6u);
             CHECK(spec.cols == 64u);
@@ -881,7 +881,7 @@ TEST_SUITE("device") {
 
         // Rank-3 tensor: [2, 3, 64]
         const std::vector<std::uint16_t> h_x = build_synthetic_edge_inputs(RoundingMode::Fp4E4m3, 16u);
-        std::vector<std::uint16_t> h_3d(h_x.begin(), h_x.begin() + 2 * 3 * 64);
+        std::vector<std::uint16_t> h_3d(h_x.begin(), h_x.begin() + std::ptrdiff_t{2} * 3 * 64);
         const HostRoundingRef ref = ref_quantize_blocks(h_3d, RoundingMode::Fp4E4m3, 16u);
         const amiom::Tensor d_x =
             amiom::Tensor::from_vector(std::span<const std::uint16_t>{h_3d}, Shape{2, 3, 64}, DataType::BF16, dev);
@@ -1014,8 +1014,10 @@ TEST_SUITE("device") {
             for (int round = 0; round < 3; ++round) {
                 std::vector<std::uint16_t> h_x_full((kActiveRows + kPadRows) * kCols, kPoisonBf16);
                 for (std::size_t i = 0; i < kActiveRows * kCols; ++i) {
-                    const float val = static_cast<float>((static_cast<int>((i * 37u + round * 101u) % 201u) - 100)) *
-                                      std::ldexp(1.0f, (round - 1) * 3);
+                    const float val =
+                        static_cast<float>(
+                            (static_cast<int>((i * 37u + static_cast<std::size_t>(round) * 101u) % 201u) - 100)) *
+                        std::ldexp(1.0f, (round - 1) * 3);
                     h_x_full[i] = ref_f32_to_bf16_rne(val);
                 }
                 const HostRoundingRef ref =
@@ -1178,8 +1180,10 @@ TEST_SUITE("device") {
             for (int round = 0; round < 3; ++round) {
                 std::vector<std::uint16_t> h_x_full((kActiveRows + kPadRows) * layout.in_cols, kPoisonBf16);
                 for (std::size_t i = 0; i < kActiveRows * layout.in_cols; ++i) {
-                    const float val = static_cast<float>((static_cast<int>((i * 53u + round * 131u) % 257u) - 128)) *
-                                      std::ldexp(1.0f, round - 2);
+                    const float val =
+                        static_cast<float>(
+                            (static_cast<int>((i * 53u + static_cast<std::size_t>(round) * 131u) % 257u) - 128)) *
+                        std::ldexp(1.0f, round - 2);
                     h_x_full[i] = ref_f32_to_bf16_rne(val);
                 }
                 const std::vector<std::uint8_t> expected = ref_pack_kv(

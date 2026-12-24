@@ -119,7 +119,7 @@ TEST_SUITE("host") {
             CHECK(p.use_split_k);
             CHECK(p.num_splits == 2u);
             CHECK(p.split_cols == kTopkChunkCols);
-            CHECK(p.cand_bytes == 2u * 512u * sizeof(std::uint64_t));
+            CHECK(p.cand_bytes == std::size_t{2} * 512u * sizeof(std::uint64_t));
             CHECK(p.counts_offset == 8192u);
             CHECK(p.counts_bytes == 2u * sizeof(std::uint32_t));
             CHECK(p.scratch_bytes == kTopkScratchAlign + 8192u + 8u);

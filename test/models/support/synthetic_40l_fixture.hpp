@@ -101,8 +101,8 @@ inline amiom::Tensor make_det_bf16_tensor(amiom::Shape shape, float scale, int s
     const std::size_t n = shape.numel();
     std::vector<std::uint16_t> host(n);
     for (std::size_t i = 0u; i < n; ++i) {
-        const std::uint32_t h =
-            static_cast<std::uint32_t>((i * 2654435761u) ^ (static_cast<std::uint32_t>(seed) * 2246822519u));
+        const std::uint32_t h = static_cast<std::uint32_t>(
+            (i * 2654435761ULL) ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(seed)) * 2246822519ULL));
         const float v = (static_cast<float>(h & 0xFFFFu) / 32768.0f - 1.0f) * scale;
         host[i] = amiom::BFloat16::from_float_rne(v).bits;
     }
@@ -183,7 +183,8 @@ inline amiom::model::BackboneWeights make_synthetic_40l_tp_weights(
             .matrix_dtypes = {amiom::DataType::MXFP4, amiom::DataType::MXFP4, amiom::DataType::MXFP4},
             .matrix_slice_bytes = {w1_slice, w3_slice, w2_slice},
         });
-    bw.expert_slots.map.resize(static_cast<std::size_t>(args.n_layers * args.n_routed_experts));
+    bw.expert_slots.map.resize(
+        static_cast<std::size_t>(args.n_layers) * static_cast<std::size_t>(args.n_routed_experts));
     bw.expert_slots.pools.resize(W);
 
     for (std::size_t r = 0; r < W; ++r) {
@@ -278,7 +279,9 @@ inline amiom::model::BackboneWeights make_synthetic_40l_tp_weights(
             for (std::size_t k = 0; k < EL; ++k) {
                 const auto e = static_cast<int>(r * EL + k);
                 pool.expert_ids.push_back(e);
-                bw.expert_slots.map[static_cast<std::size_t>(l * args.n_routed_experts + e)] =
+                bw.expert_slots.map
+                    [static_cast<std::size_t>(l) * static_cast<std::size_t>(args.n_routed_experts) +
+                     static_cast<std::size_t>(e)] =
                     amiom::model::ExpertSlot{.rank = static_cast<std::int8_t>(r), .slot = static_cast<int>(k)};
             }
         }
@@ -391,9 +394,9 @@ inline Synthetic40lEngram make_synthetic_40l_engram(amiom::Device& dev) {
     for (int i = 0; i < args.vocab_size; ++i) {
         token_map[static_cast<std::size_t>(i)] = i * 3 + 1;
     }
-    std::vector<std::int64_t> primes(2u * amiom::engram::kColumns);
-    std::vector<std::int64_t> offsets(2u * amiom::engram::kColumns);
-    std::vector<std::int64_t> mults(2u * amiom::engram::kMultipliers);
+    std::vector<std::int64_t> primes(std::size_t{2} * amiom::engram::kColumns);
+    std::vector<std::int64_t> offsets(std::size_t{2} * amiom::engram::kColumns);
+    std::vector<std::int64_t> mults(std::size_t{2} * amiom::engram::kMultipliers);
     for (std::size_t t = 0u; t < 2u; ++t) {
         for (int c = 0; c < amiom::engram::kColumns; ++c) {
             const std::int64_t p = std::max<std::int64_t>(2, kRows / 2 - (c % 5));
