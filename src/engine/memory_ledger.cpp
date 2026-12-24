@@ -221,10 +221,12 @@ MemoryLedger split_memory(const LedgerInputs& in, const placement::UsageProfile&
     if (in.routed_expert_bytes > 0) {
         const std::uint64_t needed =
             in.routed_expert_bytes > in.vram_expert_cache ? in.routed_expert_bytes - in.vram_expert_cache : 0;
-        const std::uint64_t max_slot = sizes.empty() ? 0 : sizes.back();
+        const std::uint64_t spare_bytes = vram_promotion_spare_bytes(in.cards, in.layers, in.slot_bytes);
         // Account for per-layer per-card VRAM promotion spares (keep_spare = true) plus striping slack.
-        const std::uint64_t spare_slack =
-            std::max<std::uint64_t>(2 * kGiB, std::uint64_t{in.cards} * in.layers * max_slot + kGiB);
+        const std::uint64_t spare_with_slack = spare_bytes <= std::numeric_limits<std::uint64_t>::max() - kGiB
+                                                   ? spare_bytes + kGiB
+                                                   : std::numeric_limits<std::uint64_t>::max();
+        const std::uint64_t spare_slack = std::max<std::uint64_t>(2 * kGiB, spare_with_slack);
         const std::uint64_t raw_ceiling = needed + floors + spare_slack;
         const std::uint64_t ceiling = (raw_ceiling + kThpPage - 1) / kThpPage * kThpPage;
         if (host > ceiling) {
@@ -325,14 +327,39 @@ std::uint64_t resident_host_bytes(const MemoryLedger& host) {
     return host_bytes;
 }
 
+std::uint64_t effective_vram_expert_cache(std::uint64_t vram_expert_cache, std::uint64_t spare_bytes) {
+    return vram_expert_cache > spare_bytes ? vram_expert_cache - spare_bytes : 0;
+}
+
 }  // namespace
 
-void check_exclusive_residency(const VramLedger& vram, const MemoryLedger& host, std::uint64_t routed_expert_bytes) {
+std::uint64_t vram_promotion_spare_bytes(
+    std::uint32_t cards, std::uint16_t layers, const std::vector<std::uint64_t>& slot_bytes) {
+    if (cards == 0 || layers == 0 || slot_bytes.empty()) {
+        return 0;
+    }
+    const std::uint64_t max_slot = *std::max_element(slot_bytes.begin(), slot_bytes.end());
+    const unsigned __int128 total = static_cast<unsigned __int128>(cards) * layers * max_slot;
+    return total > std::numeric_limits<std::uint64_t>::max() ? std::numeric_limits<std::uint64_t>::max()
+                                                             : static_cast<std::uint64_t>(total);
+}
+
+void check_exclusive_residency(
+    const VramLedger& vram,
+    const MemoryLedger& host,
+    std::uint64_t routed_expert_bytes,
+    std::uint64_t vram_spare_bytes) {
+    const std::uint64_t effective_vram = effective_vram_expert_cache(vram.expert_cache, vram_spare_bytes);
     const std::uint64_t host_bytes = resident_host_bytes(host);
-    if (static_cast<unsigned __int128>(vram.expert_cache) + host_bytes < routed_expert_bytes) {
+    if (static_cast<unsigned __int128>(effective_vram) + host_bytes < routed_expert_bytes) {
+        std::string vram_detail = bytes_text(effective_vram);
+        if (vram_spare_bytes > 0) {
+            vram_detail += " (" + bytes_text(vram.expert_cache) + " minus " + bytes_text(vram_spare_bytes) +
+                           " VRAM promotion spares)";
+        }
         throw LedgerFailure(
             "memory: cap " + bytes_text(host.cap) + " (" + cap_source_name(host.cap_source) + "): the Expert Cache's " +
-                bytes_text(vram.expert_cache) + " and the Host Cache's " + bytes_text(host_bytes) +
+                vram_detail + " and the Host Cache's " + bytes_text(host_bytes) +
                 " fall short of the Routed Experts' " + bytes_text(routed_expert_bytes) + " for exclusive residency" +
                 "; raise memory.cap_mib or RLIMIT_MEMLOCK",
             host,
@@ -353,7 +380,12 @@ bool every_record_resident(const MemoryLedger& l, const LedgerInputs& in) {
     if (l.host.classes.empty() || resident >= std::uint64_t{in.layers} * in.experts) {
         return true;
     }
-    return in.routed_expert_bytes > 0 && in.vram_expert_cache + resident_bytes >= in.routed_expert_bytes;
+    if (in.routed_expert_bytes == 0) {
+        return false;
+    }
+    const std::uint64_t effective_vram = effective_vram_expert_cache(
+        in.vram_expert_cache, vram_promotion_spare_bytes(in.cards, in.layers, in.slot_bytes));
+    return static_cast<unsigned __int128>(effective_vram) + resident_bytes >= in.routed_expert_bytes;
 }
 
 }  // namespace
@@ -420,8 +452,10 @@ PromptCacheLedger resolve_prompt_cache(
     if (mib) {
         return {.ledger = split_memory(in, profile), .host = host};
     }
+    const std::uint64_t effective_vram = effective_vram_expert_cache(
+        in.vram_expert_cache, vram_promotion_spare_bytes(in.cards, in.layers, in.slot_bytes));
     const auto exclusive_fits = [&](const MemoryLedger& l) {
-        return static_cast<unsigned __int128>(in.vram_expert_cache) + resident_host_bytes(l) >= in.routed_expert_bytes;
+        return static_cast<unsigned __int128>(effective_vram) + resident_host_bytes(l) >= in.routed_expert_bytes;
     };
     try {
         MemoryLedger with_pc = split_memory(in, profile);
@@ -461,7 +495,8 @@ ExclusiveLedgerPlan plan_exclusive_ledgers(
                 pc = pcl.host;
             }
             if (in.check_exclusive && in.routed_expert_bytes > 0) {
-                check_exclusive_residency(vram, host, in.routed_expert_bytes);
+                const std::uint64_t spare_bytes = vram_promotion_spare_bytes(lin.cards, lin.layers, lin.slot_bytes);
+                check_exclusive_residency(vram, host, in.routed_expert_bytes, spare_bytes);
             }
             return ExclusiveLedgerPlan{.vram = std::move(vram), .host = std::move(host), .prompt_cache = pc};
         } catch (LedgerFailure& f) {

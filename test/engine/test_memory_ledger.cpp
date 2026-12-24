@@ -537,6 +537,31 @@ TEST_SUITE("memory") {
             CHECK(l.host.bytes == (floors + (2ULL << 20) - 1) / (2ULL << 20) * (2ULL << 20));
             CHECK_THROWS_AS(resolve_sweep(32'768, in, mxfp4_scratch, shipped(), true), LedgerFailure);
         }
+        SUBCASE("exclusive residency in resolve_sweep subtracts VRAM promotion spares") {
+            LedgerInputs in = mxfp4_at(200 * kGiB);
+            in.cards = 4;
+            in.register_with_hip = true;
+            const std::uint64_t routed = std::uint64_t{40} * 384 * kMxfp4Slot;
+            const std::uint64_t spares = vram_promotion_spare_bytes(in.cards, in.layers, in.slot_bytes);
+            LedgerInputs probe_in = in;
+            probe_in.host_form_scratch = mxfp4_scratch(in.chunk_tokens);
+            const MemoryLedger probe = split_memory(probe_in, shipped());
+            REQUIRE(probe.host.classes.size() == 1);
+            const std::uint64_t usable =
+                std::uint64_t{probe.host.classes[0].slots - probe.host.classes[0].reserve_floor} * kMxfp4Slot;
+            in.routed_expert_bytes = routed;
+            // Raw vram + usable >= routed, but subtracting spares leaves some records offline -> sweep runs.
+            in.vram_expert_cache = routed - usable + 128ULL * (1ULL << 20);
+            REQUIRE(in.vram_expert_cache > spares);
+            REQUIRE(in.vram_expert_cache - spares + usable < routed);
+            const MemoryLedger with_sweep = resolve_sweep(std::nullopt, in, mxfp4_scratch, shipped(), true);
+            CHECK(with_sweep.sweep_tokens == 32'768);
+
+            // Once effective vram + usable >= routed, every record is resident -> no sweep.
+            in.vram_expert_cache = routed - usable + spares;
+            const MemoryLedger no_sweep = resolve_sweep(std::nullopt, in, mxfp4_scratch, shipped(), true);
+            CHECK(no_sweep.sweep_tokens == in.chunk_tokens);
+        }
     }
 
     TEST_CASE("resolve_prompt_cache: \"auto\" takes the slack less 1 GiB, else the fallback from the Host Cache") {
@@ -614,27 +639,35 @@ TEST_SUITE("memory") {
             CHECK(l.event() == without.event());
             CHECK_THROWS_AS(resolve_prompt_cache(1'024, in, shipped(), without), LedgerFailure);
         }
-        SUBCASE("auto prompt cache sheds to 0 B rather than breaking exclusive residency") {
+        SUBCASE("auto prompt cache sheds to 0 B when VRAM promotion spares push effective capacity below routed") {
             LedgerInputs in = mxfp4_at(200 * kGiB);
             in.cards = 4;
             in.register_with_hip = true;
             const std::uint64_t routed = std::uint64_t{40} * 384 * kMxfp4Slot;
-            // Choose vram_expert_cache so `without` barely satisfies exclusive residency (< 1 GiB headroom).
+            const std::uint64_t spares = vram_promotion_spare_bytes(in.cards, in.layers, in.slot_bytes);
+            // Choose vram_expert_cache so `without` barely satisfies effective residency (< 1 GiB headroom),
+            // while raw `vram_expert_cache` + host_usable would still fit even with a 1 GiB prompt cache.
             const MemoryLedger probe = split_memory(in, shipped());
             REQUIRE(probe.host.classes.size() == 1);
             const std::uint64_t usable =
                 std::uint64_t{probe.host.classes[0].slots - probe.host.classes[0].reserve_floor} * kMxfp4Slot;
             in.routed_expert_bytes = routed;
-            in.vram_expert_cache = routed - usable + 128 * kMiB;
+            in.vram_expert_cache = routed - usable + spares + 128 * kMiB;
             const MemoryLedger without = split_memory(in, shipped());
             VramLedger vram{};
             vram.expert_cache = in.vram_expert_cache;
-            REQUIRE_NOTHROW(check_exclusive_residency(vram, without, routed));
+            REQUIRE_NOTHROW(check_exclusive_residency(vram, without, routed, spares));
+            // Confirm raw capacity would still fit with a 1 GiB prompt cache (spares are what trigger shedding).
+            LedgerInputs with_1g_in = in;
+            with_1g_in.prompt_cache_bytes = kGiB;
+            const MemoryLedger with_1g = split_memory(with_1g_in, shipped());
+            REQUIRE_NOTHROW(check_exclusive_residency(vram, with_1g, routed));
+            REQUIRE_THROWS_AS(check_exclusive_residency(vram, with_1g, routed, spares), LedgerFailure);
 
             const auto [l, host] = resolve_prompt_cache(std::nullopt, in, shipped(), without, 4 * kGiB);
             CHECK(host.bytes == 0);
             CHECK_FALSE(by_name(l).contains("prompt_cache_host"));
-            CHECK_NOTHROW(check_exclusive_residency(vram, l, routed));
+            CHECK_NOTHROW(check_exclusive_residency(vram, l, routed, spares));
         }
         SUBCASE("no entry without prompt_cache_bytes") {
             const MemoryLedger l = split_memory(column_a(), shipped());
@@ -666,5 +699,65 @@ TEST_SUITE("memory") {
         CHECK(dma == 4 * l.host.bytes / 256);
         CHECK(dma > 0);
         CHECK(total(l) == kCap);
+    }
+
+    TEST_CASE("vram_promotion_spare_bytes: empty, uniform, mixed, and saturating overflow") {
+        CHECK(vram_promotion_spare_bytes(4, 40, {}) == 0);
+        CHECK(vram_promotion_spare_bytes(0, 40, {kMxfp4Slot}) == 0);
+        CHECK(vram_promotion_spare_bytes(4, 0, {kMxfp4Slot}) == 0);
+        CHECK(vram_promotion_spare_bytes(4, 40, std::vector<std::uint64_t>(40 * 384, kMxfp4Slot)) == 160 * kMxfp4Slot);
+        CHECK(vram_promotion_spare_bytes(4, 40, {kA, kG, kC}) == 160 * kG);
+        CHECK(
+            vram_promotion_spare_bytes(4, 40, {std::numeric_limits<std::uint64_t>::max()}) ==
+            std::numeric_limits<std::uint64_t>::max());
+    }
+
+    TEST_CASE("check_exclusive_residency subtracts VRAM promotion spares and clamps at 0") {
+        const LedgerInputs in = mxfp4_at(200 * kGiB);
+        const MemoryLedger host = split_memory(in, shipped());
+        REQUIRE(host.host.classes.size() == 1);
+        const std::uint64_t host_usable =
+            std::uint64_t{host.host.classes[0].slots - host.host.classes[0].reserve_floor} * kMxfp4Slot;
+        const std::uint64_t routed = std::uint64_t{40} * 384 * kMxfp4Slot;
+        const std::uint64_t spares = 4ULL * 40 * kMxfp4Slot;
+        REQUIRE(routed > host_usable);
+        const std::uint64_t raw_vram = routed - host_usable + 128ULL * (1ULL << 20);
+        REQUIRE(raw_vram > spares);
+        VramLedger vram{};
+        vram.expert_cache = raw_vram;
+
+        // Raw capacity passes without spares, but subtracting spares pushes effective capacity below routed.
+        CHECK_NOTHROW(check_exclusive_residency(vram, host, routed));
+        try {
+            check_exclusive_residency(vram, host, routed, spares);
+            FAIL("expected LedgerFailure when VRAM promotion spares push effective capacity below routed");
+        } catch (const LedgerFailure& f) {
+            const std::string s = f.what();
+            const std::uint64_t effective = raw_vram - spares;
+            CHECK(s.starts_with("memory: cap " + std::to_string(host.cap) + " B (set): "));
+            CHECK(s.find("Expert Cache's " + std::to_string(effective) + " B") != std::string::npos);
+            CHECK(
+                s.find(std::to_string(raw_vram) + " B minus " + std::to_string(spares) + " B VRAM promotion spares") !=
+                std::string::npos);
+            CHECK(s.find("exclusive residency") != std::string::npos);
+            const std::size_t first_cap = s.find("memory.cap_mib");
+            CHECK(first_cap != std::string::npos);
+            CHECK(s.find("memory.cap_mib", first_cap + 1) == std::string::npos);
+        }
+
+        // Exact boundary passes when effective VRAM + host_usable == routed.
+        vram.expert_cache = (routed - host_usable) + spares;
+        CHECK_NOTHROW(check_exclusive_residency(vram, host, routed, spares));
+
+        // Clamping: spares > vram.expert_cache yields effective 0 B without underflow.
+        vram.expert_cache = spares - 1;
+        try {
+            check_exclusive_residency(vram, host, routed, spares);
+            FAIL("expected LedgerFailure when spares exceed vram.expert_cache");
+        } catch (const LedgerFailure& f) {
+            const std::string s = f.what();
+            CHECK(s.find("Expert Cache's 0 B") != std::string::npos);
+            CHECK(s.find("VRAM promotion spares") != std::string::npos);
+        }
     }
 }

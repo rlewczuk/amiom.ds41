@@ -174,11 +174,16 @@ VramLedger split_vram(const VramLedgerInputs&);
 // Returns a copy of `vram` with card_expert_cache and expert_cache overridden from cache.budget_mib when set
 // (saturating against uint64_t overflow; 0 when cards == 0), leaving usable and entries intact.
 VramLedger apply_cache_budget(const VramLedger&, std::uint32_t cards, std::optional<std::uint64_t> cache_budget_mib);
-// Exclusive residency (no full-host mirror): the Expert Cache and the Host Cache's resident slots, Σ (slots −
-// reserve_floor) · slot_bytes over its classes (its bytes without classes), together hold every Routed Expert once.
-// Throws LedgerFailure (carrying `host`) when they fall short of routed_expert_bytes; the message starts as
-// split_memory's.
-void check_exclusive_residency(const VramLedger&, const MemoryLedger& host, std::uint64_t routed_expert_bytes);
+// Returns the VRAM bytes reserved for per-card, per-layer promotion spares (keep_spare = true):
+// cards * layers * max(slot_bytes), saturating on overflow (0 when slot_bytes is empty).
+std::uint64_t vram_promotion_spare_bytes(
+    std::uint32_t cards, std::uint16_t layers, const std::vector<std::uint64_t>& slot_bytes);
+// Exclusive residency (no full-host mirror): the Expert Cache (minus vram_spare_bytes, clamped to 0) and the Host
+// Cache's resident slots, Σ (slots − reserve_floor) · slot_bytes over its classes (its bytes without classes),
+// together hold every Routed Expert once. Throws LedgerFailure (carrying `host`) when they fall short of
+// routed_expert_bytes; the message starts as split_memory's.
+void check_exclusive_residency(
+    const VramLedger&, const MemoryLedger& host, std::uint64_t routed_expert_bytes, std::uint64_t vram_spare_bytes = 0);
 
 struct ExclusiveLedgerPlanInputs {
     VramModel vram_model{};

@@ -1099,6 +1099,11 @@ TEST_SUITE("memory_amd") {
             return pin;
         };
 
+        const std::uint64_t mxfp4_spares =
+            vram_promotion_spare_bytes(4, 40, std::vector<std::uint64_t>(kExperts, kMxfp4Slot));
+        const std::uint64_t iq3_spares =
+            vram_promotion_spare_bytes(4, 40, std::vector<std::uint64_t>(kExperts, kIq3Slot));
+
         struct Envelope {
             const char* name;
             int sessions;
@@ -1113,7 +1118,11 @@ TEST_SUITE("memory_amd") {
             CHECK(plan.drafter_auto_disabled);
             CHECK_FALSE(plan.drafter_notice.empty());
             CHECK(by_name(plan.vram.entries).at("drafter") == 0);
-            CHECK_NOTHROW(check_exclusive_residency(plan.vram, plan.host, kMxfp4Routed));
+            CHECK_NOTHROW(check_exclusive_residency(plan.vram, plan.host, kMxfp4Routed, mxfp4_spares));
+            REQUIRE(plan.host.host.classes.size() == 1);
+            const std::uint64_t vram_hot_slots = (plan.vram.expert_cache / kMxfp4Slot) - (4ULL * 40);
+            const std::uint64_t host_usable = plan.host.host.classes[0].slots - plan.host.host.classes[0].reserve_floor;
+            CHECK(vram_hot_slots + host_usable >= kExperts);
             CHECK(plan.host.region <= limits.rlimit_memlock_soft);
             const auto hm = by_name(plan.host.entries);
             const std::uint64_t non_cma_used = plan.host.host.bytes + hm.at("kfd_svm_dma_tables") +
@@ -1165,12 +1174,105 @@ TEST_SUITE("memory_amd") {
         CHECK_FALSE(p_1x131k.drafter_auto_disabled);
         CHECK(p_1x131k.drafter_notice.empty());
         CHECK(by_name(p_1x131k.vram.entries).at("drafter") > 0);
-        CHECK_NOTHROW(check_exclusive_residency(p_1x131k.vram, p_1x131k.host, kMxfp4Routed));
+        CHECK_NOTHROW(check_exclusive_residency(p_1x131k.vram, p_1x131k.host, kMxfp4Routed, mxfp4_spares));
 
         const ExclusiveLedgerPlan p_iq3 =
             plan_exclusive_ledgers(make_plan_inputs(4, 1'048'576, kIq3Slot, kIq3Routed, true, true), shipped());
         CHECK_FALSE(p_iq3.drafter_auto_disabled);
         CHECK(by_name(p_iq3.vram.entries).at("drafter") > 0);
-        CHECK_NOTHROW(check_exclusive_residency(p_iq3.vram, p_iq3.host, kIq3Routed));
+        CHECK_NOTHROW(check_exclusive_residency(p_iq3.vram, p_iq3.host, kIq3Routed, iq3_spares));
+
+        // Non-quiet host boundary cases (MemAvailable ≈ 229-232 GiB): raw VRAM + host fits, but subtracting
+        // 4 * 40 * kMxfp4Slot VRAM promotion spares either fails check_exclusive_residency, triggers default-only
+        // drafter auto-disable, or causes resolve_prompt_cache("auto") to shed prompt_cache_host to 0 B.
+        auto with_limits = [&](ExclusiveLedgerPlanInputs pin, const MemoryLimits& lim) {
+            const auto [c, s] = resolve_cap(std::nullopt, lim);
+            pin.host_inputs.cap = c;
+            pin.host_inputs.cap_source = s;
+            pin.host_inputs.rlimit_memlock_soft = lim.rlimit_memlock_soft;
+            pin.host_inputs.non_cma_budget = resolve_non_cma_limit(lim);
+            return pin;
+        };
+
+        SUBCASE("non-quiet 16x250k (MemAvailable=231 GiB, CmaFree=23 GiB): spares push effective residency short") {
+            const MemoryLimits tight{
+                .rlimit_memlock_soft = 208 * kGiB, .mem_available = 231 * kGiB, .cma_free = 23 * kGiB};
+            ExclusiveLedgerPlanInputs pin =
+                with_limits(make_plan_inputs(16, 262'144, kMxfp4Slot, kMxfp4Routed, false, false), tight);
+            pin.vram_model.drafter = 0;  // drafter already off; mirrors live gpu3 16x250k observation
+            const VramLedger vram = split_vram({.model = pin.vram_model});
+            LedgerInputs lin = pin.host_inputs;
+            lin.routed_expert_bytes = kMxfp4Routed;
+            lin.vram_expert_cache = vram.expert_cache;
+            const MemoryLedger host = split_memory(lin, shipped());
+
+            // Raw check would have passed, hiding offline experts; spare-adjusted check fails fast.
+            REQUIRE_NOTHROW(check_exclusive_residency(vram, host, kMxfp4Routed));
+            try {
+                check_exclusive_residency(vram, host, kMxfp4Routed, mxfp4_spares);
+                FAIL("expected LedgerFailure when VRAM promotion spares leave effective capacity below routed");
+            } catch (const LedgerFailure& f) {
+                const std::string s = f.what();
+                CHECK(s.find("VRAM promotion spares") != std::string::npos);
+                CHECK(s.find("exclusive residency") != std::string::npos);
+            }
+            CHECK_THROWS_AS((void)plan_exclusive_ledgers(pin, shipped()), LedgerFailure);
+        }
+
+        SUBCASE("1x131k (MemAvailable=229 GiB, CmaFree=26 GiB): spares trigger default-only drafter auto-disable") {
+            const MemoryLimits tight{
+                .rlimit_memlock_soft = 208 * kGiB, .mem_available = 229 * kGiB, .cma_free = 26 * kGiB};
+            const ExclusiveLedgerPlanInputs pin_default =
+                with_limits(make_plan_inputs(1, 131'072, kMxfp4Slot, kMxfp4Routed, false, true), tight);
+            const VramLedger vram_on = split_vram({.model = pin_default.vram_model});
+            LedgerInputs lin_on = pin_default.host_inputs;
+            lin_on.routed_expert_bytes = kMxfp4Routed;
+            lin_on.vram_expert_cache = vram_on.expert_cache;
+            const MemoryLedger host_on = split_memory(lin_on, shipped());
+            REQUIRE_NOTHROW(check_exclusive_residency(vram_on, host_on, kMxfp4Routed));
+            REQUIRE_THROWS_AS(check_exclusive_residency(vram_on, host_on, kMxfp4Routed, mxfp4_spares), LedgerFailure);
+
+            const ExclusiveLedgerPlan plan = plan_exclusive_ledgers(pin_default, shipped());
+            CHECK(plan.drafter_auto_disabled);
+            CHECK_FALSE(plan.drafter_notice.empty());
+            CHECK(by_name(plan.vram.entries).at("drafter") == 0);
+            CHECK_NOTHROW(check_exclusive_residency(plan.vram, plan.host, kMxfp4Routed, mxfp4_spares));
+
+            const ExclusiveLedgerPlanInputs pin_explicit =
+                with_limits(make_plan_inputs(1, 131'072, kMxfp4Slot, kMxfp4Routed, false, false), tight);
+            try {
+                (void)plan_exclusive_ledgers(pin_explicit, shipped());
+                FAIL("expected LedgerFailure for explicit --drafter embedded");
+            } catch (const LedgerFailure& f) {
+                const std::string s = f.what();
+                CHECK(s.find("VRAM promotion spares") != std::string::npos);
+                CHECK(s.find("--drafter off") != std::string::npos);
+            }
+        }
+
+        SUBCASE("16x250k (MemAvailable=230 GiB, CmaFree=16 GiB): auto prompt cache sheds to 0 B for spares") {
+            const MemoryLimits tight{
+                .rlimit_memlock_soft = 208 * kGiB, .mem_available = 230 * kGiB, .cma_free = 16 * kGiB};
+            const ExclusiveLedgerPlanInputs pin =
+                with_limits(make_plan_inputs(16, 262'144, kMxfp4Slot, kMxfp4Routed, false, true), tight);
+            const ExclusiveLedgerPlan plan = plan_exclusive_ledgers(pin, shipped());
+            CHECK(plan.drafter_auto_disabled);
+            CHECK(plan.prompt_cache.bytes == 0);
+            CHECK_FALSE(by_name(plan.host.entries).contains("prompt_cache_host"));
+            CHECK_NOTHROW(check_exclusive_residency(plan.vram, plan.host, kMxfp4Routed, mxfp4_spares));
+            REQUIRE(plan.host.host.classes.size() == 1);
+            const std::uint64_t vram_hot_slots = (plan.vram.expert_cache / kMxfp4Slot) - (4ULL * 40);
+            const std::uint64_t host_usable = plan.host.host.classes[0].slots - plan.host.host.classes[0].reserve_floor;
+            CHECK(vram_hot_slots + host_usable >= kExperts);
+
+            // Confirm keeping a 1 GiB prompt cache would pass raw residency but violate effective residency.
+            LedgerInputs with_1g_in = pin.host_inputs;
+            with_1g_in.routed_expert_bytes = kMxfp4Routed;
+            with_1g_in.vram_expert_cache = plan.vram.expert_cache;
+            with_1g_in.prompt_cache_bytes = kGiB;
+            const MemoryLedger with_1g = split_memory(with_1g_in, shipped());
+            CHECK_NOTHROW(check_exclusive_residency(plan.vram, with_1g, kMxfp4Routed));
+            CHECK_THROWS_AS(check_exclusive_residency(plan.vram, with_1g, kMxfp4Routed, mxfp4_spares), LedgerFailure);
+        }
     }
 }
