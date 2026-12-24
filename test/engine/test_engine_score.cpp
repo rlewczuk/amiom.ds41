@@ -563,4 +563,25 @@ TEST_SUITE("score") {
         CHECK(rec.last_finals() == std::vector<std::string>{"g1", "s", "g2", "g2"});
         CHECK(h.fake().record().saves == 4);
     }
+
+    TEST_CASE(
+        "reproducible mode with start > 0: prefills [0..start) via prefill() and scores [start..N-1) via window") {
+        EngineHarness h({"reproducible=true", "prompt_cache.host.mib=0"});
+        const Ids tokens = sequence(200);
+        json line = score("s", tokens);
+        line["start"] = 64;
+        const Lines out = serve(h, {line});
+        const Lines events = of(out, "score", "s");
+        REQUIRE(events.size() == 135);
+        CHECK(events.front().at("pos") == 64);
+        CHECK(events.back().at("pos") == 198);
+        const json f = of(out, "final")[0];
+        CHECK(f.at("finish_reason") == "done");
+        CHECK(f.at("positions") == 135);
+        CHECK(f.at("cached_tokens") == 0);
+        REQUIRE(!h.fake().record().chunks.empty());
+        CHECK(h.fake().record().chunks.front().length == 64);
+        REQUIRE(!h.fake().record().windows.empty());
+        CHECK(h.fake().record().windows.front().start == 64);
+    }
 }

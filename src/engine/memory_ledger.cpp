@@ -202,7 +202,11 @@ MemoryLedger split_memory(const LedgerInputs& in, const placement::UsageProfile&
     if (in.routed_expert_bytes > 0) {
         const std::uint64_t needed =
             in.routed_expert_bytes > in.vram_expert_cache ? in.routed_expert_bytes - in.vram_expert_cache : 0;
-        const std::uint64_t raw_ceiling = needed + floors + 2 * kGiB;
+        const std::uint64_t max_slot = sizes.empty() ? 0 : sizes.back();
+        // Account for per-layer per-card VRAM promotion spares (keep_spare = true) plus striping slack.
+        const std::uint64_t spare_slack =
+            std::max<std::uint64_t>(2 * kGiB, std::uint64_t{in.cards} * in.layers * max_slot + kGiB);
+        const std::uint64_t raw_ceiling = needed + floors + spare_slack;
         const std::uint64_t ceiling = (raw_ceiling + kThpPage - 1) / kThpPage * kThpPage;
         if (host > ceiling) {
             host = ceiling;
@@ -311,10 +315,16 @@ namespace {
 
 bool every_record_resident(const MemoryLedger& l, const LedgerInputs& in) {
     std::uint64_t resident = 0;
+    std::uint64_t resident_bytes = 0;
     for (const placement::HostClass& c : l.host.classes) {
-        resident += c.slots - c.reserve_floor;
+        const std::uint64_t usable = c.slots - std::min(c.slots, c.reserve_floor);
+        resident += usable;
+        resident_bytes += usable * c.slot_bytes;
     }
-    return l.host.classes.empty() || resident >= std::uint64_t{in.layers} * in.experts;
+    if (l.host.classes.empty() || resident >= std::uint64_t{in.layers} * in.experts) {
+        return true;
+    }
+    return in.routed_expert_bytes > 0 && in.vram_expert_cache + resident_bytes >= in.routed_expert_bytes;
 }
 
 }  // namespace

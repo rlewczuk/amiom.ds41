@@ -44,6 +44,7 @@
 #include "engine/scheduler.hpp"
 #include "amiom/engine/codec.hpp"
 #include "amiom/engine/config.hpp"
+#include "amiom/engine/prefill_coalescer.hpp"
 #include "amiom/engine/watchdog.hpp"
 #include "amiom/grammar/grammar.hpp"
 #include "amiom/engine/reports.hpp"
@@ -1195,6 +1196,10 @@ struct Active {
     std::unique_ptr<Runner> runner{};
     std::uint64_t admission = 0;
     std::uint64_t since = 0;  // the step count at which its current feed became ready
+    std::uint64_t coalesce_id = 0;
+    CoalesceRole coalesce_role = CoalesceRole::standalone;
+    bool waiting_coalesce = false;
+    std::optional<CacheMatch> pending_match{};
 };
 
 // A generate's cache_break, after its restore and before its admission progress: against its reference Entry, only
@@ -1334,6 +1339,46 @@ int serve(
     }
     const std::int32_t sets = s.prompt_cache ? running + s.prompt_cache->device_sessions() : running;
     std::vector<bool> used(static_cast<std::size_t>(sets));
+    std::optional<PrefillCoalescer> coalescer;
+    if (s.prompt_cache && running > 1 && !s.deterministic_exec) {
+        coalescer.emplace();
+    }
+    const auto wake_coalesced = [&] {
+        if (!coalescer) {
+            return;
+        }
+        for (Active& f : active) {
+            if (!f.waiting_coalesce) {
+                continue;
+            }
+            const CoalesceAttach att = coalescer->poll_attach(f.coalesce_id);
+            if (att.state == AttachState::waiting) {
+                continue;
+            }
+            bool restored_coalesced = false;
+            if ((att.state == AttachState::ready || att.state == AttachState::promoted_to_leader) &&
+                att.attach_position > 0 && att.hold != nullptr) {
+                restored_coalesced =
+                    s.prompt_cache->restore_from_hold(backend, f.r->session, f.runner->prompt_ids(), att, f.admission);
+            }
+            coalescer->ack_attach(f.coalesce_id);
+            f.waiting_coalesce = false;
+            f.coalesce_role =
+                att.state == AttachState::promoted_to_leader ? CoalesceRole::leader : CoalesceRole::standalone;
+            if (restored_coalesced) {
+                f.r->cached_tokens = att.attach_position;
+                CacheMatch cm;
+                cm.session = f.r->session;
+                cm.matched_tokens = att.attach_position;
+                cm.cached_tokens = att.attach_position;
+                cm.tier = protocol::Tier::host;
+                f.runner->admitted(&cm);
+            } else {
+                f.runner->admitted(f.pending_match ? &*f.pending_match : nullptr);
+            }
+            f.pending_match.reset();
+        }
+    };
     // Reproducible Mode at sessions > 1: every chunk at the shared size, so a request's calls stay a function of the
     // configuration (rule 6).
     StepChooser chooser({
@@ -1396,6 +1441,12 @@ int serve(
             if (a.r->ended()) {
                 ended_on_backend = true;
             } else if (stopping || a.r->cancel_asked()) {
+                if (coalescer && a.coalesce_id != 0 &&
+                    (a.coalesce_role == CoalesceRole::leader || a.waiting_coalesce)) {
+                    coalescer->cancel(a.coalesce_id);
+                    a.coalesce_role = CoalesceRole::standalone;
+                    a.waiting_coalesce = false;
+                }
                 if (a.runner->prompt_open()) {
                     end_prompt(a, false);
                     if (s.failed) {
@@ -1405,8 +1456,12 @@ int serve(
                 finish(a, protocol::FinishReason::cancel);
             }
         }
+        wake_coalesced();
         std::erase_if(active, [&](const Active& a) {
             if (a.r->ended()) {
+                if (coalescer && a.coalesce_id != 0 && a.coalesce_role == CoalesceRole::leader) {
+                    coalescer->complete_leader(a.coalesce_id);
+                }
                 used[static_cast<std::size_t>(a.r->session)] = false;
                 if (s.prompt_cache) {
                     s.prompt_cache->idle(a.r->session);
@@ -1414,6 +1469,7 @@ int serve(
             }
             return a.r->ended();
         });
+        wake_coalesced();
         if (s.failed) {
             return s.fail_exit();
         }
@@ -1504,7 +1560,30 @@ int serve(
             if (match && a.r->request.kind == Kind::generate) {  // a score is no Turn
                 report_break(s, *a.r, *match, a.runner->prompt_ids());
             }
-            a.runner->admitted(match ? &*match : nullptr);
+            const std::int64_t restored = match ? match->cached_tokens : 0;
+            const bool want_coalesce =
+                coalescer && a.r->request.kind == Kind::generate && a.runner->prompt_ids().size() > 1 &&
+                (static_cast<std::int64_t>(a.runner->prompt_ids().size()) - 1 - restored >= s.retention.min_tokens);
+            if (want_coalesce) {
+                const std::uint64_t cid = a.admission + 1;
+                // Exclude the final prompt token so R < prompt.size() and the last token is always fed for sample().
+                const auto prefix_ids = a.runner->prompt_ids().first(a.runner->prompt_ids().size() - 1);
+                const CoalesceDecision dec = coalescer->register_inflight(cid, prefix_ids, restored);
+                if (dec.role == CoalesceRole::leader) {
+                    a.coalesce_id = cid;
+                    a.coalesce_role = CoalesceRole::leader;
+                    a.runner->admitted(match ? &*match : nullptr);
+                } else if (dec.role == CoalesceRole::follower) {
+                    a.coalesce_id = cid;
+                    a.coalesce_role = CoalesceRole::follower;
+                    a.waiting_coalesce = true;
+                    a.pending_match = std::move(match);
+                } else {
+                    a.runner->admitted(match ? &*match : nullptr);
+                }
+            } else {
+                a.runner->admitted(match ? &*match : nullptr);
+            }
             used[static_cast<std::size_t>(slot)] = true;
             active.push_back(std::move(a));
         }
@@ -1520,9 +1599,20 @@ int serve(
         std::vector<Lane> lanes;
         std::vector<std::pair<Active*, Feed>> feeds;
         for (Active& a : active) {
-            const std::optional<Feed> f = a.runner->feed();
+            if (a.waiting_coalesce) {
+                continue;
+            }
+            std::optional<Feed> f = a.runner->feed();
             if (!f) {
                 continue;
+            }
+            if (coalescer && a.coalesce_role == CoalesceRole::leader && f->kind == PartKind::prompt) {
+                if (const auto target = coalescer->leader_target_boundary(a.coalesce_id)) {
+                    const std::int64_t pos = backend.position(a.r->session);
+                    if (pos < *target && pos + static_cast<std::int64_t>(f->ids.size()) > *target) {
+                        f->ids = f->ids.first(static_cast<std::size_t>(*target - pos));
+                    }
+                }
             }
             Lane l{.admission = a.admission};
             if (f->chunk) {
@@ -1584,6 +1674,20 @@ int serve(
                 const std::vector<PlannedPoint> points = a->runner->due_points(backend.point_reach(a->r->session));
                 s.prompt_cache->after_call(*a->r, points);
             }
+            if (coalescer) {
+                for (Active* a : who) {
+                    if (a->coalesce_role != CoalesceRole::leader) {
+                        continue;
+                    }
+                    if (const auto target = coalescer->leader_target_boundary(a->coalesce_id);
+                        target && backend.position(a->r->session) >= *target) {
+                        prompt_cache::Hold h = s.prompt_cache->publish_shared_prefix(
+                            backend, a->r->session, a->runner->prompt_ids(), *target);
+                        coalescer->on_leader_progress(a->coalesce_id, *target, std::move(h));
+                    }
+                }
+                wake_coalesced();
+            }
         }
         // A prompt all fed: the cancel check, then end_prompt; a cancelled one's final comes in admission order below.
         std::vector<Active*> cut;
@@ -1595,6 +1699,15 @@ int serve(
             end_prompt(*a, !cancel);
             if (s.failed) {
                 return s.fail_exit();
+            }
+            if (coalescer && a->coalesce_role == CoalesceRole::leader) {
+                if (cancel) {
+                    coalescer->cancel(a->coalesce_id);
+                } else {
+                    coalescer->complete_leader(a->coalesce_id);
+                }
+                a->coalesce_role = CoalesceRole::standalone;
+                wake_coalesced();
             }
             if (cancel) {
                 cut.push_back(a);
@@ -1829,7 +1942,11 @@ int Engine::run(Backend& backend, const Codec& codec) {
                     .prefill_keep_tokens = info.prefill_keep_tokens > 0
                                                ? std::optional<std::int64_t>(info.prefill_keep_tokens)
                                                : std::nullopt,
-                    .vram_mib = std::move(vram_mib)});
+                    .vram_mib = std::move(vram_mib),
+                    .vram_allocated_bytes =
+                        info.vram_allocated_bytes
+                            ? std::optional<std::int64_t>(static_cast<std::int64_t>(*info.vram_allocated_bytes))
+                            : std::nullopt});
         };
         if (s.deterministic_exec) {
             backend.load_initial_experts(true);
@@ -1904,7 +2021,19 @@ void Engine::host_cache_loaded(const HostCacheLoadReport& r) {
     state_->emit(
         state_->err,
         protocol::HostCacheLoadedEvent{
-            .ms = r.ms, .experts = r.experts, .bytes = static_cast<std::int64_t>(r.bytes), .failed = r.failed});
+            .ms = r.ms,
+            .experts = r.experts,
+            .bytes = static_cast<std::int64_t>(r.bytes),
+            .failed = r.failed,
+            .collapse_chunks_failed = r.collapse_chunks_failed ? std::optional<std::int64_t>(static_cast<std::int64_t>(
+                                                                     *r.collapse_chunks_failed))
+                                                               : std::nullopt,
+            .thp_mapped_bytes = r.thp_mapped_bytes
+                                    ? std::optional<std::int64_t>(static_cast<std::int64_t>(*r.thp_mapped_bytes))
+                                    : std::nullopt,
+            .anon_huge_bytes = r.anon_huge_bytes
+                                   ? std::optional<std::int64_t>(static_cast<std::int64_t>(*r.anon_huge_bytes))
+                                   : std::nullopt});
 }
 
 void Engine::memory_ledger(const json& fields) {

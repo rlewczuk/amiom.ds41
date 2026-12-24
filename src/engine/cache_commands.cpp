@@ -55,7 +55,8 @@ protocol::FinalError unknown(const char* field) {
 json off_stats_result() {
     return json::parse(R"({"enabled":false,"ns":null,
         "tiers":{"device":{"sessions":0},"host":{"capacity_bytes":0,"used_bytes":0,"blocks":0,"points":0},
-                 "ssd":{"capacity_bytes":0,"used_bytes":0,"blocks":0,"points":0,"dirs":[]}},
+                 "ssd":{"capacity_bytes":0,"used_bytes":0,"blocks":0,"points":0,"peak_staging_bytes":0,
+                        "skipped_staging_full":0,"dirs":[]}},
         "counters":{"lookups":0,"hits":0,"matched_tokens":0,"cached_tokens":0,"stored_tokens":0,"evictions":0,
                     "evicted_bytes":0},
         "entries":[]})");
@@ -117,6 +118,8 @@ json stats_result(
             {"used_bytes", s.used_bytes[ssd_tier]},
             {"blocks", s.blocks[ssd_tier]},
             {"points", s.points[ssd_tier]},
+            {"peak_staging_bytes", ssd ? ssd->peak_staging_bytes : 0},
+            {"skipped_staging_full", ssd ? ssd->skipped_staging_full : 0},
             {"dirs", std::move(dirs)}}}}},
         {"counters",
          {{"lookups", s.lookups},

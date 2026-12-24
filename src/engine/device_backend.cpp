@@ -600,8 +600,9 @@ struct DeviceBackend::Impl {
             lin.host_form_scratch = host_form->scratch_bytes(host_ledger.sweep_tokens);
 
             if (prompt_cache_wanted(cfg)) {
+                const std::uint64_t tp_dedup_active_kv = vm.cards > 0 ? (vm.active_kv / vm.cards) : vm.active_kv;
                 const PromptCacheLedger pcl =
-                    resolve_prompt_cache(cfg.prompt_cache_host_mib(), lin, *profile, host_ledger, vm.active_kv);
+                    resolve_prompt_cache(cfg.prompt_cache_host_mib(), lin, *profile, host_ledger, tp_dedup_active_kv);
                 host_ledger = pcl.ledger;
                 prompt_cache_host_bytes = pcl.host.bytes;
                 prompt_cache_host_source = prompt_cache_source_name(pcl.host.source);
@@ -1148,7 +1149,8 @@ ModelInfo DeviceBackend::info() const {
         }
     }
     const double usable_mib = static_cast<double>(impl_->vram_ledger.usable) / static_cast<double>(kMiB);
-    const double alloc_mib = static_cast<double>(total_allocated_vram_bytes()) / static_cast<double>(kMiB);
+    const std::size_t alloc_bytes = total_allocated_vram_bytes();
+    const double alloc_mib = static_cast<double>(alloc_bytes) / static_cast<double>(kMiB);
     return ModelInfo{
         .vocab = impl_->codec->vocab(),
         .end_ids = impl_->end_ids,
@@ -1175,7 +1177,8 @@ ModelInfo DeviceBackend::info() const {
         .device_ids = impl_->device_ids,
         .drafter_mode = impl_->drafter_mode_name,
         .prefill_keep_tokens = static_cast<std::int64_t>(impl_->prefill_keep_tokens),
-        .vram_mib = std::make_pair(usable_mib, alloc_mib)};
+        .vram_mib = std::make_pair(usable_mib, alloc_mib),
+        .vram_allocated_bytes = static_cast<std::uint64_t>(alloc_bytes)};
 }
 
 const Codec& DeviceBackend::codec() const { return *impl_->codec; }
@@ -1188,15 +1191,24 @@ void DeviceBackend::load_initial_experts(bool wait) {
     impl_->expert_cache->start_initial_load(impl_->initial_placement.cards, [this](const cache::InitialLoadReport& r) {
         impl_->notices.cache_loaded(r.ms, r.experts, r.failed);
     });
+    const auto make_host_report = [this](double ms, std::uint32_t experts, std::uint32_t failed, std::uint64_t bytes) {
+        HostCacheLoadReport rep{.ms = ms, .experts = experts, .failed = failed, .bytes = bytes};
+        if (impl_->host_cache) {
+            const hostcache::ThpPoolStats thp = impl_->host_cache->pool().verify_anon_huge_pages();
+            rep.collapse_chunks_failed = thp.collapse_chunks_failed;
+            rep.thp_mapped_bytes = thp.mapped_bytes;
+            rep.anon_huge_bytes = thp.anon_huge_bytes;
+        }
+        return rep;
+    };
     const auto& host_loads = impl_->initial_placement.host_loads;
     const bool start_host = impl_->moe_host_fill && !host_loads.empty();
     if (start_host) {
-        impl_->host_cache->start_fill(host_loads, [this](const hostcache::HostCacheLoadReport& r) {
-            impl_->notices.host_cache_loaded(
-                HostCacheLoadReport{.ms = r.ms, .experts = r.experts, .failed = r.failed, .bytes = r.bytes});
+        impl_->host_cache->start_fill(host_loads, [this, make_host_report](const hostcache::HostCacheLoadReport& r) {
+            impl_->notices.host_cache_loaded(make_host_report(r.ms, r.experts, r.failed, r.bytes));
         });
     } else {
-        impl_->notices.host_cache_loaded(HostCacheLoadReport{.ms = 0.0, .experts = 0, .failed = 0, .bytes = 0});
+        impl_->notices.host_cache_loaded(make_host_report(0.0, 0, 0, 0));
     }
     if (wait) {
         impl_->expert_cache->wait_initial_load();
@@ -1673,6 +1685,7 @@ Counters DeviceBackend::counters() const {
         }
     }
     c.dspark_gate_reason = impl_->last_dspark_gate_reason;
+    c.vram_allocated_bytes = static_cast<std::uint64_t>(total_allocated_vram_bytes());
 
     const std::size_t nd = impl_->reader->drives().size();
     c.drives.reserve(nd);

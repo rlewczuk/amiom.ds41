@@ -217,3 +217,136 @@ def test_speed_and_batch_speed_smoke(tmp_path: Path):
     assert summary_bs["passed"] is True
     assert len(summary_bs["metrics"]["points"]) == 2
     assert (out_bs / "report.md").is_file()
+
+
+def test_multi_session_queueing_over_cap(tmp_path: Path):
+    out_q = tmp_path / "ms_queue"
+    rc = main(
+        [
+            "multi-session",
+            "--fake-backend",
+            "--sessions",
+            "2",
+            "--requests",
+            "5",
+            "--prompt-len",
+            "16",
+            "--decode-tokens",
+            "4",
+            "--via",
+            "engine",
+            "--out",
+            str(out_q),
+        ]
+    )
+    summary = json.loads((out_q / "summary.json").read_text())
+    assert rc == 0, json.dumps(summary, indent=2)
+    assert summary["passed"] is True
+    assert summary["metrics"]["requests"] == 5
+    assert summary["metrics"]["telemetry"]["vram_allocated_bytes_delta"] == 0
+
+
+def test_cache_restore_even_odd_and_coalescing(tmp_path: Path):
+    out_cr = tmp_path / "cr_ext"
+    rc = main(
+        [
+            "cache-restore",
+            "--fake-backend",
+            "--prefix-tokens",
+            "1024",
+            "--decode-tokens",
+            "6",
+            "--set",
+            "prompt_cache.min_tokens=512",
+            "--set",
+            "fake.kv_logits=true",
+            "--check-ssd-restart",
+            "--check-even-odd",
+            "--check-coalescing",
+            "--check-smart-points",
+            "--via",
+            "engine",
+            "--out",
+            str(out_cr),
+        ]
+    )
+    summary = json.loads((out_cr / "summary.json").read_text())
+    assert rc == 0, json.dumps(summary, indent=2)
+    assert summary["passed"] is True
+    assert summary["gates"]["checks"]["even_odd_parity"] is True
+    assert summary["gates"]["checks"]["coalescing_4way"] is True
+    assert summary["gates"]["checks"]["smart_points"] is True
+    assert summary["metrics"]["even_odd"]["even"]["ssd"]["passed"] is True
+    assert summary["metrics"]["even_odd"]["odd"]["ssd"]["passed"] is True
+    assert summary["metrics"]["peak_staging_bytes"] is not None
+    assert summary["metrics"]["peak_staging_bytes"] <= 8 * 1024 * 1024
+
+
+def test_cache_restore_pass1_staging_overrun_fails_even_when_pass2_zero(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    from amiom_eval.commands import cache_restore as cr_mod
+
+    call_idx = {"n": 0}
+
+    class FakeClient:
+        def __init__(self, opts):
+            self._idx = call_idx["n"]
+            call_idx["n"] += 1
+            self.memory_ledger = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def generate(self, req_id, tokens, max_tokens=1, temperature=0.0, cache=None):
+            cached = 32 if req_id in ("warm_host", "warm_ssd") else 0
+            return {
+                "tokens": [{"token": 10}, {"token": 11}],
+                "final": {"finish_reason": "length", "cached_tokens": cached},
+            }
+
+        def cache_stats(self, req_id="cstats"):
+            if self._idx == 0:
+                # Pass 1 reports > 8 MiB staging peak
+                return {
+                    "final": {
+                        "result": {
+                            "counters": {"evictions": 2},
+                            "tiers": {"ssd": {"used_bytes": 1024, "peak_staging_bytes": 9 * 1024 * 1024}},
+                        }
+                    }
+                }
+            # Pass 2 (fresh restart) reports 0 B staging peak
+            return {
+                "final": {
+                    "result": {
+                        "counters": {"evictions": 0},
+                        "tiers": {"ssd": {"used_bytes": 1024, "peak_staging_bytes": 0}},
+                    }
+                }
+            }
+
+    monkeypatch.setattr(cr_mod, "EngineClient", FakeClient)
+    monkeypatch.setattr(cr_mod, "engine_options_from_args", lambda *a, **kw: SimpleNamespace())
+
+    args = SimpleNamespace(
+        via="engine",
+        fake_backend=True,
+        prefix_tokens=32,
+        decode_tokens=2,
+        cache_dir=str(tmp_path / "ssd"),
+        check_ssd_restart=True,
+        check_spill=True,
+        check_even_odd=False,
+        check_coalescing=False,
+        check_smart_points=False,
+    )
+    res = cr_mod.run_cache_restore(args, tmp_path / "out")
+    assert res["passed"] is False
+    assert res["metrics"]["peak_staging_bytes"] == 9 * 1024 * 1024
+    assert res["gates"]["checks"]["peak_staging_within_8mib"] is False
+    assert res["gates"]["checks"]["spill_evictions_positive"] is True
+    assert res["gates"]["checks"]["spill_ssd_used_positive"] is True

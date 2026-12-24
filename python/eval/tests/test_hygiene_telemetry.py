@@ -235,3 +235,96 @@ def test_telemetry_aggregates_and_gates_ssd_vs_engram_thp_and_stall():
     agg_no_thp = dict(agg, anon_huge_pages_kb=0)
     assert evaluate_telemetry_gates(agg_no_thp, check_thp=True)["passed"] is False
     assert evaluate_telemetry_gates(agg_no_thp, check_thp=False)["passed"] is True
+
+
+def test_telemetry_gates_offline_picks_engram_thp_ratio_and_vram_growth():
+    finals = [
+        {
+            "stats": {
+                "routed_picks": 100,
+                "hot_picks": 80,
+                "host_picks": 20,
+                "offline_picks": 0,
+                "ssd_expert_bytes": 0,
+                "engram_nvme_bytes": 65536,
+                "stall_ms": 10.0,
+                "vram_allocated_bytes": 1_000_000,
+            }
+        },
+        {
+            "stats": {
+                "routed_picks": 100,
+                "hot_picks": 80,
+                "host_picks": 20,
+                "offline_picks": 0,
+                "ssd_expert_bytes": 0,
+                "engram_nvme_bytes": 65536,
+                "stall_ms": 12.0,
+                "vram_allocated_bytes": 1_000_000,
+            }
+        },
+    ]
+    hc_event = {
+        "collapse_chunks_failed": 0,
+        "thp_mapped_bytes": 100 * 1024 * 1024,
+        "anon_huge_bytes": 98 * 1024 * 1024,
+    }
+    agg = aggregate_finals(
+        finals,
+        anon_huge_pages_kb=98 * 1024,
+        host_cache_loaded=hc_event,
+        ready_vram_allocated_bytes=1_000_000,
+    )
+    assert agg["vram_allocated_bytes_delta"] == 0
+    assert agg["collapse_chunks_failed"] == 0
+    assert agg["anon_huge_pct"] == pytest.approx(98.0)
+
+    ok = evaluate_telemetry_gates(agg, check_thp=True, require_engram_nvme_bytes=True)
+    assert ok["passed"] is True
+
+    # Offline picks > 0 fails
+    bad_offline = dict(agg, offline_picks=1)
+    assert evaluate_telemetry_gates(bad_offline, check_thp=True)["passed"] is False
+
+    # Engram NVMe == 0 fails when required
+    bad_engram = dict(agg, engram_nvme_bytes=0)
+    assert evaluate_telemetry_gates(bad_engram, check_thp=True, require_engram_nvme_bytes=True)["passed"] is False
+
+    # THP < 95% or collapse_chunks_failed > 0 fails
+    bad_thp_ratio = dict(agg, anon_huge_pct=90.0)
+    assert evaluate_telemetry_gates(bad_thp_ratio, check_thp=True)["passed"] is False
+    bad_collapse = dict(agg, collapse_chunks_failed=1)
+    assert evaluate_telemetry_gates(bad_collapse, check_thp=True)["passed"] is False
+
+    # VRAM growth > 0 fails
+    bad_vram = dict(agg, vram_allocated_bytes_delta=4096)
+    assert evaluate_telemetry_gates(bad_vram, check_thp=True)["passed"] is False
+
+    # Host Cache anon_huge_bytes takes precedence over process-wide smaps_rollup AnonHugePages
+    hc_partial = {
+        "collapse_chunks_failed": 0,
+        "thp_mapped_bytes": 100 * 1024 * 1024,
+        "anon_huge_bytes": 90 * 1024 * 1024,
+    }
+    agg_partial = aggregate_finals(
+        finals,
+        anon_huge_pages_kb=150 * 1024,  # process-wide THP inflated by non-Host-Cache allocations
+        host_cache_loaded=hc_partial,
+        ready_vram_allocated_bytes=1_000_000,
+    )
+    assert agg_partial["anon_huge_pct"] == pytest.approx(90.0)
+    assert evaluate_telemetry_gates(agg_partial, check_thp=True)["passed"] is False
+
+    # Falls back to process-wide smaps_rollup when hc_anon_huge_bytes is absent
+    hc_no_bytes = {
+        "collapse_chunks_failed": 0,
+        "thp_mapped_bytes": 100 * 1024 * 1024,
+    }
+    agg_fallback = aggregate_finals(
+        finals,
+        anon_huge_pages_kb=96 * 1024,
+        host_cache_loaded=hc_no_bytes,
+        ready_vram_allocated_bytes=1_000_000,
+    )
+    assert agg_fallback["anon_huge_pct"] == pytest.approx(96.0)
+    assert evaluate_telemetry_gates(agg_fallback, check_thp=True)["passed"] is True

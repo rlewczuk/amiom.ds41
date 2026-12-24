@@ -72,6 +72,7 @@ struct ModelInfo {
     std::string drafter_mode{};
     std::int64_t prefill_keep_tokens = 0;
     std::optional<std::pair<double, double>> vram_mib{};  // (usable, allocated)
+    std::optional<std::uint64_t> vram_allocated_bytes{};
 };
 
 // A one-session prefill call's limit: max(chunk_tokens, sweep_tokens).
@@ -108,7 +109,8 @@ struct Counters {  // totals since construction
     std::uint64_t ssd_expert_bytes = 0, engram_nvme_bytes = 0;
     std::uint64_t dspark_accepted_tokens = 0, dspark_draft_len = 0;
     std::string dspark_gate_reason{};
-    std::vector<DriveCounters> drives{};  // per drive, summing to the ssd_* bytes; none without a reader
+    std::uint64_t vram_allocated_bytes = 0;  // gauge: total Device::allocated_bytes() across ranks
+    std::vector<DriveCounters> drives{};     // per drive, summing to the ssd_* bytes; none without a reader
 };
 
 // Called at every chunk boundary of the v1 prefill; false cancels.

@@ -708,4 +708,19 @@ TEST_SUITE("cache_ssd") {
         CHECK(opened_first.load());
         fs::permissions(tmp_dir, fs::perms::owner_all);
     }
+
+    TEST_CASE("cache_ssd: cache.stats exposes peak_staging_bytes and skipped_staging_full on tiers.ssd") {
+        TempDir tmp;
+        const fs::path dir = tmp.path / "pc";
+        Live e(sets_for(dir));
+        e.run(gen("a", A, 4));
+        const json stats = e.run({{"type", "cache.stats"}, {"id", "s"}});
+        CHECK(e.close() == 0);
+        REQUIRE(stats.at("finish_reason") == "done");
+        const json ssd = stats.at("result").at("tiers").at("ssd");
+        REQUIRE(ssd.contains("peak_staging_bytes"));
+        REQUIRE(ssd.contains("skipped_staging_full"));
+        CHECK(ssd.at("peak_staging_bytes").get<std::uint64_t>() <= 8ULL * 1024ULL * 1024ULL);
+        CHECK(ssd.at("skipped_staging_full").get<std::int64_t>() >= 0);
+    }
 }

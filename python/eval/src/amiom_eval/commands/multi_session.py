@@ -39,21 +39,42 @@ def _synthetic_tokens(length: int, seed_offset: int) -> list[int]:
 
 
 def run_multi_session(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
-    prof_sessions, prof_len = PROFILES.get(args.profile, (4, 64))
+    prof_sessions, prof_ctx = PROFILES.get(args.profile, (4, 64))
     sessions = int(args.sessions) if args.sessions is not None else prof_sessions
-    prompt_len = int(args.prompt_len) if args.prompt_len is not None else prof_len
+    num_requests = int(args.requests) if getattr(args, "requests", None) is not None else sessions
     decode_tokens = max(1, int(args.decode_tokens))
+    if args.prompt_len is not None:
+        prompt_len = int(args.prompt_len)
+    elif args.profile is not None:
+        prompt_len = max(2, prof_ctx - decode_tokens - 64)
+    else:
+        prompt_len = prof_ctx
+    context_length = (
+        int(args.context_length)
+        if getattr(args, "context_length", None) is not None
+        else (prof_ctx if args.profile is not None else None)
+    )
 
     if args.via == "server":
-        return _run_via_server(args, sessions, prompt_len, decode_tokens)
-    return _run_via_engine(args, sessions, prompt_len, decode_tokens)
+        return _run_via_server(args, sessions, num_requests, prompt_len, decode_tokens, context_length)
+    return _run_via_engine(args, sessions, num_requests, prompt_len, decode_tokens, context_length)
 
 
-def _run_via_engine(args: argparse.Namespace, sessions: int, prompt_len: int, decode_tokens: int) -> dict[str, Any]:
-    opts = engine_options_from_args(args, extra_sets=[f"sessions={sessions}"])
+def _run_via_engine(
+    args: argparse.Namespace,
+    sessions: int,
+    num_requests: int,
+    prompt_len: int,
+    decode_tokens: int,
+    context_length: int | None,
+) -> dict[str, Any]:
+    extra = [f"sessions={sessions}"]
+    if context_length is not None:
+        extra.append(f"context_length={context_length}")
+    opts = engine_options_from_args(args, extra_sets=extra)
     with EngineClient(opts) as client:
         t0 = time.monotonic()
-        with ThreadPoolExecutor(max_workers=sessions) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, num_requests)) as pool:
             futs = [
                 pool.submit(
                     client.generate,
@@ -62,12 +83,14 @@ def _run_via_engine(args: argparse.Namespace, sessions: int, prompt_len: int, de
                     max_tokens=decode_tokens,
                     temperature=0.0,
                 )
-                for i in range(sessions)
+                for i in range(num_requests)
             ]
             results = [f.result() for f in futs]
         wall_s = max(1e-6, time.monotonic() - t0)
         thp_kb, proc_io = client.sample_proc()
         memory_ledger = client.memory_ledger
+        host_cache_loaded = client.host_cache_loaded_event
+        ready_vram = (client.ready_event or {}).get("vram_allocated_bytes")
 
     finals = [r["final"] for r in results]
     errors = [f for f in finals if f.get("finish_reason") == "error"]
@@ -76,16 +99,25 @@ def _run_via_engine(args: argparse.Namespace, sessions: int, prompt_len: int, de
     gaps = [g for r in results for g in _token_gaps_ms(r["tokens"])]
     per_session_tok_s = [float((f.get("timings") or {}).get("decode_tok_s", 0.0) or 0.0) for f in finals]
 
-    telem = aggregate_finals(finals, anon_huge_pages_kb=thp_kb, proc_io=proc_io)
+    telem = aggregate_finals(
+        finals,
+        anon_huge_pages_kb=thp_kb,
+        proc_io=proc_io,
+        host_cache_loaded=host_cache_loaded,
+        ready_vram_allocated_bytes=int(ready_vram) if ready_vram is not None else None,
+    )
     gates = evaluate_telemetry_gates(
         telem,
         check_thp=not args.fake_backend,
         max_stall_ms=float(args.max_stall_ms),
         require_zero_ssd_expert_bytes=True,
+        require_zero_offline_picks=True,
+        require_engram_nvme_bytes=bool(args.engram_file and not args.fake_backend),
+        require_zero_vram_growth=True,
     )
     if errors:
         gates["checks"]["zero_errors"] = False
-        gates["failures"].append(f"{len(errors)} sessions ended with error")
+        gates["failures"].append(f"{len(errors)} requests ended with error")
         gates["passed"] = False
     else:
         gates["checks"]["zero_errors"] = True
@@ -96,6 +128,8 @@ def _run_via_engine(args: argparse.Namespace, sessions: int, prompt_len: int, de
             "via": "engine",
             "profile": args.profile,
             "sessions": sessions,
+            "requests": num_requests,
+            "context_length": context_length,
             "prompt_len": prompt_len,
             "decode_tokens": decode_tokens,
             "wall_s": wall_s,
@@ -112,8 +146,18 @@ def _run_via_engine(args: argparse.Namespace, sessions: int, prompt_len: int, de
     }
 
 
-def _run_via_server(args: argparse.Namespace, sessions: int, prompt_len: int, decode_tokens: int) -> dict[str, Any]:
-    opts = engine_options_from_args(args, extra_sets=[f"sessions={sessions}"])
+def _run_via_server(
+    args: argparse.Namespace,
+    sessions: int,
+    num_requests: int,
+    prompt_len: int,
+    decode_tokens: int,
+    context_length: int | None,
+) -> dict[str, Any]:
+    extra = [f"sessions={sessions}"]
+    if context_length is not None:
+        extra.append(f"context_length={context_length}")
+    opts = engine_options_from_args(args, extra_sets=extra)
     server_bin = find_binary("amiom-server", args.server)
     prompt_text = "A" * max(4, prompt_len)
 
@@ -159,8 +203,8 @@ def _run_via_server(args: argparse.Namespace, sessions: int, prompt_len: int, de
             return st, dt_ms, comp, ttft_ms, gaps_ms
 
         t0 = time.monotonic()
-        with ThreadPoolExecutor(max_workers=sessions) as pool:
-            res = list(pool.map(_one, range(sessions)))
+        with ThreadPoolExecutor(max_workers=max(1, num_requests)) as pool:
+            res = list(pool.map(_one, range(num_requests)))
         wall_s = max(1e-6, time.monotonic() - t0)
 
     bad = [r for r in res if r[0] != 200]
@@ -176,6 +220,8 @@ def _run_via_server(args: argparse.Namespace, sessions: int, prompt_len: int, de
             "via": "server",
             "profile": args.profile,
             "sessions": sessions,
+            "requests": num_requests,
+            "context_length": context_length,
             "prompt_len": prompt_len,
             "decode_tokens": decode_tokens,
             "wall_s": wall_s,

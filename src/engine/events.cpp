@@ -42,6 +42,7 @@ Counters operator-(const Counters& a, const Counters& b) {
         .dspark_accepted_tokens = a.dspark_accepted_tokens - b.dspark_accepted_tokens,
         .dspark_draft_len = a.dspark_draft_len - b.dspark_draft_len,
         .dspark_gate_reason = a.dspark_gate_reason,
+        .vram_allocated_bytes = a.vram_allocated_bytes,
         .drives = drive_delta(a.drives, b.drives)};
 }
 
@@ -209,6 +210,7 @@ protocol::FinalEvent final_event(
              {{"accepted_tokens", stats.dspark_accepted_tokens},
               {"draft_len", stats.dspark_draft_len},
               {"gate_reason", stats.dspark_gate_reason.empty() ? "DisabledByConfig" : stats.dspark_gate_reason}}},
+            {"vram_allocated_bytes", stats.vram_allocated_bytes},
             {"drives", drives_json(stats.drives, true)},
             // The steps that carried the request's rows (Timings: each step's delta charged to every request in it).
             {"stall_ms", t.prefill.stall_ms + t.decode.stall_ms + t.score.stall_ms},

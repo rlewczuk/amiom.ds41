@@ -58,6 +58,8 @@ const json tier_schema = json::parse(R"({"capacity_bytes": "int", "used_bytes": 
     "points": "int"})");
 const json stats_schema = [] {
     json ssd = tier_schema;
+    ssd["peak_staging_bytes"] = "int";
+    ssd["skipped_staging_full"] = "int";
     ssd["dirs"] = json::array({{{"path", "string"}, {"capacity_bytes", "int"}, {"used_bytes", "int"}}});
     return json{
         {"enabled", "bool"},
@@ -162,7 +164,8 @@ Ids concat(Ids a, const Ids& b) {
 
 const json off_stats = json::parse(R"({"enabled":false,"ns":null,
     "tiers":{"device":{"sessions":0},"host":{"capacity_bytes":0,"used_bytes":0,"blocks":0,"points":0},
-             "ssd":{"capacity_bytes":0,"used_bytes":0,"blocks":0,"points":0,"dirs":[]}},
+             "ssd":{"capacity_bytes":0,"used_bytes":0,"blocks":0,"points":0,"peak_staging_bytes":0,
+                    "skipped_staging_full":0,"dirs":[]}},
     "counters":{"lookups":0,"hits":0,"matched_tokens":0,"cached_tokens":0,"stored_tokens":0,"evictions":0,
                 "evicted_bytes":0},
     "entries":[]})");
@@ -357,7 +360,8 @@ TEST_SUITE("cache_commands") {
         CHECK(r.at("ns") == s.ns.hex());
         CHECK(r.at("tiers") == json::parse(R"({"device":{"sessions":0},
             "host":{"capacity_bytes":1048576,"used_bytes":4096,"blocks":3,"points":2},
-            "ssd":{"capacity_bytes":0,"used_bytes":64,"blocks":1,"points":0,"dirs":[]}})"));
+            "ssd":{"capacity_bytes":0,"used_bytes":64,"blocks":1,"points":0,"peak_staging_bytes":0,
+                   "skipped_staging_full":0,"dirs":[]}})"));
         CHECK(r.at("counters") == json::parse(R"({"lookups":5,"hits":4,"matched_tokens":3,"cached_tokens":2,
             "stored_tokens":1,"evictions":6,"evicted_bytes":8192})"));
         CHECK(r.at("entries") == json::parse(R"([

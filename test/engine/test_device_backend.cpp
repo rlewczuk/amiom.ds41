@@ -1395,4 +1395,68 @@ TEST_SUITE("device") {
             CHECK(g2_toks == cold_toks);
         }
     }
+
+    TEST_CASE("device_engine_backend: cold score windows vs prefill+score logit parity") {
+        TempDir dir;
+        const auto gguf_path = write_tiny_ds41_gguf(dir.root() / "tiny_score_parity.gguf");
+
+        ConfigOptions opts;
+        opts.fake = false;
+        opts.model_env = gguf_path.string();
+        opts.host_model_env = "";
+        opts.engram_file_env = "";
+        Config cfg(opts);
+        cfg.apply_set("device.ids=[0]");
+        cfg.apply_set("context_length=256");
+        cfg.apply_set("reproducible=true");
+        cfg.apply_set("prompt_cache.reproducible=true");
+        cfg.apply_set("prompt_cache.host.mib=64");
+        cfg.apply_drafter("off");
+        cfg.finish();
+
+        QuietNotices notices;
+        DeviceBackend backend(cfg, notices);
+        backend.load_initial_experts(true);
+
+        const std::size_t vocab = static_cast<std::size_t>(backend.codec().vocab());
+        std::vector<std::int32_t> ids(72);
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            ids[i] = static_cast<std::int32_t>(10 + (i % 50));
+        }
+
+        // Path A: 4x 16-token score windows [0..64), then 8-token score window [64..72) (cold score path).
+        std::vector<float> cold_logits(8 * vocab, 0.0f);
+        std::vector<float> scratch_logits(16 * vocab, 0.0f);
+        backend.reset(0);
+        for (std::size_t pos = 0; pos < 64; pos += 16) {
+            const Part p{
+                .session = 0,
+                .kind = PartKind::score,
+                .ids = std::span(ids).subspan(pos, 16),
+                .logits = scratch_logits};
+            backend.window(std::span(&p, 1));
+        }
+        {
+            const Part p{
+                .session = 0, .kind = PartKind::score, .ids = std::span(ids).subspan(64, 8), .logits = cold_logits};
+            backend.window(std::span(&p, 1));
+        }
+
+        // Path B: 64-token prefill [0..64), then 8-token score window [64..72) (warm cached-prefix score path).
+        std::vector<float> warm_logits(8 * vocab, 0.0f);
+        backend.reset(0);
+        backend.prefill(0, std::span(ids).first(64), 0);
+        {
+            const Part p{
+                .session = 0, .kind = PartKind::score, .ids = std::span(ids).subspan(64, 8), .logits = warm_logits};
+            backend.window(std::span(&p, 1));
+        }
+
+        double max_diff = 0.0;
+        for (std::size_t i = 0; i < cold_logits.size(); ++i) {
+            max_diff = std::max(max_diff, std::abs(static_cast<double>(cold_logits[i] - warm_logits[i])));
+        }
+        MESSAGE("1-GPU tiny fixture cold window(16)x4 vs prefill(64) max logit diff = ", max_diff);
+        CHECK(max_diff <= 1e-2);
+    }
 }

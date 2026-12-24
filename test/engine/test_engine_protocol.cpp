@@ -808,7 +808,8 @@ Lines commands() {
 // The off state's stats result (docs/ENGINE-JSONL.md § Prompt Cache).
 const json off_stats = json::parse(R"({"enabled":false,"ns":null,
     "tiers":{"device":{"sessions":0},"host":{"capacity_bytes":0,"used_bytes":0,"blocks":0,"points":0},
-             "ssd":{"capacity_bytes":0,"used_bytes":0,"blocks":0,"points":0,"dirs":[]}},
+             "ssd":{"capacity_bytes":0,"used_bytes":0,"blocks":0,"points":0,"peak_staging_bytes":0,
+                    "skipped_staging_full":0,"dirs":[]}},
     "counters":{"lookups":0,"hits":0,"matched_tokens":0,"cached_tokens":0,"stored_tokens":0,"evictions":0,
                 "evicted_bytes":0},
     "entries":[]})");
@@ -971,6 +972,7 @@ TEST_SUITE("protocol") {
         CHECK(ready[0].at("drafter_mode") == "off");
         CHECK(ready[0].at("prefill_keep_tokens") == 140);
         CHECK(ready[0].at("vram_mib") == json{{"usable", 0.0}, {"allocated", 0.0}});
+        CHECK(ready[0].at("vram_allocated_bytes") == 0);
 
         // Additive final.stats and diag fields.
         const Lines ok_finals = of(h.out().lines(), "final", "ok");
@@ -981,6 +983,7 @@ TEST_SUITE("protocol") {
         CHECK(st.at("loaned_picks") == 0);
         CHECK(st.at("ssd_expert_bytes") == 0);
         CHECK(st.at("engram_nvme_bytes") == 0);
+        CHECK(st.at("vram_allocated_bytes") == 0);
         CHECK(st.at("dspark").at("accepted_tokens") == 0);
         CHECK(st.at("dspark").at("draft_len") == 0);
         CHECK(st.at("dspark").at("gate_reason") == "DisabledByConfig");
@@ -996,5 +999,200 @@ TEST_SUITE("protocol") {
         CHECK(d.at("dspark").at("accepted_tokens") == 0);
         CHECK(d.at("dspark").at("draft_len") == 0);
         CHECK(d.at("dspark").at("gate_reason") == "DisabledByConfig");
+    }
+
+    TEST_CASE("host_cache_loaded forwards optional THP telemetry fields") {
+        EngineHarness h;
+        class ThpBackend final : public Forwarding {
+        public:
+            using Forwarding::Forwarding;
+            void load_initial_experts(bool wait) override {
+                fake_.load_initial_experts(wait);
+                h_.engine().host_cache_loaded(
+                    amiom::HostCacheLoadReport{
+                        .ms = 12.5,
+                        .experts = 10,
+                        .failed = 0,
+                        .bytes = 1048576,
+                        .collapse_chunks_failed = 0u,
+                        .thp_mapped_bytes = 64ULL << 20,
+                        .anon_huge_bytes = 64ULL << 20});
+            }
+            EngineHarness& h_;
+            ThpBackend(EngineHarness& harness) : Forwarding(harness), h_(harness) {}
+        };
+        ThpBackend backend(h);
+        serve(h, {}, &backend);
+        const Lines hc = of(h.err().lines(), "host_cache_loaded");
+        REQUIRE(hc.size() >= 1);
+        const auto it =
+            std::find_if(hc.begin(), hc.end(), [](const json& e) { return e.contains("collapse_chunks_failed"); });
+        REQUIRE(it != hc.end());
+        CHECK(it->at("collapse_chunks_failed") == 0);
+        CHECK(it->at("thp_mapped_bytes") == (64ULL << 20));
+        CHECK(it->at("anon_huge_bytes") == (64ULL << 20));
+    }
+
+    TEST_CASE("Engine coalesces 4 concurrent identical-prefix generate requests via PrefillCoalescer") {
+        std::vector<std::int32_t> shared(1024);
+        for (std::size_t i = 0; i < shared.size(); ++i) {
+            shared[i] = 3 + 'a' + static_cast<std::int32_t>((i * 5) % 26);
+        }
+        std::vector<std::vector<std::int32_t>> prompts(4);
+        for (int i = 0; i < 4; ++i) {
+            prompts[static_cast<std::size_t>(i)] = shared;
+            for (int j = 0; j < 32; ++j) {
+                prompts[static_cast<std::size_t>(i)].push_back(3 + 'a' + ((i * 7 + j) % 26));
+            }
+        }
+
+        // Cold reference outputs with prompt cache disabled.
+        std::vector<std::vector<std::int32_t>> ref_toks(4);
+        {
+            EngineHarness h(
+                {"sessions=1",
+                 "context_length=4096",
+                 "prompt_cache.host.mib=0",
+                 "fake.kv_logits=true",
+                 "fake.eos_after=-1",
+                 "fake.step_ms=0"});
+            std::vector<json> reqs;
+            for (int i = 0; i < 4; ++i) {
+                reqs.push_back(
+                    gen("r" + std::to_string(i),
+                        {{"tokens", prompts[static_cast<std::size_t>(i)]}, {"max_tokens", 6}, {"temperature", 0}}));
+            }
+            serve(h, reqs);
+            const Lines out = h.out().lines();
+            for (int i = 0; i < 4; ++i) {
+                for (const json& t : of(out, "token", "r" + std::to_string(i))) {
+                    ref_toks[static_cast<std::size_t>(i)].push_back(t.at("token").get<std::int32_t>());
+                }
+            }
+        }
+
+        // Coalesced 4-session run: all 4 requests submitted together before start.
+        EngineHarness h(
+            {"sessions=4",
+             "context_length=4096",
+             "prefill.chunk_tokens=1024",
+             "prompt_cache.host.mib=64",
+             "fake.kv_logits=true",
+             "fake.eos_after=-1",
+             "fake.step_ms=0"});
+        std::vector<json> reqs;
+        for (int i = 0; i < 4; ++i) {
+            reqs.push_back(
+                gen("c" + std::to_string(i),
+                    {{"tokens", prompts[static_cast<std::size_t>(i)]}, {"max_tokens", 6}, {"temperature", 0}}));
+        }
+        serve(h, reqs);
+        const Lines out = h.out().lines();
+
+        int coalesced_hits = 0;
+        for (int i = 0; i < 4; ++i) {
+            const std::string id = "c" + std::to_string(i);
+            const Lines fin = of(out, "final", id);
+            REQUIRE(fin.size() == 1);
+            CHECK(fin[0].at("finish_reason") == "length");
+            if (fin[0].at("cached_tokens").get<std::int64_t>() == 1024) {
+                ++coalesced_hits;
+            }
+            std::vector<std::int32_t> got;
+            for (const json& t : of(out, "token", id)) {
+                got.push_back(t.at("token").get<std::int32_t>());
+            }
+            CHECK(got == ref_toks[static_cast<std::size_t>(i)]);
+        }
+        CHECK(coalesced_hits == 3);
+    }
+
+    TEST_CASE("Engine skips PrefillCoalescer when uncached remainder is below prompt_cache.min_tokens") {
+        std::vector<std::int32_t> prefix(1024);
+        for (std::size_t i = 0; i < prefix.size(); ++i) {
+            prefix[i] = 3 + 'a' + static_cast<std::int32_t>((i * 5) % 26);
+        }
+        std::vector<std::int32_t> p1 = prefix;
+        std::vector<std::int32_t> p2 = prefix;
+        for (int j = 0; j < 16; ++j) {
+            p1.push_back(3 + 'a' + ((j * 3) % 26));
+            p2.push_back(3 + 'a' + ((j * 3 + 1) % 26));
+        }
+
+        EngineHarness h(
+            {"sessions=2",
+             "context_length=4096",
+             "prompt_cache.host.mib=64",
+             "prompt_cache.min_tokens=512",
+             "fake.kv_logits=true",
+             "fake.eos_after=-1",
+             "fake.step_ms=0"});
+        h.start();
+        REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "ready").empty(); }));
+
+        // Seed the 1024-token prefix into Host Tier first.
+        std::vector<std::int32_t> seed_prompt = prefix;
+        seed_prompt.push_back(3 + 'z');
+        h.send(
+            gen("seed",
+                {{"tokens", seed_prompt},
+                 {"max_tokens", 2},
+                 {"temperature", 0},
+                 {"cache", {{"entry", "rem-seed"}, {"history_end", 1024}}}}));
+        REQUIRE(h.out().wait_for([](const Lines& l) { return !of(l, "final", "seed").empty(); }));
+
+        // Submit two concurrent requests whose restored prefix (1024) leaves only 15 uncached tokens
+        // (< min_tokens=512).
+        h.send(gen("rem1", {{"tokens", p1}, {"max_tokens", 4}, {"temperature", 0}}));
+        h.send(gen("rem2", {{"tokens", p2}, {"max_tokens", 4}, {"temperature", 0}}));
+        h.close();
+        CHECK(h.join() == 0);
+
+        const Lines out = h.out().lines();
+        for (const std::string id : {"rem1", "rem2"}) {
+            CAPTURE(id);
+            const Lines fin = of(out, "final", id);
+            REQUIRE(fin.size() == 1);
+            CHECK(fin[0].at("finish_reason") == "length");
+            CHECK(fin[0].at("cached_tokens") == 1024);
+            CHECK(of(out, "token", id).size() == 4);
+        }
+        CHECK(of(h.err().lines(), "error").empty());
+    }
+
+    TEST_CASE("Engine disables PrefillCoalescer in Reproducible Mode") {
+        std::vector<std::int32_t> shared(1024);
+        for (std::size_t i = 0; i < shared.size(); ++i) {
+            shared[i] = 3 + 'a' + static_cast<std::int32_t>((i * 5) % 26);
+        }
+        std::vector<std::int32_t> p1 = shared;
+        std::vector<std::int32_t> p2 = shared;
+        for (int j = 0; j < 16; ++j) {
+            p1.push_back(3 + 'a' + ((j * 3) % 26));
+            p2.push_back(3 + 'a' + ((j * 3 + 2) % 26));
+        }
+
+        EngineHarness h(
+            {"sessions=2",
+             "context_length=4096",
+             "reproducible=true",
+             "prompt_cache.reproducible=true",
+             "prompt_cache.host.mib=64",
+             "prompt_cache.min_tokens=512",
+             "fake.kv_logits=true",
+             "fake.eos_after=-1",
+             "fake.step_ms=0"});
+        serve(
+            h,
+            {gen("d1", {{"tokens", p1}, {"max_tokens", 4}, {"temperature", 0}}),
+             gen("d2", {{"tokens", p2}, {"max_tokens", 4}, {"temperature", 0}})});
+        const Lines out = h.out().lines();
+        for (const std::string id : {"d1", "d2"}) {
+            CAPTURE(id);
+            const Lines fin = of(out, "final", id);
+            REQUIRE(fin.size() == 1);
+            CHECK(fin[0].at("finish_reason") == "length");
+            CHECK(fin[0].at("cached_tokens") == 0);
+        }
     }
 }

@@ -244,7 +244,8 @@ ModelInfo FakeBackend::info() const {
         .device_ids = device_ids_,
         .drafter_mode = drafter_mode_,
         .prefill_keep_tokens = prefill_keep_tokens_,
-        .vram_mib = std::make_pair(0.0, 0.0)};
+        .vram_mib = std::make_pair(0.0, 0.0),
+        .vram_allocated_bytes = 0u};
 }
 
 void FakeBackend::load_initial_experts(bool wait) {

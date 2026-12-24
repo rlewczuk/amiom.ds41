@@ -101,6 +101,8 @@ def build_parser() -> argparse.ArgumentParser:
     ms = sub.add_parser("multi-session", parents=[common], help="Continuous batching multi-session soak & telemetry")
     ms.add_argument("--profile", choices=("4x1m", "8x500k", "16x250k"), default=None, help="Named multi-session profile")
     ms.add_argument("--sessions", type=int, default=None, help="Override concurrent session count")
+    ms.add_argument("--requests", type=int, default=None, help="Total concurrent requests to submit (defaults to sessions)")
+    ms.add_argument("--context-length", type=int, default=None, help="Override engine context_length")
     ms.add_argument("--prompt-len", type=int, default=None, help="Override prompt token length per session")
     ms.add_argument("--decode-tokens", type=int, default=16, help="Decode tokens per session")
     ms.add_argument("--via", choices=("engine", "server"), default="engine", help="Drive build/amiom or amiom-server")
@@ -113,6 +115,14 @@ def build_parser() -> argparse.ArgumentParser:
     cr.add_argument("--cache-dir", default=None, help="Directory for SSD Tier prompt cache spill")
     cr.add_argument("--via", choices=("engine", "server"), default="engine", help="Drive build/amiom or amiom-server")
     cr.add_argument("--check-ssd-restart", action="store_true", help="Restart engine to verify SSD Tier restore")
+    cr.add_argument("--check-even-odd", action="store_true", help="Verify even and odd Restore Point logit & token parity")
+    cr.add_argument("--check-coalescing", action="store_true", help="Verify 4-way leader-follower prefill coalescing")
+    cr.add_argument("--check-spill", action="store_true", help="Populate >=2x prefixes to force eviction & SSD spill")
+    cr.add_argument(
+        "--check-smart-points",
+        action="store_true",
+        help="Verify smart Restore Point capture (head, pre-answer, learned fork below[] DAG)",
+    )
 
     # 7. server-smoke
     ss = sub.add_parser("server-smoke", parents=[common], help="Exercise build/amiom-server HTTP/TLS/SSE endpoints")

@@ -85,6 +85,15 @@ public:
         if (at_ >= n_ - 1) {
             return std::nullopt;
         }
+        if (r_.reproducible() && at_ < start_) {
+            const std::int64_t left = start_ - at_;
+            const std::int64_t t = std::min(left, r_.info.chunk_tokens);
+            return Feed{
+                .chunk = true,
+                .kind = PartKind::prompt,
+                .ids = std::span(r_.request.tokens).subspan(static_cast<std::size_t>(at_), static_cast<std::size_t>(t)),
+                .left = left};
+        }
         const std::size_t t = rows();
         return Feed{
             .chunk = false,
@@ -93,13 +102,26 @@ public:
             .logits = std::span(logits_).subspan(0, t * static_cast<std::size_t>(r_.info.vocab))};
     }
 
-    void fed(std::size_t /*rows*/) override { ran_ = true; }
+    void fed(std::size_t rows) override {
+        ran_ = true;
+        fed_rows_ = rows;
+        fed_prefill_ = r_.reproducible() && at_ < start_;
+    }
 
     void after_step(std::optional<std::int32_t> /*sampled*/) override {
         if (!ran_) {
             return;
         }
         ran_ = false;
+        if (fed_prefill_) {
+            fed_prefill_ = false;
+            at_ += static_cast<std::int64_t>(fed_rows_);
+            if (!r_.first_call) {
+                throw std::logic_error("score: rows fed before any backend call");
+            }
+            r_.timings.score_ms = ms_between(*r_.first_call, Clock::now());
+            return;
+        }
         const Request& q = r_.request;
         const auto vocab = static_cast<std::size_t>(r_.info.vocab);
         const bool timed = r_.breakdown_timed();
@@ -141,6 +163,8 @@ private:
     std::int64_t start_ = 0;       // the first row written
     std::vector<float> logits_;
     bool ran_ = false;
+    bool fed_prefill_ = false;
+    std::size_t fed_rows_ = 0;
 };
 
 }  // namespace

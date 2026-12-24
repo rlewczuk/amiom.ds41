@@ -134,6 +134,7 @@ struct ReadyEvent {
     std::optional<std::string> drafter_mode{};
     std::optional<std::int64_t> prefill_keep_tokens{};
     std::optional<json> vram_mib{};  // {"usable": double, "allocated": double}
+    std::optional<std::int64_t> vram_allocated_bytes{};
     bool operator==(const ReadyEvent&) const = default;
 };
 struct CacheLoadedEvent {
@@ -149,6 +150,9 @@ struct HostCacheLoadedEvent {  // the Host Cache fill's end
     std::int64_t experts = 0;
     std::int64_t bytes = 0;
     std::int64_t failed = 0;
+    std::optional<std::int64_t> collapse_chunks_failed{};
+    std::optional<std::int64_t> thp_mapped_bytes{};
+    std::optional<std::int64_t> anon_huge_bytes{};
     bool operator==(const HostCacheLoadedEvent&) const = default;
 };
 struct WarningEvent {

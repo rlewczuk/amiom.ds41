@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 #include "amiom/placement/policy.hpp"
 
@@ -17,6 +18,9 @@ struct HostCacheLoadReport {
     std::uint32_t experts;  // assigned loads done
     std::uint32_t failed;   // assigned loads failed or cancelled
     std::uint64_t bytes;    // of the done ones, whoever submitted them
+    std::optional<std::uint32_t> collapse_chunks_failed{};
+    std::optional<std::uint64_t> thp_mapped_bytes{};
+    std::optional<std::uint64_t> anon_huge_bytes{};
 };
 
 // A Promotion's Result as MoE saw it: engine debug diag payload.

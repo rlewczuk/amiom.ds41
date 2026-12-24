@@ -301,3 +301,43 @@ amiom_add_test(NAME model_quality_acceptance
                COMMAND test_model_quality_acceptance --test-suite=model
                LABEL model GPUS 4 LOCKS ram
                NEEDS AMIOM_MODEL AMIOM_DATA_DIR)
+
+# 4-GPU full-model 4x1M / 8x500K / 16x250K multi-session capacity, cap-16 queueing, and zero-stall soak test.
+# Run: scripts/device-run --all-gpus --ram --timeout 5400 -- ctest --test-dir build -R '^model_multi_session_1214$' --output-on-failure
+add_executable(test_model_multi_session_1214 test_model_multi_session_1214.cpp)
+target_include_directories(test_model_multi_session_1214
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+)
+target_link_libraries(test_model_multi_session_1214
+    PRIVATE
+        amiom_test_main
+        amiom_engine_device
+)
+target_compile_definitions(test_model_multi_session_1214 PRIVATE AMIOM_BIN="$<TARGET_FILE:amiom>")
+add_dependencies(test_model_multi_session_1214 amiom)
+amiom_add_test(NAME model_multi_session_1214
+               COMMAND test_model_multi_session_1214 --test-suite=model
+               LABEL model GPUS 4 LOCKS ram
+               NEEDS AMIOM_MODEL)
+
+# 4-GPU full-model Prompt Cache, async SSD Tier spillover, restart, even/odd parity, and 4-way coalescing soak test.
+# Run: scripts/device-run --all-gpus --ram --timeout 5400 -- ctest --test-dir build -R '^long_prompt_cache_soak_1214$' --output-on-failure
+add_executable(test_long_prompt_cache_soak_1214 test_long_prompt_cache_soak_1214.cpp)
+target_include_directories(test_long_prompt_cache_soak_1214
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+)
+target_link_libraries(test_long_prompt_cache_soak_1214
+    PRIVATE
+        amiom_test_main
+        amiom_engine_device
+)
+target_compile_definitions(test_long_prompt_cache_soak_1214 PRIVATE AMIOM_BIN="$<TARGET_FILE:amiom>")
+add_dependencies(test_long_prompt_cache_soak_1214 amiom)
+amiom_add_test(NAME long_prompt_cache_soak_1214
+               COMMAND test_long_prompt_cache_soak_1214 --test-suite=long
+               LABEL long GPUS 4 LOCKS ram
+               NEEDS AMIOM_MODEL)

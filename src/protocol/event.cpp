@@ -153,6 +153,7 @@ void fields(V& v, ReadyEvent& e) {
     v("drafter_mode", e.drafter_mode);
     v("prefill_keep_tokens", e.prefill_keep_tokens);
     v("vram_mib", e.vram_mib);
+    v("vram_allocated_bytes", e.vram_allocated_bytes);
 }
 
 template <class V>
@@ -170,6 +171,9 @@ void fields(V& v, HostCacheLoadedEvent& e) {
     v("experts", e.experts);
     v("bytes", e.bytes);
     v("failed", e.failed);
+    v("collapse_chunks_failed", e.collapse_chunks_failed);
+    v("thp_mapped_bytes", e.thp_mapped_bytes);
+    v("anon_huge_bytes", e.anon_huge_bytes);
 }
 
 template <class V>
