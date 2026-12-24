@@ -4,7 +4,7 @@
 
 The code: `app/server_main.cpp` (CLI, exit codes), `src/server/` (`amiom_server`: HTTP/1.1, OpenSSL TLS, config, JSONL log, supervisor, scheduler, API-neutral generation core, Chat Completions, Responses, Models, and `/v1/ttiom/cache`), `src/protocol/` (`amiom_protocol`), `src/chat/` (`amiom_chat`: DeepSeek `1214` chat template, DSML output parser, and GBNF `Output Constraint` builder). Tests: `test/server/`.
 
-Terms: a **Request** is one API call, served as one engine request in one **Session** of `build/amiom`; a **Conversation** spans multiple Requests and binds to a **Cache Entry** in the engine's **Prompt Cache** via session headers or `ttiom:cache` (`GLOSSARY.md`).
+Terms: a **Request** is one API call, served as one engine request in one **Session** of `build/amiom` (`docs/engine.md`); a **Conversation** spans multiple Requests and binds to a **Cache Entry** in the engine's **Prompt Cache** via session headers or `ttiom:cache` (`GLOSSARY.md`, `docs/PROMPT-CACHE.md`).
 
 ## Building and running
 

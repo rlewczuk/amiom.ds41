@@ -78,10 +78,15 @@
 
 ## Docs
 
-- `GLOSSARY.md`: canonical vocabulary and `_Avoid_` terms for `amiom.ds41` hardware, runtime, tensors, layouts, dtypes, custom ops, and GPU locking.
-- `docs/architecture.md`: repository layout, AOT `gfx1201` HIP build, `amiom::` shim & TTNN conceptual map, multi-GPU pipeline-parallel model, `DataType` & GGML storage, zero-copy views & `Graph` replay, and `amiom_add_op` custom-op authoring guide.
+- `GLOSSARY.md`: canonical vocabulary and `_Avoid_` terms for `amiom.ds41` hardware, `TP4`, `QuantFormat`, `CED`, `DSpark`, expert placement, `Prompt Cache`, runtime, tensors, custom ops, and GPU locking.
+- `docs/architecture.md`: repository layout, AOT `gfx1201` HIP build, `amiom::` shim & TTNN conceptual map, settled `TP4` multi-GPU model, `QuantRegistry`, hybrid CPU/GPU execution, compact KV + exact `CED`, bucketed `Graph` capture boundaries, and `amiom_add_op` custom-op authoring guide.
 - `docs/TESTING_MANUAL.md`: CTest labels, `amiom_add_test()`, `cmake/amiom-test-guard.sh`, `scripts/device-run` GPU pool locking, duration & disk-write budgets, quiet-machine thresholds for `gpu3`/`gpu4`, temp-file hygiene, and `scripts/fullcheck` steps.
 - `docs/DEBUGGING.md`: host and ROCm/HIP device debugging (`gdb`, sanitizers, Valgrind, `perf`, `debug` preset + `rocgdb`, device `printf`, `HIP_TRACE_API`/`AMD_LOG_LEVEL`, `scripts/profile-summary`).
-- `docs/PERF.md`: quiet-machine rules, `opbench` CLI and metric interpretation, `scripts/profile-summary` kernel profiling, and `gpu4` reference baseline numbers.
+- `docs/PERF.md`: quiet-machine rules, ReBAR diagnostics, DS4.1 `opbench` baseline table, `gpu4` end-to-end throughput summary, `scripts/profile-summary` recipes, and pointer to workspace root `docs/amd/AMIOM_PERF.md`.
+- `docs/engine.md`: `build/amiom` CLI, Protocol 6 JSONL request/score/generation behavior, Prompt Cache device path, configuration keys, 4× R9700 + `247 GiB` Memory Ledger, startup/shutdown order, and `Reproducible Mode`.
+- `docs/ENGINE-JSONL.md`: Protocol 6 JSONL wire specification (stdin requests, stdout token/final/busy events, stderr diagnostics, warnings, error codes, grammars, and exit codes).
 - `docs/SERVER.md`: `build/amiom-server` CLI, configuration keys, `scripts/device-run --all-gpus --ram` supervision configs (`configs/`), wire endpoints, and `1214` prompt/tool/DSML parity rules.
+- `docs/EXPERT-PLACEMENT.md`: exclusive `Expert Cache` + THP-pinned `Host Cache`, marginal-utility warm start + 79 massive pins + `80/20` refresh, `hysteresis` `Placement Policy` + prefill scan isolation, `vram_loan`, online minimax hybrid Zen-2 AVX2/PCIe dispatcher, and `512 KiB` promotion pacing.
+- `docs/PROMPT-CACHE.md`: 1× TP-dedup rank-0 `Cache Block`s and compact `Restore Point`s, smart head/pre-answer/fork points, `Prefill Coalescer`, 6-tier GDSF retention + `8 MiB`-staged SSD spill, `ExactnessGuard`, Engram re-seeding, `CED` `full_from` protection, and bit-31 visual-span key hooks.
 - `docs/HOST_SETUP.md`: end-to-end Linux host provisioning guide (BIOS/ReBAR, ROCm SDK variant, THP/CMA/sysctl, `RLIMIT_MEMLOCK` sizing formula, packages, debug/profile tools, groups, temp/lock dirs, and verification).
+- `docs/adr/017-amd-ds41.md`: settled `017-AMD-DS41` architectural decisions (`TP4`, `QuantRegistry`, compact KV + `CED`, exclusive placement + `hysteresis`, hybrid dispatch, 1× `Prompt Cache`, `DSpark`, `Graph` vs AQL).
