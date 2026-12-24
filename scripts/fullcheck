@@ -53,7 +53,7 @@ tests() {
         run "$log" "$here/device-run" --gpus 1 --timeout 1350 -- "${ctest[@]}" -R "^$name\$" "$@" || rc=1
     done
     unset AMIOM_TEST_WRITES
-    "$here/test-writes" "$writes" >> "$log"
+    "$here/test-writes" --no-budget "$writes" >> "$log"
     return $rc
 }
 
@@ -107,7 +107,7 @@ step_memcheck() {
     AMIOM_TEST_WRAPPER=$wrapper AMIOM_TEST_WRITES=$writes \
         run "$log" "$here/device-run" --timeout 5400 -- \
         ctest --test-dir "$b" -j "${AMIOM_MEMCHECK_JOBS:-6}" --output-on-failure --no-tests=error -L host -LE 'model|long' || rc=1
-    "$here/test-writes" "$writes" >> "$log"
+    "$here/test-writes" --no-budget "$writes" >> "$log"
     local vlogs=("$b"/valgrind.*.log)
     [ -e "${vlogs[0]}" ] || { echo "== no valgrind log in $b: no test ran under valgrind" >> "$log"; return 1; }
     grep -H -E '^==[0-9]+== (Command:|ERROR SUMMARY:)' "${vlogs[@]}" >> "$log"
@@ -123,7 +123,7 @@ step_full() {
     AMIOM_TEST_WRITES=$writes run "$log" timeout -k 60 28800 ctest --test-dir "$b" --output-on-failure \
         --no-tests=error --test-output-size-passed 1048576 --output-junit "$out/full.junit.xml"
     rc=$?
-    "$here/test-writes" "$writes" >> "$log"
+    "$here/test-writes" --no-budget "$writes" >> "$log"
     return $rc
 }
 

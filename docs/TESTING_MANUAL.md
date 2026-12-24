@@ -96,7 +96,7 @@ Budgets of the default set (on a quiet machine):
 | Full `quickcheck` run (disk + tmpfs) | ≤ 1,024 MiB |
 | Generated inputs (cold run) | ≤ 2 GiB |
 
-**Measuring:** `scripts/quickcheck` sets `AMIOM_TEST_WRITES=build/quickcheck-writes.tsv` (recorded per case by `test/support/test_times.hpp` and per entry by `cmake/amiom-test-guard.sh` via `/proc/<pid>/io` `write_bytes`) and runs `scripts/test-writes build/quickcheck-writes.tsv` on a pass. `scripts/fullcheck` writes `build-fullcheck/<step>-writes.tsv` and appends the report to each step's log. For standalone runs, set `AMIOM_TEST_WRITES=<file>` and run `scripts/test-writes <file>`.
+**Measuring:** `scripts/quickcheck` sets `AMIOM_TEST_WRITES=build/quickcheck-writes.tsv` (recorded per case by `test/support/test_times.hpp` and per entry by `cmake/amiom-test-guard.sh` via `/proc/<pid>/io` `write_bytes`) and runs `scripts/test-writes build/quickcheck-writes.tsv` on a pass. `scripts/fullcheck` writes `build-fullcheck/<step>-writes.tsv` and appends a report-only summary via `scripts/test-writes --no-budget` (omitting quickcheck budget markers for sanitizer and opt-in `model`/`long` runs) to each step's log. For standalone runs, set `AMIOM_TEST_WRITES=<file>` and run `scripts/test-writes [--no-budget] <file>`.
 
 Violations outside the current Issue's scope are captured under key `test:writes:<ctest name>[/<case>]` or `test:writes:run` (`F0` if a single case breaks the 1,024 MiB run budget, else `F1`).
 

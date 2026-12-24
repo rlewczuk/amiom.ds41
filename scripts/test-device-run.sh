@@ -549,9 +549,21 @@ test_clean_tmp() {
 
 # --- 11. scripts/test-writes ---
 test_writes_script() {
-    local tw="$SCRIPT_DIR/test-writes" st out
+    local tw="$SCRIPT_DIR/test-writes" st out err
     "$tw" >/dev/null 2>&1; st=$?
     assert_eq "test-writes no args exits 64" "$st" "64"
+
+    err=$("$tw" --bogus "$TMP_ROOT/empty.tsv" 2>&1 >/dev/null); st=$?
+    assert_eq "test-writes --bogus exits 64" "$st" "64"
+    assert_eq "test-writes --bogus prints usage to stderr" "$(printf '%s\n' "$err" | grep -c '^usage:')" "1"
+
+    err=$("$tw" --no-budget 2>&1 >/dev/null); st=$?
+    assert_eq "test-writes --no-budget missing FILE exits 64" "$st" "64"
+    assert_eq "test-writes --no-budget missing FILE prints usage to stderr" "$(printf '%s\n' "$err" | grep -c '^usage:')" "1"
+
+    err=$("$tw" "$TMP_ROOT/empty.tsv" extra 2>&1 >/dev/null); st=$?
+    assert_eq "test-writes extra arg exits 64" "$st" "64"
+    assert_eq "test-writes extra arg prints usage to stderr" "$(printf '%s\n' "$err" | grep -c '^usage:')" "1"
 
     local empty="$TMP_ROOT/empty.tsv"
     : > "$empty"
@@ -571,6 +583,16 @@ test_writes_script() {
     assert_eq "test-writes flags case > 64 MiB opt-in limit" "$(printf '%s\n' "$out" | grep -c 'OVER THE 64 MiB OPT-IN LIMIT')" "1"
     assert_eq "test-writes flags run > 1024 MiB OVER BUDGET" "$(printf '%s\n' "$out" | grep -c 'budget 1024 MiB): OVER BUDGET')" "1"
     assert_eq "test-writes flags generated > 2048 MiB OVER BUDGET" "$(printf '%s\n' "$out" | grep -c 'budget 2048 MiB per cold run): OVER BUDGET')" "1"
+
+    out=$("$tw" --no-budget "$tsv"); st=$?
+    assert_eq "test-writes --no-budget exits 0" "$st" "0"
+    assert_eq "test-writes --no-budget prints case > 8 MiB" "$(printf '%s\n' "$out" | grep -c 'case_10m')" "1"
+    assert_eq "test-writes --no-budget prints case > 64 MiB" "$(printf '%s\n' "$out" | grep -c 'case_70m')" "1"
+    assert_eq "test-writes --no-budget prints largest entry" "$(printf '%s\n' "$out" | grep -c 'test_c')" "1"
+    assert_eq "test-writes --no-budget prints generated total without budget" "$(printf '%s\n' "$out" | grep -cx 'test-writes: generated inputs written: 2100.0 MiB')" "1"
+    assert_eq "test-writes --no-budget prints run total without budget" "$(printf '%s\n' "$out" | grep -cx 'test-writes: the tests wrote 1180.0 MiB (disk 1180.0 + tmpfs 0.0)')" "1"
+    assert_eq "test-writes --no-budget omits OVER THE 64 MiB OPT-IN LIMIT" "$(printf '%s\n' "$out" | grep -c 'OVER THE 64 MiB OPT-IN LIMIT')" "0"
+    assert_eq "test-writes --no-budget omits OVER BUDGET" "$(printf '%s\n' "$out" | grep -c 'OVER BUDGET')" "0"
 }
 
 test_check_style

@@ -4,7 +4,7 @@
 # test-writes: the disk-write report of a test run, from its per-case writes file
 # (build/quickcheck-writes.tsv; for any other run, set TTIOM_TEST_WRITES=<file>).
 #
-#   scripts/test-writes FILE
+#   scripts/test-writes [--no-budget] FILE
 #
 # FILE has lines "<bytes>\t<ctest name>\t<case>". Case "-" is a ctest entry's line (the test
 # guard's write_bytes, which leave out tmpfs); "... (generated)" a generated input written,
@@ -14,25 +14,33 @@
 # empty ctest name is shown as "(no ctest entry)".
 # The report lists:
 # - the cases over the case budget (8 MiB), disk and tmpfs together, largest first, those
-#   over the 64 MiB opt-in limit marked;
+#   over the 64 MiB opt-in limit marked (unless --no-budget);
 # - the 5 largest entries, without their generated inputs, with their tmpfs bytes;
-# - the generated inputs, flagged "OVER BUDGET" above their cold-run budget (2 GiB);
+# - the generated inputs, flagged "OVER BUDGET" above their cold-run budget (2 GiB)
+#   (budget and flag omitted with --no-budget);
 # - the entries whose estimates (generated inputs, taken out of their "-" line) exceed their
 #   measured bytes, by how much, when there are any: such an entry is shown and counted as 0;
 # - the run total: the entry lines less the generated inputs, plus tmpfs, flagged "OVER BUDGET"
-#   above the run budget (1,024 MiB).
+#   above the run budget (1,024 MiB) (budget and flag omitted with --no-budget).
 # Exit 0 either way; 64 on a usage error.
 
 set -uo pipefail
 
-[ $# -eq 1 ] || { echo "usage: scripts/test-writes FILE" >&2; exit 64; }
+usage() { echo "usage: scripts/test-writes [--no-budget] FILE" >&2; exit 64; }
+budget=1
+if [ "${1:-}" = --no-budget ]; then
+    budget=0
+    shift
+fi
+[ $# -eq 1 ] || usage
+case $1 in -*) usage ;; esac
 file=$1
 if [ ! -s "$file" ]; then
     echo "test-writes: no writes recorded ($file)"
     exit 0
 fi
 
-awk -F'\t' -v file="$file" -v case_budget=$((8 << 20)) -v opt_in=$((64 << 20)) \
+awk -F'\t' -v file="$file" -v budget="$budget" -v case_budget=$((8 << 20)) -v opt_in=$((64 << 20)) \
     -v run_budget=$((1024 << 20)) -v generated_budget=$((2048 << 20)) '
 function mib(n) { return sprintf("%.1f", n / 1048576) }
 function line(n, rest) { return sprintf("%9s MiB  %s", mib(n), rest) }
@@ -66,20 +74,28 @@ END {
     for (k in cases) {
         if (cases[k] <= case_budget) { delete cases[k]; continue }
         suffix[k] = (k in ctmpfs ? "  (" mib(ctmpfs[k]) " MiB on tmpfs)" : "") \
-            (cases[k] > opt_in ? "  OVER THE " opt_in / 1048576 " MiB OPT-IN LIMIT" : "")
+            (budget && cases[k] > opt_in ? "  OVER THE " opt_in / 1048576 " MiB OPT-IN LIMIT" : "")
     }
     if (length(cases)) { print "test-writes: test cases over " case_budget / 1048576 " MiB, disk and tmpfs (" file "):"; largest(cases, 1e9) }
     for (k in entry) suffix[k] = (etmpfs[k] ? "  (" mib(etmpfs[k]) " MiB on tmpfs)" : "")
     print "test-writes: largest ctest entries, without their generated inputs:"
     largest(entry, 5)
-    flag = generated > generated_budget ? ": OVER BUDGET" : ""
-    print "test-writes: generated inputs written: " mib(generated) " MiB (budget " generated_budget / 1048576 " MiB per cold run)" flag
+    if (budget) {
+        flag = generated > generated_budget ? ": OVER BUDGET" : ""
+        print "test-writes: generated inputs written: " mib(generated) " MiB (budget " generated_budget / 1048576 " MiB per cold run)" flag
+    } else {
+        print "test-writes: generated inputs written: " mib(generated) " MiB"
+    }
     largest(gen, 1e9)
     if (length(over)) {
         print "test-writes: entries whose estimates (generated inputs) exceed their measured bytes, shown as 0:"
         largest(over, 1e9)
     }
     total = disk + tmpfs
-    flag = total > run_budget ? ": OVER BUDGET" : ""
-    print "test-writes: the tests wrote " mib(total) " MiB (disk " mib(disk) " + tmpfs " mib(tmpfs) "; budget " run_budget / 1048576 " MiB)" flag
+    if (budget) {
+        flag = total > run_budget ? ": OVER BUDGET" : ""
+        print "test-writes: the tests wrote " mib(total) " MiB (disk " mib(disk) " + tmpfs " mib(tmpfs) "; budget " run_budget / 1048576 " MiB)" flag
+    } else {
+        print "test-writes: the tests wrote " mib(total) " MiB (disk " mib(disk) " + tmpfs " mib(tmpfs) ")"
+    }
 }' "$file"
