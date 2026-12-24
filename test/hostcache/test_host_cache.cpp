@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -485,6 +486,122 @@ TEST_SUITE("host") {
             std::istringstream in(sample);
             CHECK(parse_smaps_anon_huge(in, 0x7f0000000000ULL, 0x7f0000000000ULL) == 0);
         }
+    }
+
+    TEST_CASE("ThpPinnedPool collapse_region retries transient EAGAIN, EBUSY, and ENOMEM with capped backoff") {
+        std::array<std::byte, 3 * detail::kPageSize> buf{};
+        std::vector<std::chrono::milliseconds> sleeps;
+        int call_idx = 0;
+
+        // Chunk 0: EAGAIN -> ok
+        // Chunk 1: EBUSY -> ENOMEM -> ok
+        // Chunk 2: ENOMEM -> ENOMEM -> ENOMEM -> ok
+        const std::vector<int> responses = {
+            EAGAIN,
+            0,
+            EBUSY,
+            ENOMEM,
+            0,
+            ENOMEM,
+            ENOMEM,
+            ENOMEM,
+            0,
+        };
+        const detail::CollapseRetryPolicy policy{
+            .max_transient_retries = 4,
+            .initial_backoff = std::chrono::milliseconds{50},
+            .max_backoff = std::chrono::milliseconds{150},
+        };
+
+        const detail::CollapseResult res = detail::collapse_region(
+            buf.data(),
+            buf.size(),
+            detail::kPageSize,
+            [&](void* addr, std::size_t len) -> int {
+                REQUIRE(len == detail::kPageSize);
+                REQUIRE(addr >= buf.data());
+                REQUIRE(addr < buf.data() + buf.size());
+                REQUIRE(call_idx < static_cast<int>(responses.size()));
+                return responses[static_cast<std::size_t>(call_idx++)];
+            },
+            [&](std::chrono::milliseconds d) { sleeps.push_back(d); },
+            policy);
+
+        CHECK(res.chunks_ok == 3);
+        CHECK(res.chunks_failed == 0);
+        CHECK(call_idx == static_cast<int>(responses.size()));
+        const std::vector<std::chrono::milliseconds> expected_sleeps = {
+            std::chrono::milliseconds{50},
+            std::chrono::milliseconds{50},
+            std::chrono::milliseconds{100},
+            std::chrono::milliseconds{50},
+            std::chrono::milliseconds{100},
+            std::chrono::milliseconds{150},
+        };
+        CHECK(sleeps == expected_sleeps);
+    }
+
+    TEST_CASE("ThpPinnedPool collapse_region retries EINTR without sleeping or consuming retry budget") {
+        std::array<std::byte, detail::kPageSize> buf{};
+        std::vector<std::chrono::milliseconds> sleeps;
+        int call_idx = 0;
+
+        const std::vector<int> responses = {EINTR, EINTR, ENOMEM, EINTR, 0};
+        const detail::CollapseRetryPolicy policy{
+            .max_transient_retries = 1,
+            .initial_backoff = std::chrono::milliseconds{50},
+            .max_backoff = std::chrono::milliseconds{200},
+        };
+
+        const detail::CollapseResult res = detail::collapse_region(
+            buf.data(),
+            buf.size(),
+            detail::kPageSize,
+            [&](void*, std::size_t) -> int { return responses[static_cast<std::size_t>(call_idx++)]; },
+            [&](std::chrono::milliseconds d) { sleeps.push_back(d); },
+            policy);
+
+        CHECK(res.chunks_ok == 1);
+        CHECK(res.chunks_failed == 0);
+        CHECK(call_idx == static_cast<int>(responses.size()));
+        CHECK(sleeps == std::vector<std::chrono::milliseconds>{std::chrono::milliseconds{50}});
+    }
+
+    TEST_CASE("ThpPinnedPool collapse_region fails cleanly on permanent errno or exhausted retry budget") {
+        std::array<std::byte, 2 * detail::kPageSize> buf{};
+        std::vector<std::chrono::milliseconds> sleeps;
+        int calls = 0;
+
+        // Chunk 0: permanent EINVAL -> fails immediately with zero sleeps.
+        // Chunk 1: persistent ENOMEM -> fails after max_transient_retries (2) sleeps, no infinite spin.
+        const detail::CollapseRetryPolicy policy{
+            .max_transient_retries = 2,
+            .initial_backoff = std::chrono::milliseconds{50},
+            .max_backoff = std::chrono::milliseconds{500},
+        };
+
+        const detail::CollapseResult res = detail::collapse_region(
+            buf.data(),
+            buf.size(),
+            detail::kPageSize,
+            [&](void* addr, std::size_t) -> int {
+                ++calls;
+                return (addr == buf.data()) ? EINVAL : ENOMEM;
+            },
+            [&](std::chrono::milliseconds d) { sleeps.push_back(d); },
+            policy);
+
+        CHECK(res.chunks_ok == 0);
+        CHECK(res.chunks_failed == 2);
+        CHECK(calls == 1 + 3);  // 1 call for EINVAL + (1 initial + 2 retries) for ENOMEM
+        CHECK(
+            sleeps ==
+            std::vector<std::chrono::milliseconds>{std::chrono::milliseconds{50}, std::chrono::milliseconds{100}});
+
+        // require_full_thp validation throws on any permanent collapse failure or sub-100% huge pages.
+        CHECK_THROWS_AS(detail::validate_full_thp(4ULL << 20, 4ULL << 20, res.chunks_failed), std::runtime_error);
+        CHECK_THROWS_AS(detail::validate_full_thp(4ULL << 20, 2ULL << 20, 0), std::runtime_error);
+        CHECK_NOTHROW(detail::validate_full_thp(4ULL << 20, 4ULL << 20, 0));
     }
 
     TEST_CASE("ThpPinnedPool zero-byte config is an empty safe no-op") {

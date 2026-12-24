@@ -8,10 +8,12 @@
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -33,6 +35,60 @@
 namespace amiom::hostcache {
 
 namespace detail {
+
+bool is_transient_collapse_errno(int err) noexcept { return err == EAGAIN || err == EBUSY || err == ENOMEM; }
+
+CollapseResult collapse_region(
+    std::byte* base,
+    std::size_t total_bytes,
+    std::size_t chunk_bytes,
+    const std::function<int(void*, std::size_t)>& collapse_fn,
+    const std::function<void(std::chrono::milliseconds)>& sleep_fn,
+    CollapseRetryPolicy policy) {
+    CollapseResult res{};
+    if (base == nullptr || total_bytes == 0 || chunk_bytes == 0) {
+        return res;
+    }
+    const int max_retries = std::max(0, policy.max_transient_retries);
+    const std::chrono::milliseconds initial_backoff = std::max(std::chrono::milliseconds{0}, policy.initial_backoff);
+    const std::chrono::milliseconds max_backoff = std::max(initial_backoff, policy.max_backoff);
+
+    for (std::size_t off = 0; off < total_bytes; off += chunk_bytes) {
+        const std::size_t len = std::min(chunk_bytes, total_bytes - off);
+        int transient_retries = 0;
+        std::chrono::milliseconds backoff = initial_backoff;
+        for (;;) {
+            const int err = collapse_fn(base + off, len);
+            if (err == 0) {
+                ++res.chunks_ok;
+                break;
+            }
+            if (err == EINTR) {
+                continue;
+            }
+            if (is_transient_collapse_errno(err) && transient_retries < max_retries) {
+                if (sleep_fn && backoff.count() > 0) {
+                    sleep_fn(backoff);
+                }
+                ++transient_retries;
+                backoff = (backoff <= max_backoff / 2) ? (backoff * 2) : max_backoff;
+                continue;
+            }
+            ++res.chunks_failed;
+            break;
+        }
+    }
+    return res;
+}
+
+void validate_full_thp(std::size_t mapped_bytes, std::size_t anon_huge_bytes, std::uint32_t collapse_chunks_failed) {
+    if (collapse_chunks_failed > 0 || anon_huge_bytes < mapped_bytes) {
+        throw std::runtime_error(
+            "thp_pool: require_full_thp failed before hipHostRegister: anon_huge_bytes=" +
+            std::to_string(anon_huge_bytes) + " mapped_bytes=" + std::to_string(mapped_bytes) +
+            " collapse_chunks_failed=" + std::to_string(collapse_chunks_failed));
+    }
+}
 
 std::pair<std::size_t, std::size_t> align_inward_2m(std::size_t offset, std::size_t len) noexcept {
     if (len == 0) {
@@ -201,22 +257,25 @@ ThpPinnedPool::ThpPinnedPool(const ThpPoolConfig& cfg) {
         }
 
         // 3. Synchronously collapse in collapse_chunk_bytes chunks BEFORE hipHostRegister.
-        for (std::size_t off = 0; off < bytes_; off += cfg.collapse_chunk_bytes) {
-            const std::size_t len = std::min(cfg.collapse_chunk_bytes, bytes_ - off);
-            if (madvise_retry(data_ + off, len, MADV_COLLAPSE) == 0) {
-                ++collapse_chunks_ok_;
-            } else {
-                ++collapse_chunks_failed_;
-            }
-        }
+        const detail::CollapseResult collapse_res = detail::collapse_region(
+            data_,
+            bytes_,
+            cfg.collapse_chunk_bytes,
+            [](void* addr, std::size_t len) noexcept -> int {
+                if (madvise(addr, len, MADV_COLLAPSE) == 0) {
+                    return 0;
+                }
+                const int err = errno;
+                return err != 0 ? err : EIO;
+            },
+            [](std::chrono::milliseconds delay) { std::this_thread::sleep_for(delay); });
+        collapse_chunks_ok_ = collapse_res.chunks_ok;
+        collapse_chunks_failed_ = collapse_res.chunks_failed;
 
         // 4. Snapshot AnonHugePages before hipHostRegister; fail fast if full THP is required.
         pre_register_anon_huge_bytes_ = read_self_smaps_anon_huge(data_, bytes_);
-        if (cfg.require_full_thp && (collapse_chunks_failed_ > 0 || pre_register_anon_huge_bytes_ < bytes_)) {
-            throw std::runtime_error(
-                "thp_pool: require_full_thp failed before hipHostRegister: anon_huge_bytes=" +
-                std::to_string(pre_register_anon_huge_bytes_) + " mapped_bytes=" + std::to_string(bytes_) +
-                " collapse_chunks_failed=" + std::to_string(collapse_chunks_failed_));
+        if (cfg.require_full_thp) {
+            detail::validate_full_thp(bytes_, pre_register_anon_huge_bytes_, collapse_chunks_failed_);
         }
 
         // 5. Optional HIP host registration strictly after MADV_COLLAPSE.
